@@ -43,8 +43,9 @@ into this leaf module achieves two goals:
 
 Psyre enforces a strict first-order stream discipline: streams carry values,
 never callables or nested `Stream`s. `reject_callable` runs a cycle-safe DFS
-(`O(|visited|)`) across `tuple`, `list`, `set`, `frozenset`, and `Mapping`
-(both keys and values), fast-pathing sentinels and `BUILTIN_SCALAR_TYPES`.
+(`O(|visited|)`) across `tuple`, `list`, `set`, `frozenset`, `slice`, `Mapping`
+(both keys and values), and registered custom PyTrees, fast-pathing sentinels
+and `BUILTIN_SCALAR_TYPES`.
 
 - **Error precedence**: `LazyThunk` proxies and user callables raise `TypeError`
   immediately. When `reject_streams=True`, encountering a nested `Stream`
@@ -59,8 +60,8 @@ never callables or nested `Stream`s. `reject_callable` runs a cycle-safe DFS
   NumPy float/complex scalars.
 - `exact_value_key(value)` returns a hashable key `(cls, value, sign_key)` that
   separates exact Python types (`True` vs `1` vs `1.0`) and signed zeros,
-  recursing on `tuple` and `frozenset`. Returns `None` for `NaN`, dense arrays,
-  streams, thunks, and unhashable/mutable containers. Shared by
+  recursing on `tuple`, `frozenset`, and `slice`. Returns `None` for `NaN`,
+  dense arrays, streams, thunks, and unhashable/mutable containers. Shared by
   [`static_stream.same_const_value`](static_stream.md) and
   [`optimization.py`](optimization.md).
 - `safe_scalar_eq(av, bv)` evaluates `av == bv` safely: skips non-0-D arrays,
@@ -164,12 +165,18 @@ custom registered PyTrees mixing `Stream` leaves with static data:
   contract).
 - `unregister_pytree_node(node_type: type[Any]) -> None` *(re-exported from
   top-level `psyre`)*: Removes a registered custom PyTree node type if present.
-- `lookup_pytree_node(node_type: type[Any]) -> tuple[PyTreeFlattenFn, PyTreeUnflattenFn] | None`
+- `decompose_registered_pytree(value: Any) -> tuple[Sequence[Any], Any,
+  PyTreeUnflattenFn] | None`:
+  Flattens `value` via the custom PyTree registry if `type(value)` is
+  registered, returning `(children, aux, unflatten_fn)` or `None`.
+- `class PyTreeSpec(template: Any, num_leaves: int)` &
+  `compile_pytree_spec(example: Any) -> PyTreeSpec`: Compiles an example
+  container tree into a reusable spec supporting `.flatten_up_to(value, *,
+  exact=False)` and `.unflatten(leaves)` (used by
+  [`psyre.common_primitives.unpack_stream`](common_primitives.md)).
 - Template classes (frozen slotted dataclasses implementing
   `.materialize(values)`): `PlanNode`, `DynamicSlot(index)`,
-  `SeqTemplate(seq_type, items, named=False)`,
-  `DictTemplate(mapping_type, items)`, `SliceTemplate(start, stop, step)`,
-  `CustomNodeTemplate(node_type, unflatten_fn, aux_data, children)`, and
+  `ContainerTemplate(rebuild, aux, children)`, and
   `CombCallPlan(args_template, kwargs_template)`.
 - `materialize_comb_call(kwargs: Mapping[str, Any], values: Sequence[Any]) -> tuple[tuple[Any, ...], dict[str, Any]]`
 - `partition_comb_args(args, kwargs, *, static_argnums=frozenset(), static_argnames=frozenset(), static_literals=False) -> tuple[tuple[Any, ...], dict[str, Any]]`
@@ -180,9 +187,6 @@ custom registered PyTrees mixing `Stream` leaves with static data:
 
 - `resolve_nout(spec: NoutSpec | None, args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> int`
 - `normalize_arg_axes(axes_spec: Any, num_args: int, label: str = 'in_axes', *, error_cls: type[Exception] = ValueError) -> tuple[Any, ...]`
-- `map_tree_with_axes(value, axis_spec, leaf_fn, *, label='axes', is_leaf=None, error_cls=ValueError) -> Any`:
-  Walks nested containers and registered PyTrees in lockstep with `axis_spec`,
-  broadcasting scalar `int | None` specs down subtrees.
 - `stack_output_trees(items: Sequence[Any], leaf_stack_fn: Callable[[list[Any], str], Any], *, name: str = '') -> Any`:
   Stacks matching container trees across lanes, raising `ValueError` on type,
   length, key, or `None` mismatches.

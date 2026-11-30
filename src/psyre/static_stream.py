@@ -34,6 +34,7 @@ from collections.abc import (
     Mapping,
 )
 import itertools
+import struct
 from typing import Any, overload
 
 # pylint: disable=g-importing-member,g-multiple-import
@@ -49,6 +50,7 @@ from psyre.payload import (
     is_array_object,
     is_lazy_thunk_obj,
     is_nan_scalar,
+    is_numpy_scalar,
     is_stream_obj,
     reject_callable,
     safe_scalar_eq,
@@ -73,13 +75,27 @@ def _safe_eq(av: Any, bv: Any) -> bool:
   return av is bv or safe_scalar_eq(av, bv)
 
 
+def _same_nan_scalar(av: Any, bv: Any) -> bool:
+  """Returns True when two NaN scalars of identical type share exact bits."""
+  if isinstance(av, float):
+    return struct.pack('<d', av) == struct.pack('<d', bv)
+  if isinstance(av, complex):
+    return same_const_value(av.real, bv.real) and same_const_value(
+        av.imag, bv.imag
+    )
+  if is_numpy_scalar(av):
+    return av.tobytes() == bv.tobytes()
+  return av is bv
+
+
 def same_const_value(av: Any, bv: Any) -> bool:
-  """Returns True when `av` and `bv` share exact type, value, and zero sign.
+  """Returns True when `av` and `bv` share exact type, value, and bit sign.
 
   Mutable containers (`list`, `set`, `dict`/`Mapping`, `bytearray`, `deque`)
   and non-0-D, non-NumPy, or object-dtype arrays compare by object identity
   (`is`) so distinct mutable references are never folded or aliased together.
-  NaN scalars always compare unequal.
+  NaN scalars compare by exact IEEE-754 bit pattern (preserving sign and
+  payload bits) so structural `StaticWord` equality is an equivalence relation.
 
   Args:
     av: First constant payload value.
@@ -88,8 +104,10 @@ def same_const_value(av: Any, bv: Any) -> bool:
   Returns:
     True iff `av` and `bv` are considered identical static constants.
   """
-  if is_nan_scalar(av) or type(av) is not type(bv):
+  if type(av) is not type(bv):
     return False
+  if is_nan_scalar(av):
+    return is_nan_scalar(bv) and _same_nan_scalar(av, bv)
   if isinstance(av, tuple):
     return len(av) == len(bv) and all(
         same_const_value(x, y) for x, y in zip(av, bv)
@@ -305,10 +323,18 @@ class StaticWord:
     return NotImplemented if _is_stream_or_thunk(count) else repeat(self, count)
 
   def __add__(self, other: Any) -> StaticWord:
-    return NotImplemented if _is_stream_or_thunk(other) else concat(self, other)
+    return (
+        NotImplemented
+        if _is_stream_or_thunk(other)
+        else word_concat(self, other)
+    )
 
   def __radd__(self, other: Any) -> StaticWord:
-    return NotImplemented if _is_stream_or_thunk(other) else concat(other, self)
+    return (
+        NotImplemented
+        if _is_stream_or_thunk(other)
+        else word_concat(other, self)
+    )
 
   def __eq__(self, other: Any) -> bool:
     """Structural equality over normalized `StaticWord` ASTs (`O(|DAG|)`)."""
@@ -396,7 +422,7 @@ class RepeatWord(StaticWord):
     full = q1 - q0 - (1 if r0 > 0 else 0)
     mid = (repeat(self.inner, full),) if full > 0 else ()
     tail = (self.inner.slice_word(0, r1),) if r1 > 0 else ()
-    return concat(*head, *mid, *tail)
+    return word_concat(*head, *mid, *tail)
 
   def format_word(
       self,
@@ -445,7 +471,7 @@ class ConcatWord(StaticWord):
       sliced.append(
           part.slice_word(max(0, start - base), min(part.length, stop - base))
       )
-    return concat(*sliced)
+    return word_concat(*sliced)
 
   def format_word(
       self,
@@ -557,7 +583,7 @@ def _append_part(flat: list[StaticWord], part: StaticWord) -> None:
   flat.append(part)
 
 
-def concat(*parts: Any, label: str = 'Static word') -> StaticWord:
+def word_concat(*parts: Any, label: str = 'Static word') -> StaticWord:
   """Flattens and fuses zero or more finite word expressions into one."""
   flat: list[StaticWord] = []
   for raw in parts:
@@ -600,7 +626,7 @@ def _trim_trailing(
     elif trimmed.length == word.inner.length:
       res = word
     else:
-      res = concat(repeat(word.inner, word.count_n - 1), trimmed)
+      res = word_concat(repeat(word.inner, word.count_n - 1), trimmed)
   else:
     assert isinstance(word, ConcatWord)
     parts = list(word.parts)
@@ -611,7 +637,7 @@ def _trim_trailing(
       else:
         parts[-1] = trimmed
         break
-    res = concat(*parts)
+    res = word_concat(*parts)
   memo[wid] = res
   return res
 
@@ -679,13 +705,13 @@ class StaticSequence:
       _validate_atom(last_val, 'Static stream period')
       pfx = LiteralWord(pfx_items) if pfx_items else EMPTY_WORD
       return cls(pfx, LiteralWord((last_val,)))
-    _validate_atom(value, 'Static stream period')
+    _validate_atom(value, 'Stream value')
     return cls(EMPTY_WORD, LiteralWord((value,)))
 
   @classmethod
   def constant(cls, value: Any) -> StaticSequence:
     """Builds a 1-periodic constant sequence `[value]*ω` without unpacking."""
-    _validate_atom(value, 'Static stream period')
+    _validate_atom(value, 'Stream value')
     return cls(EMPTY_WORD, LiteralWord((value,)))
 
   @classmethod
@@ -693,7 +719,8 @@ class StaticSequence:
     """Builds an `O(1)` impulse sequence emitting `True` only at index `k`."""
     validate_non_negative_int(k, 'Stream.once index')
     return cls(
-        concat(repeat(False, k), LiteralWord((True,))), LiteralWord((False,))
+        word_concat(repeat(False, k), LiteralWord((True,))),
+        LiteralWord((False,)),
     )
 
   @property

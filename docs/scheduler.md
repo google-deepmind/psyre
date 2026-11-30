@@ -32,9 +32,11 @@ cleans up dynamic runtime buffers in a `finally:` block.
 ### Causal Task Spawning & Synchronous Fast Paths
 
 - Node tasks are spawned in [`causal_node_order(exec_graph)`](analysis.md#causal_node_order)
-  so producers run ahead of consumers on every tick, maximizing synchronous
+  so producers run ahead of consumers, maximizing synchronous
   `StreamPort.try_pull_ready()` hits without suspending onto the `asyncio`
-  event loop.
+  event loop. On acyclic DAGs, because `try_pull_ready()` never yields, each
+  upstream producer runs through all `horizon` ticks before its downstream
+  consumers begin tick 0; feedback cycles suspend and resume tick-by-tick.
 - `_run_node` drives stateless coroutines and stateful async generators up to
   `self._horizon` iterations:
   - Stateful nodes pull all enclosing `rst_ports` synchronously when ready,
@@ -76,9 +78,8 @@ Before launching tasks, `Scheduler._execute` identifies all probed streams
 a non-standard custom `@psyre_loop` node). Every other intermediate dynamic
 stream receives `out_s.configure_eviction(readers)`:
 
-- Monotonic readers register their `StreamPort`; resettable `post` nodes
-  register `(in_port, o_port)` tuples so `min(in_port.index, o_port.index)`
-  protects reset rewinds (`i_stream.index = o_stream.index`).
+- Every active consumer registers its monotonic `StreamPort` (including `post`,
+  which primes once without rewinding on reset).
 - Completed tasks unregister their reader entries in `finally:` via
   `stream.remove_reader(entry)`, allowing upstream buffers to reclaim slots as
   soon as downstream consumers finish.
@@ -132,7 +133,11 @@ class Scheduler:
   - `unblock_task(task: asyncio.Task[Any], stream: Stream) -> None`
   - `reset_runtime_state() -> None`: Clears dynamic stream buffers on
     `self._graph`.
-  - `extract_traces(named: dict[str, Stream] | None = None, *, pad_bottom: bool = False) -> Any`
+  - `extract_traces(named: dict[str, Stream] | None = None, *, pad_bottom: bool
+    = False) -> Any`:
+    Called internally by `_execute()` right after `TaskGroup` exits and
+    *before* the `finally:` block calls `reset_runtime_state()` (which clears
+    dynamic `Stream.seq` buffers after `run`/`run_graph` returns).
   - `async def pull(port: StreamPort) -> Any`: Deadlock-tracked pull used by
     [`common.pull`](common.md#runtime-execution--decorators).
 

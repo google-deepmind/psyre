@@ -6,16 +6,28 @@ tuple unpacking.
 
 ## Overview & Role
 
-`psyre.jax.lax` (accessible as `from psyre.jax import lax as plax` or
-`pjax.lax`) provides a PEP 562 lazy lifted proxy over `jax.lax` and
+`psyre.jax.lax` (accessible as `from psyre.jax import lax as srlax` or
+`srjax.lax`) provides a PEP 562 lazy lifted proxy over `jax.lax` and
 `jax.lax.linalg`, built on [`psyre.jax.ops.make_jax_namespace`](jax.md).
 
 Every lifted operator carries its canonical JAX `Primitive` metadata
 (`get_primitive(node)`), enabling compiler passes such as
-[`rewrite_dtype(primitives=...)`](jax_transforms.md#rewrite_dtype) and
-collective-operation detection in [`psyre.jax.vmap`](jax_transforms.md#vmap) to
-match operators cleanly by JAX `Primitive` identity rather than fragile string
-names.
+[`rewrite_dtype(primitives=...)`](jax_transforms.md#non-destructive-mixed-precision-casting-rewrite_dtype)
+to match operators cleanly by JAX `Primitive` identity rather than fragile
+string names.
+
+```python
+import jax.numpy as jnp
+from psyre import Scheduler, Stream
+from psyre.jax import lax as srlax
+
+def top_two():
+  scores = Stream([jnp.array([0.2, 1.5, 0.8]), jnp.array([2.0, -1.0, 0.5])])
+  vals, idxs = srlax.top_k(scores, 2)
+  return vals, idxs
+
+vals_trace, idxs_trace = Scheduler.run(top_two, horizon=2)
+```
 
 ## Design & Key Invariants
 
@@ -95,5 +107,5 @@ resolved `jax.lax` attribute via `__getattr__` / `__dir__`).
 ## See Also
 
 - [`psyre.jax`](jax.md) — Core JAX lifting engine (`psyre.jax.ops`)
-- [`psyre.jax.transforms`](jax_transforms.md) — `vmap` collective detection and `rewrite_dtype(primitives=...)`
-- [`psyre.jax.jit`](jax_jit.md) — `Jaxpr` expansion attaching canonical `Primitive` metadata
+- [`psyre.jax.transforms`](jax_transforms.md) — Pointwise transforms and `rewrite_dtype(primitives=...)`
+- [`psyre.jax.jit`](jax_jit.md) — Lazy `jit` and convex same-clock island fusion

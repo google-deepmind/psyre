@@ -21,15 +21,17 @@ invalid graphs.
 
 `optimize_graph(graph, extra_roots=...)` runs:
 
-1. Initial `eliminate_dead_code(graph, extra_roots=...)`.
+1. Initial `eliminate_dead_code(graph, extra_roots=...)` (compacts unreachable
+   nodes in place before running causality and clock validation).
 2. Snapshots `protected_nodes` (any explicit `Node` in `extra_roots` is never
    folded away, though later equivalent nodes may still CSE onto it) and
    `named_roots` (preserving requested `str` aliases even when they match a
    default `prod.op` leaf name).
-3. **Diagnostic safety**: Immediately returns `graph` unchanged if
+3. **Diagnostic safety**: Immediately returns the DCE-compacted `graph` without
+   running algebraic rewrites or CSE if
    [`find_instantaneous_cycle(graph)`](analysis.md) is non-`None` or
-   [`check_clocks(graph)`](clock.md) raises `ClockError`, ensuring causality and
-   clock errors report against the unmodified graph.
+   [`check_clocks(graph)`](clock.md) raises `ClockError`, ensuring live
+   causality and clock errors report cleanly.
 4. Iterates `check_clocks` → single-pass simplification + CSE → named-root alias
    re-attachment → `eliminate_dead_code` until a fixed point is reached.
 
@@ -94,10 +96,10 @@ functions by string name):
 
 ### Cache-Free Pure Combinational CSE
 
-Pure stateless nodes—builtin `when`, `whennot`, `merge`, `switch` and any node
+Pure stateless nodes—built-in `when`, `whennot`, `merge`, `switch` and any node
 where `common.is_pure_step_func(node.step_func)` is `True` (including built-in
-`Stream` ops, `psyre.math.{exp,tanh}`, `@psyre_comb(pure=True)`, and pure
-NumPy/JAX lifted ops)—are deduplicated when:
+`Stream` ops, `psyre.math.{axpy,exp,sumprod,tanh,top2_softmax,grad_top2_softmax}`,
+`@psyre_comb(pure=True)`, and pure NumPy/JAX lifted ops)—are deduplicated when:
 
 1. They share the same hierarchy prefix names (`node.prefixes`), so CSE never
    merges across distinct `@psyre_node` / `automaton` scopes.
@@ -105,8 +107,10 @@ NumPy/JAX lifted ops)—are deduplicated when:
    [`common.same_step_func(a.step_func, b.step_func)`](common.md#node-decorators--cache-free-structural-cse-same_step_func)
    (with `when`/`whennot` unified under `normalize_when_selector` and
    `merge`/`switch` compared structurally over `MergeSelector` tag-to-arm
-   bindings).
-3. All inputs match via `same_stream_or_const` and static kwargs /
+   bindings, requiring matching `arm_selector` partitions on non-1-periodic
+   polymorphic static `merge` arms).
+3. All inputs match via `same_stream_or_const` (or strict object identity `is`
+   for 1-periodic constant operands of `is_` and `is_not`) and static kwargs /
    `CombCallPlan`s match strictly (rejecting `NaN`, distinct callables, and
    dense array objects).
 4. Clocks match strictly (`node_clock(cand) == node_clock(node)` and

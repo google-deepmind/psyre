@@ -35,27 +35,58 @@ pass:
 3. **Custom schematic glyphs**: Replaces generic Graphviz boxes with domain
    symbols keyed by `NodeShapeSpec.kind`:
    - `fby` / `post`: Centered square with a downward `∨` chevron on the top wall
-     (`fby`/`pre`) or upward `∧` chevron on the bottom wall (`post`), plus
-     optional subscript for `n > 1`.
-   - `when` / `whennot` / `merge`: Opposing trapezoids in `LR` layout (`when`
-     flares left-to-right; `merge` narrows left-to-right), with an active-low
-     white bubble (`r=3.2`) on the selector wall for `whennot`.
+     (`fby`/`pre`, `STYLE_FBY`) or upward `∧` chevron on the bottom wall
+     (`post`, dark violet `STYLE_POST` with white text and chevron). Counted
+     `fby`/`pre`/`post`/`morph` nodes with `n > 1` append ` (n=k)` to the
+     right-hand side of their label (and `n=k` to tooltips).
+   - `when` / `whennot` / `merge` / `current`: Opposing trapezoids in `LR`
+     layout (`when` flares left-to-right; `merge` and `current` narrow
+     left-to-right), with an active-low white bubble (`r=3.2`) on the selector
+     wall for `whennot` and a double-bordered concentric inner trapezoid
+     (`psyre-current-inner`, or `peripheries=2` `invtrapezium` in `TB`) for
+     `current`.
    - `ifthenelse`: Symmetric diamond.
    - `sigma`: Highlighted summation box (`Σ` for `prefix_sum`).
    - `fifo`: Open-ended 3-sided shift-register frame with 3 internal slot
-     dividers (for `buffer`).
-   - `counter`: 3-digit mechanical odometer glyph (`0`, `4`, `2`).
-   - `static_stream`: Strips box `<polygon>`/`<path>` strokes, leaving clean
-     boxless label text.
-   - `other`: Appends subscript `<tspan>` when `spec.subscript` is non-empty.
-4. **Inline static arrow shortening & cluster border widening**: Rewrites inline
+     dividers (for `buffer`), with the node's display name (`psyre-fifo-label`)
+     centered immediately above the frame.
+   - `counter`: Digital counter block rectangle (`counter-rect`) with left-side
+     interior pin labels (`psyre-counter-pin`) aligned to visible input/reset
+     ports (`start`, edge-triggered clock caret `psyre-counter-clock` next to
+     `tick`, optional `max` or `%`, and `rst`) and the node's display name
+     (`psyre-counter-label`) centered in the remaining space.
+   - `static_stream`: Strips box `<polygon>`/`<path>` strokes on inline
+     producer-less static sources, leaving clean boxless label text with `*k`
+     and `*ω` repetitions rewritten as `<tspan>` superscripts (including
+     virtual 2D-grid stubs).
+   - `static_stream_node`: Materialized `static_stream` op nodes render as a
+     single-bordered white rectangle (`STYLE_STATIC_STREAM`,
+     `data-psyre-shape="static-stream-rect"`) with the node name left-aligned
+     at center-left (`*k`/`*ω` rendered as `<tspan>` superscripts when
+     showing a sequence) and a `u(v)ω` superscript badge (`psyre-static-badge`)
+     in the upper-right corner.
+   - `other`: Ordinary/double-bordered nodes (shifting labels right of left-side
+     reset pins when present).
+   - **Shared `LR` reset pin labels (`psyre-port-pin`)**: All non-`buffer`
+     stateful glyphs (`fby`, `post`, `current` inside its inner trapezoid wall,
+     `sigma`, `static_stream_node`, and double-bordered stateful `other`) share
+     `counter`'s left-side interior pin renderer in `LR` mode, displaying `rst`
+     aligned to each visible reset port (matching `spec.text_color`, e.g., white
+     on `post`) and shifting the node label right of the reserved pin column.
+     `fifo` (`buffer`) is excluded to preserve its open shift-register glyph.
+4. **Optional rounded polyline fillets (`view.round_edge_corners`)**: When
+   enabled (used by `splines='rounded'`), rewrites `M`/`L` and collinear cubic
+   `C` polyline paths emitted by Graphviz `splines=polyline` into degree-≤-2
+   `M`/`L`/`Q` quadratic Bézier corner fillets (leaving curved cubic paths
+   untouched).
+5. **Inline static arrow shortening & cluster border widening**: Rewrites inline
    static-source wires (`view.static_edge_to_node`) into short straight arrows
    anchored cleanly to destination walls (accounting for LR trapezoid slant and
    `whennot`'s active-low bubble). When a left-aligned tail label extends past
    an enclosing cluster's left boundary, the enclosing cluster's `<path>`
    (rounded rectangle) or `<polygon>` border is widened automatically so labels
    never clip outside cluster boxes.
-5. **Tight `viewBox` expansion**: Recomputes SVG bounds over all transformed
+6. **Tight `viewBox` expansion**: Recomputes SVG bounds over all transformed
    polygons, polylines, cluster paths, circles, rects, and estimated text widths
    (accounting for Graphviz's root `translate(gx gy)` transform) and expands
    `viewBox`, `width`, `height`, and the background polygon with a 10pt margin.
@@ -63,18 +94,27 @@ pass:
 ### Interactive HTML Viewer Architecture
 
 - **DOM scoping**: Each rendered viewer generates a random `psyre_viz_<hex>`
-  prefix scoping all CSS rules and element IDs so multiple schematics coexist
-  safely on one page.
+  prefix scoping wrapper element IDs and CSS selectors so multiple schematics
+  coexist safely on one page (inner Graphviz SVG `<g id="...">` attributes
+  remain unprefixed and are queried strictly within the viewer's root wrapper).
 - **Safe inline JSON**: Serialized view metadata escapes `<`, `>`, and `&`
   (`_safe_inline_json`) to prevent `</script>` injection inside inline script
   blocks.
 - **Gzip-compressed lazy view mounting**: When a multi-view bundle's combined
-  raw SVG markup exceeds 256 KiB, only `initial_view_key` is inlined into the
-  initial HTML; inactive views are gzip-compressed (`compresslevel=9`) and
+  UTF-8 SVG markup exceeds 256 KiB, only `initial_view_key` is inlined into the
+  initial HTML; inactive views are gzip-compressed (`compresslevel=6`) and
   base64-encoded, decompressed on demand in the browser via
-  `DecompressionStream("gzip")`, and mounted one view at a time to keep DOM size
-  bounded on large hierarchical models. Monotonic sequence counters discard
-  stale async view switches.
+  `DecompressionStream("gzip")` (deduplicating concurrent inflight decodes and
+  releasing each compressed entry once cached), and mounted one view at a time
+  to keep DOM size bounded on large hierarchical models. Monotonic sequence
+  counters discard stale async view switches.
+- **Interactive highlight & pan/zoom performance**: Each SVG builds a lazy
+  `WeakMap` adjacency index mapping node keys, logical `data-psyre-net` nets,
+  and incident edges so selection runs in $O(\text{degree} + |\text{net}|)$
+  time. Dimming uses an inverted `.has-selection` root CSS rule (toggling
+  `.selected` only on highlighted elements instead of mutating every node/edge),
+  re-clicking the locked element or pressing `Escape` clears selection, and
+  pan/zoom updates coalesce into `requestAnimationFrame`.
 - **Click precedence**: Clicking inside the interactive canvas resolves targets
   in strict priority order (ignoring drag gestures > 4px):
   1. Collapsed box (`g.node[data-psyre-fsm-box]`): expands that hierarchy prefix
@@ -87,10 +127,15 @@ pass:
   4. Cluster (`g.cluster[data-psyre-fsm-cluster]`): collapses that hierarchy
      prefix and its descendants.
   5. Background: clears selection.
-- **Navigation controls**: Logarithmic vertical zoom rail with a 1:1 marker,
-  Ctrl/Meta+wheel zoom, two-finger pinch and Safari gesture zoom, drag pan,
-  double-click fit, `Expand All`/`Collapse All` toolbar buttons (shown when
-  hierarchies exist), and `ResizeObserver` auto-fit for initially hidden tabs.
+- **Navigation controls**: Focusable, keyboard-accessible logarithmic vertical
+  zoom slider (`tabindex="0"`, `ArrowUp`/`ArrowRight`/`+`,
+  `ArrowDown`/`ArrowLeft`/`-`, `PageUp`/`PageDown`, `Home`/`End`, `0`, `Escape`)
+  with a 1:1 marker, Ctrl/Meta+wheel zoom, two-finger pinch (with midpoint pan)
+  and Safari gesture zoom, drag pan, double-click fit, `Expand all blocks`/
+  `Collapse all blocks` toolbar buttons (shown when hierarchies exist), a
+  wrapping legend with back-edge/reset/cycle swatches, and `ResizeObserver`
+  auto-fit for initially hidden tabs (pausing auto-fit once the user pans or
+  zooms).
 - **Fragment vs. standalone HTML**: `GraphVisualization.html` and
   `_repr_html_()` return a bare `<div id="...">` fragment suitable for notebook
   cell output, while `GraphVisualization.save_html()` prepends
@@ -102,11 +147,15 @@ pass:
 ### Types & Palette Constants
 
 - `RankDir = Literal['LR', 'TB']`: Layout orientation.
-- `NodeKind = Literal['when', 'whennot', 'merge', 'fby', 'post', 'ifthenelse', 'sigma', 'fifo', 'counter', 'static_stream', 'other']`: Supported custom glyph
-  categories.
+- `SplineMode = Literal['spline', 'rounded', 'polyline', 'curved', 'ortho', 'line']`:
+  Supported edge routing modes.
+- `NodeKind`: Supported custom glyph categories (`'when'`, `'whennot'`,
+  `'merge'`, `'current'`, `'fby'`, `'post'`, `'ifthenelse'`, `'sigma'`,
+  `'fifo'`, `'counter'`, `'static_stream'`, `'static_stream_node'`, `'other'`).
 - Palette constants (each a `(fill, border, text)` hex color 3-tuple):
-  `STYLE_SELECTOR`, `STYLE_MUX`, `STYLE_FBY`, `STYLE_STATEFUL`, `STYLE_COMB`,
-  `STYLE_INPUT`, `STYLE_CONST`, `STYLE_NET_REF`, `STYLE_RST_REF`,
+  `STYLE_SELECTOR`, `STYLE_MUX`, `STYLE_FBY`, `STYLE_POST`, `STYLE_STATEFUL`,
+  `STYLE_STATIC_STREAM`, `STYLE_AGGREGATE`, `STYLE_AGGREGATE_CLUSTER`,
+  `STYLE_COMB`, `STYLE_INPUT`, `STYLE_CONST`, `STYLE_NET_REF`, `STYLE_RST_REF`,
   `STYLE_OUTPUT`, `STYLE_CYCLE`.
 
 ### Data Classes
@@ -118,7 +167,9 @@ pass:
 class NodeShapeSpec:
     kind: NodeKind
     border_color: str
-    subscript: str = ''
+    label: str = ''
+    text_color: str = ''
+    port_labels: tuple[str, ...] = ()
 ```
 
 Per-node post-processing directive driving custom SVG glyph rewriting.
@@ -138,6 +189,7 @@ class SchematicView:
     fsm_cluster_by_dom_id: Mapping[str, str] = ...
     static_edge_to_node: Mapping[str, str] = ...
     reversed_edge_ids: frozenset[str] = frozenset()
+    round_edge_corners: bool = False
 ```
 
 Raw Graphviz output and DOM metadata for one hierarchy expansion view.

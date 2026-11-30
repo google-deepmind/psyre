@@ -15,18 +15,56 @@ for both semantics, automata execute identically (up to `Absent`/`Bottom`
 elision) under both `Semantics.SYNC` and `Semantics.KAHN`.
 
 ```python
-from psyre import automaton as pauto, match as pmatch
+from psyre import automaton as pauto, last, state, unless, until
 
 with pauto.automaton(init='IDLE', name='ctrl') as a:
-  with pauto.state('IDLE', pauto.unless(go, 'RUN', reset=True)):
+  with state('IDLE', unless(go, 'RUN', reset=True)):
     a.out = 0
-  with pauto.state('RUN'):
-    a.out = pmatch.last(lambda: a.out, 0) + 1
-    pauto.until(done, 'IDLE', reset=False)
+  with state('RUN'):
+    a.out = last(lambda: a.out, 0) + 1
+    until(done, 'IDLE', reset=False)
 result = a.out
 ```
 
+> **Static vs. Base-Clock Waveforms Inside States:** An unpinned static stream
+> `s = Stream([10, 20, 30])` is clock-polymorphic (`∀ 'a. 'a`): its cursor
+> advances **only** on ticks when the consuming state is active. Anchor it with
+> `Stream.on_base([10, 20, 30])` to sample global base ticks instead:
+>
+> ```text
+> state active?          | F  | T  | F  | T
+> Stream([10, 20, 30])   | □  | 10 | □  | 20   (pauses cursor when inactive)
+> Stream.on_base([...])  | □  | 20 | □  | 30   (samples global base ticks)
+> ```
+
 ## Design & Key Invariants
+
+### Lucid Synchrone / Heptagon Mapping & EMSOFT 2005 Glossary
+
+| Lucid Synchrone / Heptagon | Psyre | Meaning |
+|---|---|---|
+| `unless c then S2` | `state(S1, unless(c, S2, reset=True))` | Strong transition evaluated **before** `S1`'s body on the enclosing clock (`reset=True` is the default); enters `S2` fresh on the current tick. |
+| `unless c continue S2` | `state(S1, unless(c, S2, reset=False))` | Strong history transition; resumes `S2`'s retained local state on the current tick. |
+| `until d then S2` | `until(d, S2, reset=True)` inside `with state(S1):` | Weak transition evaluated **during** `S1`'s body on `S1`'s active clock; resets `S2` on the *next* enclosing tick. |
+| `until d continue S2` | `until(d, S2, reset=False)` inside `with state(S1):` | Weak history transition; resumes `S2` on the *next* enclosing tick. |
+
+Why does `unless(...)` sit in `state(tag, ...)`'s header while `until(...)` sits
+inside the body? Strong transitions determine *which* state executes on the
+current tick, so their guards must live on the **enclosing clock** before any
+state body's subclock (`s_stream == tag`) is opened. Weak transitions may read
+streams computed inside `state(tag)`'s body and take effect on the *next* tick.
+
+Compiled graphs retain the textbook Colaço, Pagano & Pouzet (EMSOFT 2005)
+internal node names so schematics map directly back to the paper:
+
+| Internal Node Name | Paper Symbol | Role |
+|---|---|---|
+| `pns` | `pns` | Previous next-state register (`fby(init, state_ns)` on the enclosing clock). |
+| `pnr` | `pnr` | Previous weak-reset register (`fby(False, state_nr)`; elided when no `until` can reset). |
+| `state_s` | `s` | Active state for the **current** tick (after strong `unless` dispatch). |
+| `state_r` | `r` | Active reset pulse for the **current** tick (fed into every state body's `reset`). |
+| `state_ns` | `ns` | Next-tick state produced by weak `until` transitions merged on `state_s`. |
+| `state_nr` | `nr` | Next-tick reset pulse produced by weak `until` transitions merged on `state_s`. |
 
 ### Two-Phase Strong/Weak Transition Lowering
 
@@ -57,8 +95,10 @@ two-phase Moore/Mealy encoding:
      nodes and non-1-periodic static streams inside the state reset cleanly on
      `reset=True` transitions and resume retained state on `reset=False`
      (history) transitions.
-   - Shared inter-state memory uses [`match.last(...)`](match.md#shared-inter-arm--lowering-helpers) on the
-     enclosing clock.
+   - Shared inter-state memory uses [`last(...)`](match.md#shared-inter-arm--lowering-helpers)
+     (re-exported from `psyre`, `psyre.automaton`, and `psyre.match`) on the
+     enclosing clock; pass `handle=outer` inside nested blocks to read an outer
+     automaton's or `match`'s clock and reset scope.
 4. **Weak transitions (`until`, evaluated *after* the current state step)**:
    - Registered inside a `state()` body via `until(cond, target, reset=...)`,
      folded inside the state's arm and reset scope, and merged on `s_stream` via
@@ -78,6 +118,13 @@ two-phase Moore/Mealy encoding:
   still eagerly validating unreachable targets and reset values), and identical
   `then`/`else` branches or boolean-reset conditions (`ifthenelse(c, True,
   False) -> c`, `ifthenelse(c, False, True) -> ~c`) fold immediately.
+- **Stateless-target reset elision**: After eagerly validating `trans.reset`,
+  static reset constants targeting a discrete state whose arm contains no
+  stateful nodes and no deferred Stage-1 thunks
+  (`GraphBuilder.arm_is_stateless`) are treated as don't-cares (preserving
+  `reset_acc` rather than emitting an `ifthenelse`), avoiding dead `state_r` /
+  `state_nr` wiring when only a subset of states are stateful (dynamic
+  `Stream`/thunk targets and non-constant `reset` streams remain untouched).
 - **Captured environments on unconditional transitions**: Every `_Transition`
   captures its `CapturedEnv`. Even when a guard is constant `True`, target and
   reset thunks (and non-1-periodic literal lists) are bound to `trans.env` so
@@ -91,8 +138,10 @@ two-phase Moore/Mealy encoding:
 
 ## Public API Reference
 
-The `automaton` submodule is re-exported at top level (`from psyre import
-automaton`).
+The `automaton` submodule is kept as a submodule at top level (`from psyre
+import automaton`), while `state`, `unless`, `until`, and `last` are re-exported
+both from `psyre.automaton` (`__all__ = ('automaton', 'last', 'state', 'unless',
+'until')`) and from top-level `psyre`.
 
 ### `automaton`
 

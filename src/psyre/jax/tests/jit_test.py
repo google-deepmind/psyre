@@ -11,19 +11,17 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Tests for `psyre.jax.jit`, `fuse_jit_islands`, and `Jaxpr` expansion."""
+"""Tests for `psyre.jax.jit` and `fuse_jit_islands`."""
 
 from absl.testing import absltest
 
 # pylint: disable=g-import-not-at-top,g-importing-member,g-multiple-import
 try:
   import jax
-  from jax import lax as jax_lax
   import jax.numpy as jnp
   import numpy as np
 except ImportError:  # pragma: no cover
   jax = None
-  jax_lax = None
   jnp = None
   np = None
 
@@ -45,11 +43,15 @@ from psyre.common import (
     Semantics,
     fby,
     ifthenelse,
+    is_,
+    pack_stream,
+    post,
     psyre_comb,
     push_prefix,
+    unpack_stream,
     when,
 )
-from psyre.match import case, match
+from psyre.match import case, default, match
 from psyre.scheduler import Scheduler
 from psyre.stream import Stream
 
@@ -58,7 +60,7 @@ from psyre.stream import Stream
 
 @absltest.skipIf(jax is None, 'jax is not installed')
 class PsyreJaxJitTest(absltest.TestCase):
-  """Tests lazy `jit`, convex island fusion, and opt-in `Jaxpr` expansion."""
+  """Tests lazy `jit` and maximal same-clock convex island fusion."""
 
   def test_lazy_jit_zero_stage1_tracing_and_absent_short_circuit(self):
     trace_count = [0]
@@ -78,7 +80,7 @@ class PsyreJaxJitTest(absltest.TestCase):
       return {'gated': jf(gx, gw, scale=2.0)}
 
     g = build_graph(prog, semantics=Semantics.SYNC, optimize=True)
-    # Zero Stage-1 tracing on `trace_jaxpr=False`!
+    # Zero Stage-1 tracing on lazy `jit`!
     self.assertEqual(trace_count[0], 0)
     clocks = check_clocks(g)
     ts = Scheduler.run_graph(g, horizon=2, clocks=clocks)
@@ -111,19 +113,31 @@ class PsyreJaxJitTest(absltest.TestCase):
     np.testing.assert_allclose(p_s[0], [6.0, 8.0])
     np.testing.assert_allclose(p_d[0], [4.0, 4.0])
 
-    # `static_argnums` support + strict `in_avals` rejection when disabled.
+    # `static_argnums` support and `vmap` / `batch_streams` composition.
     scaled = pjax.jit(lambda x, k: x * k, static_argnums=1)
     rs = Scheduler.run(
         lambda: scaled(Stream([jnp.array([2.0, 3.0])]), 5.0), horizon=1
     )
     np.testing.assert_allclose(rs[0], [10.0, 15.0])
 
-    with self.assertRaises(ValueError):
-      pjax.jit(
-          lambda x: x,
-          trace_jaxpr=False,
-          in_avals=jax.ShapeDtypeStruct((2,), jnp.float32),
-      )
+    def step(x, w):
+      return jnp.tanh(x @ w + 1.0)
+
+    j_step = pjax.jit(step)
+    xs = jnp.array([[1.0, 2.0], [-1.0, 0.5], [0.0, -2.0]], dtype=jnp.float32)
+    wm = jnp.array([[0.5, -0.2], [0.1, 0.4]], dtype=jnp.float32)
+    v_out, b_out = Scheduler.run(
+        lambda: (
+            pjax.vmap(j_step, in_axes=(0, None))(Stream([xs]), Stream([wm])),
+            pjax.batch_streams(
+                j_step, Stream([xs]), Stream([wm]), size=3, in_axes=(0, None)
+            ),
+        ),
+        horizon=1,
+    )
+    expected_v = jax.vmap(step, in_axes=(0, None))(xs, wm)
+    np.testing.assert_allclose(v_out[0], expected_v, atol=1e-5)
+    np.testing.assert_allclose(b_out[0], expected_v, atol=1e-5)
 
   def test_fuse_jit_islands_chain_feedback_and_multi_exit(self):
     def prog():
@@ -247,263 +261,7 @@ class PsyreJaxJitTest(absltest.TestCase):
     with self.assertRaises(TypeError):
       pjax.fuse_jit_islands(og, extra_roots='mid_sin')
 
-  def test_trace_jaxpr_requires_explicit_shape_dtype_struct_hints(self):
-    def f(x, y):
-      return x + y
-
-    # Missing `in_avals` rejected.
-    with self.assertRaises(ValueError):
-      pjax.jit(f, trace_jaxpr=True)
-
-    # Non-ShapeDtypeStruct hint rejected at wrap time.
-    with self.assertRaises(TypeError):
-      pjax.jit(f, trace_jaxpr=True, in_avals=(jnp.zeros(2), jnp.zeros(2)))
-    with self.assertRaises(TypeError):
-      pjax.jit(f, trace_jaxpr=True, in_avals=123)
-
-    # Arity mismatch rejected at call time.
-    bad_arity = pjax.jit(
-        f,
-        trace_jaxpr=True,
-        in_avals=(jax.ShapeDtypeStruct((2,), jnp.float32),),
-    )
-    with self.assertRaises(ValueError):
-      build_graph(
-          lambda: bad_arity(
-              Stream([jnp.zeros(2, jnp.float32)]),
-              Stream([jnp.zeros(2, jnp.float32)]),
-          )
-      )
-
-    # PyTree structure mismatch rejected at call time.
-    bad_tree = pjax.jit(
-        lambda d: d['a'],
-        trace_jaxpr=True,
-        in_avals=({'a': jax.ShapeDtypeStruct((2,), jnp.float32)},),
-    )
-    with self.assertRaises(ValueError):
-      build_graph(
-          lambda: bad_tree(Stream([jnp.zeros(2, jnp.float32)]))
-      )
-
-  def test_trace_jaxpr_expansion_primitives_dce_and_roundtrip_fusion(self):
-    bias = jnp.array([0.5, -0.5], dtype=jnp.float32)
-
-    def mlp(x, w):
-      # Closed-over `bias` tests `constvars`; `2.0` tests `Literal`.
-      h = jax.nn.relu(x @ w + bias)
-      unused_branch = jnp.sin(x) * 2.0
-      return {'h': h, 'sum': jnp.sum(h), 'aux': unused_branch}
-
-    x_spec = jax.ShapeDtypeStruct((2,), jnp.float32)
-    w_spec = jax.ShapeDtypeStruct((2, 2), jnp.float32)
-    traced_mlp = pjax.jit(
-        mlp,
-        trace_jaxpr=True,
-        in_avals=(x_spec, w_spec),
-        name='mlp',
-    )
-
-    x_val = jnp.array([1.0, -3.0], dtype=jnp.float32)
-    w_val = jnp.array([[2.0, 1.0], [-1.0, 0.5]], dtype=jnp.float32)
-
-    def prog():
-      x = Stream([x_val, x_val * 2.0])
-      w = Stream([w_val])
-      out = traced_mlp(x, w)
-      # Drop `'aux'` so DCE should eliminate the `sin` equation from `mlp`!
-      return {'h': out['h'], 'sum': out['sum']}
-
-    g_unopt = build_graph(prog, optimize=False)
-    prim_names_unopt = {
-        pjax.get_primitive(n).name
-        for n in g_unopt.nodes
-        if pjax.get_primitive(n) is not None
-    }
-    self.assertIn('dot_general', prim_names_unopt)
-    self.assertIn('sin', prim_names_unopt)
-    self.assertTrue(all(n.name.startswith('mlp/') for n in g_unopt.nodes))
-    self.assertTrue(all(pjax.is_jax_step_func(n) for n in g_unopt.nodes))
-
-    # DCE removes the unused `sin` node from the expanded `Jaxpr`!
-    g_opt = build_graph(prog, optimize=True)
-    prim_names_opt = {
-        pjax.get_primitive(n).name
-        for n in g_opt.nodes
-        if pjax.get_primitive(n) is not None
-    }
-    self.assertIn('dot_general', prim_names_opt)
-    self.assertNotIn('sin', prim_names_opt)
-    self.assertLess(len(g_opt.nodes), len(g_unopt.nodes))
-
-    # Execute fine-grained expanded graph and verify against eager JAX.
-    ref0 = mlp(x_val, w_val)
-    ref1 = mlp(x_val * 2.0, w_val)
-    t_opt = Scheduler.run_graph(g_opt, horizon=2)
-    np.testing.assert_allclose(t_opt['h'][0], ref0['h'], atol=1e-5)
-    np.testing.assert_allclose(t_opt['sum'][1], ref1['sum'], atol=1e-5)
-
-    # Round-trip the expanded `Jaxpr` back into ONE fused `jax.jit` super-node!
-    fused, islands = pjax.fuse_jit_islands(g_opt)
-    self.assertLen(islands, 1)
-    self.assertLen(g_opt.nodes, islands[0].num_nodes)
-    t_fused = Scheduler.run_graph(fused, horizon=2)
-    np.testing.assert_allclose(t_fused['h'][0], ref0['h'], atol=1e-5)
-    np.testing.assert_allclose(t_fused['sum'][1], ref1['sum'], atol=1e-5)
-
-    # Outside Stage 1, calls `jax.jit(mlp)` eagerly.
-    eager = traced_mlp(x_val, w_val)
-    np.testing.assert_allclose(eager['h'], ref0['h'], atol=1e-5)
-
-  def test_trace_jaxpr_multi_output_dropvar_and_nested_subjaxpr(self):
-    @jax.jit
-    def inner(v):
-      return jnp.sin(v) + jnp.cos(v)
-
-    def outer(v, k):
-      # Exercises nested `jit`, `top_k` (`multiple_results=True`), & `DropVar`.
-      h = inner(v)
-      top_vals, _ = jax_lax.top_k(h, k)
-      return top_vals
-
-    spec = jax.ShapeDtypeStruct((4,), jnp.float32)
-    vals = jnp.array([0.1, 1.2, -0.5, 2.3], dtype=jnp.float32)
-
-    atomic_jit = pjax.jit(
-        outer,
-        trace_jaxpr=True,
-        static_argnums=1,
-        in_avals=spec,
-        expand_subjaxprs=False,
-        name='atomic',
-    )
-    flat_jit = pjax.jit(
-        outer,
-        trace_jaxpr=True,
-        static_argnums=1,
-        in_avals=spec,
-        expand_subjaxprs=True,
-        name='flat',
-    )
-
-    g_atomic = build_graph(
-        lambda: atomic_jit(Stream([vals]), 2), optimize=False
-    )
-    g_flat = build_graph(lambda: flat_jit(Stream([vals]), 2), optimize=False)
-    flat_prims = {
-        pjax.get_primitive(n).name
-        for n in g_flat.nodes
-        if pjax.get_primitive(n) is not None
-    }
-    self.assertIn('sin', flat_prims)
-    self.assertIn('cos', flat_prims)
-    self.assertIn('top_k', flat_prims)
-    self.assertGreater(len(g_flat.nodes), len(g_atomic.nodes))
-
-    ref = outer(vals, 2)
-    np.testing.assert_allclose(
-        Scheduler.run_graph(g_atomic, horizon=1)[0], ref, atol=1e-5
-    )
-    np.testing.assert_allclose(
-        Scheduler.run_graph(g_flat, horizon=1)[0], ref, atol=1e-5
-    )
-
-  def test_trace_jaxpr_rejects_impure_effects(self):
-    def impure_fn(x):
-      jax.debug.print('x={x}', x=x)
-      return x + 1.0
-
-    bad = pjax.jit(
-        impure_fn,
-        trace_jaxpr=True,
-        in_avals=jax.ShapeDtypeStruct((2,), jnp.float32),
-    )
-    with self.assertRaises(pjax.ImpureJaxprError):
-      build_graph(lambda: bad(Stream([jnp.ones(2, jnp.float32)])))
-
-  def test_expand_jaxpr_direct_vmap_and_rewrite_dtype_composition(self):
-    def step(x, w):
-      return jnp.tanh(x @ w + 1.0)
-
-    x_av = jax.ShapeDtypeStruct((2,), jnp.float32)
-    w_av = jax.ShapeDtypeStruct((2, 2), jnp.float32)
-    closed = jax.make_jaxpr(step)(x_av, w_av)
-
-    def prog_direct():
-      x = Stream([jnp.array([1.001, 2.0], jnp.float32)])
-      w = Stream([jnp.eye(2, dtype=jnp.float32) * 0.5])
-      return pjax.expand_jaxpr(closed, x, w, name='direct')
-
-    g = build_graph(prog_direct, optimize=True)
-    out = Scheduler.run_graph(g, horizon=1)
-    np.testing.assert_allclose(
-        out[0],
-        step(
-            jnp.array([1.001, 2.0], jnp.float32),
-            jnp.eye(2, dtype=jnp.float32) * 0.5,
-        ),
-        atol=1e-5,
-    )
-
-    # Compose `expand_jaxpr` inside composite Stage-1 `vmap` (rewrites each
-    # expanded `JaxprEqn` node cleanly!).
-    traced = pjax.jit(step, trace_jaxpr=True, in_avals=(x_av, w_av))
-    xs = jnp.array([[1.0, 2.0], [-1.0, 0.5], [0.0, -2.0]], dtype=jnp.float32)
-    w = jnp.array([[0.5, -0.2], [0.1, 0.4]], dtype=jnp.float32)
-    # pylint: disable=unnecessary-lambda
-    # Wrap in lambda so `vmap` runs its composite Stage-1 pass across the
-    # expanded `JaxprEqn` nodes rather than fast-path `_psyre_inst_func`.
-    v_out = Scheduler.run(
-        lambda: pjax.vmap(
-            lambda a, b: traced(a, b), in_axes=(0, None)
-        )(Stream([xs]), Stream([w])),
-        horizon=1,
-    )
-    # pylint: enable=unnecessary-lambda
-    np.testing.assert_allclose(
-        v_out[0], jax.vmap(step, in_axes=(0, None))(xs, w), atol=1e-5
-    )
-
-    # Compose `rewrite_dtype` (with `preferred_element_type`) & execute `bf_g`.
-    bf_g = pjax.rewrite_dtype(
-        g,
-        target_dtype=jnp.bfloat16,
-        primitives=(jax_lax.dot_general_p,),
-        preferred_element_type=jnp.float32,
-    )
-    dot_nodes = [
-        n for n in bf_g.nodes if pjax.get_primitive(n) is jax_lax.dot_general_p
-    ]
-    self.assertLen(dot_nodes, 1)
-    bf_out = Scheduler.run_graph(bf_g, horizon=1)
-    self.assertEqual(bf_out[0].dtype, jnp.float32)
-    # 1.001 rounds to 1.0 in bfloat16, proving the operand cast executed.
-    self.assertFalse(jnp.allclose(bf_out[0], out[0], atol=1e-5))
-    exp_bf = step(
-        jnp.array([1.001, 2.0], jnp.bfloat16).astype(jnp.float32),
-        jnp.eye(2, dtype=jnp.bfloat16).astype(jnp.float32) * 0.5,
-    )
-    np.testing.assert_allclose(bf_out[0], exp_bf, atol=1e-5)
-
-    # Constant folding of `iota`/`ones`, CSE across expanded eqns, & subclock.
-    def with_consts(v):
-      return jnp.sin(v) + jnp.sin(v) + jnp.arange(2, dtype=jnp.float32) + 1.0
-
-    tr_c = pjax.jit(with_consts, trace_jaxpr=True, in_avals=x_av)
-
-    def sub_prog():
-      c = Stream([True, False, True])
-      x = Stream([jnp.array([1.0, 2.0], jnp.float32)])
-      return tr_c(when(c, x + 0.0))
-
-    sg = build_graph(sub_prog, semantics=Semantics.SYNC, optimize=True)
-    self.assertLen([n for n in sg.nodes if n.op == 'sin'], 1)
-    s_out = Scheduler.run_graph(sg, horizon=3, clocks=check_clocks(sg))
-    self.assertIs(s_out[1], Absent)
-    np.testing.assert_allclose(
-        s_out[0], with_consts(jnp.array([1.0, 2.0], jnp.float32)), atol=1e-5
-    )
-
+  def test_fuse_jit_islands_automaton_and_kahn(self):
     # Inside an automaton, inactive arm stays short-circuited after fusion.
     def auto_prog():
       go_b = Stream([False, True, False])
@@ -541,15 +299,6 @@ class PsyreJaxJitTest(absltest.TestCase):
         Scheduler.run_graph(kg, horizon=2)[0],
         atol=1e-5,
     )
-
-    # Single 1-element tuple arg with `in_avals=(spec,)` under `trace_jaxpr`.
-    t1 = pjax.jit(
-        lambda pair: pair[0] + 1.0, trace_jaxpr=True, in_avals=(x_av,)
-    )
-    t1_out = Scheduler.run(
-        lambda: t1((Stream([jnp.array([1.0, 2.0], jnp.float32)]),)), horizon=1
-    )
-    np.testing.assert_allclose(t1_out[0], [2.0, 3.0])
 
   def test_fuse_jit_islands_common_prefix_across_scopes(self):
     def nested_scopes():
@@ -590,6 +339,166 @@ class PsyreJaxJitTest(absltest.TestCase):
     self.assertLen(islands_same, 1)
     self.assertEqual(fg_same.nodes[0].prefixes, (('block', 0),))
     self.assertEqual(fg_same.nodes[0].name, 'block/jit_island_0')
+
+  def test_fuse_jit_islands_preserves_post_eof_feedback_and_scalar_selectors(
+      self,
+  ):
+    def assert_close(got, ref, steps):
+      for t in range(steps):
+        np.testing.assert_allclose(got[t], ref[t], atol=1e-5)
+
+    # 1. `fby` + `post` feedback loop must not fuse across `post` (no deadlock).
+    def fby_post_prog():
+      u: Stream
+      x = fby(jnp.array(1.0, jnp.float32), lambda: u)
+      u = pjax.jnp.sin(x)
+      return pjax.jnp.add(u, post(x, 1))
+
+    g_fp = build_graph(fby_post_prog, semantics=Semantics.SYNC)
+    got_fp = Scheduler.run_graph(pjax.jit_graph(g_fp), horizon=4)
+    self.assertFalse(Scheduler.deadlocked)
+    assert_close(got_fp, Scheduler.run_graph(g_fp, horizon=4), 3)
+
+    # 2. Non-`post` exits (including start-only `fby(post(...), ...)` and
+    #    subclocked static `post`) must not be truncated by sibling `post` EOF.
+    def eof_split_prog():
+      x = fby(jnp.array(1.0, jnp.float32), jnp.array(2.0, jnp.float32))
+      y = fby(jnp.array(3.0, jnp.float32), jnp.array(4.0, jnp.float32))
+      u, a = pjax.jnp.sin(x), post(y, 1)
+      v = pjax.jnp.cos(fby(a, jnp.array(0.0, jnp.float32)))
+      return u, v, pjax.jnp.add(u, a), pjax.jnp.add(pjax.jnp.sin(a), v)
+
+    g_eof = build_graph(eof_split_prog, semantics=Semantics.SYNC)
+    u_ref, v_ref, _, _ = Scheduler.run_graph(g_eof, horizon=4)
+    u_got, v_got, _, _ = Scheduler.run_graph(pjax.jit_graph(g_eof), horizon=4)
+    assert_close(u_got, u_ref, 4)
+    assert_close(v_got, v_ref, 4)
+
+    def subclock_static_post_prog():
+      with match(Stream([True, False, True, True])) as m:
+        with case(True):
+          u = pjax.jnp.sin(Stream([jnp.array(1.0, jnp.float32)]))
+          m.u, m.s = u, pjax.jnp.add(u, post(Stream([1.0, 2.0, 3.0]), 1))
+        with default():
+          m.u = m.s = jnp.array(0.0, jnp.float32)
+      return m.u, m.s
+
+    g_sub = build_graph(subclock_static_post_prog, semantics=Semantics.SYNC)
+    assert_close(
+        Scheduler.run_graph(pjax.jit_graph(g_sub), horizon=4)[0],
+        Scheduler.run_graph(g_sub, horizon=4)[0],
+        4,
+    )
+
+    # 3. Host scalar `Stream` ops (1-hop and multi-hop) feeding `match()`,
+    #    `when()`, `is_()`, or `__getitem__` index stay Python scalars, and
+    #    static index keys with `.children` are not treated as call templates.
+    class _KeyWithChildren:
+      children = None
+
+    key_obj = _KeyWithChildren()
+
+    def selector_exit_prog():
+      k = Stream([0, 1, 2]) + 1
+      k2 = k + 1
+      y = pjax.jnp.sin(Stream([jnp.array(0.5, jnp.float32)])) + k
+      with match(k2) as m:
+        with case(2):
+          m.out = 10
+        with default():
+          m.out = 20
+      w = when(k, Stream([100, 200, 300]), values=1)
+      return (
+          y,
+          m.out,
+          w,
+          is_(k2, 3),
+          Stream([(10, 20, 30, 40)])[k],
+          Stream([{key_obj: 7}])[key_obj],
+      )
+
+    g_sel = build_graph(selector_exit_prog, semantics=Semantics.SYNC)
+    _, m_got, w_got, eq_got, idx_got, key_got = Scheduler.run_graph(
+        pjax.jit_graph(g_sel), horizon=3
+    )
+    self.assertEqual(
+        (m_got, w_got[0], eq_got, idx_got, key_got),
+        ([10, 20, 20], 100, [False, True, False], [20, 30, 40], [7, 7, 7]),
+    )
+
+    # 4. `min_nodes=1` is idempotent on already-fused islands.
+    g_single = build_graph(
+        lambda: pjax.jnp.sin(Stream([jnp.array(1.0, jnp.float32)]))
+    )
+    f1, i1 = pjax.fuse_jit_islands(g_single, min_nodes=1)
+    self.assertLen(i1, 1)
+    _, i2 = pjax.fuse_jit_islands(f1, min_nodes=1)
+    self.assertEmpty(i2)
+
+  def test_fuse_core_pack_and_unpack_stream_with_jax_nodes(self):
+    def prog():
+      x = Stream([jnp.array(2.0, jnp.float32), jnp.array(4.0, jnp.float32)])
+      y = Stream([jnp.array(3.0, jnp.float32), jnp.array(5.0, jnp.float32)])
+      packed = pack_stream({'a': pjax.jnp.sin(x), 'b': pjax.jnp.cos(y)})
+      unpacked = unpack_stream(packed, {'a': 0, 'b': 0})
+      return pjax.jnp.add(unpacked['a'], unpacked['b'])
+
+    raw = build_graph(prog, semantics=Semantics.SYNC)
+    fused, islands = pjax.fuse_jit_islands(raw)
+    self.assertLen(islands, 1)
+    self.assertIn('pack_stream', islands[0].node_names)
+    self.assertIn('unpack_stream', islands[0].node_names)
+    ref = Scheduler.run_graph(raw, horizon=2)
+    got = Scheduler.run_graph(fused, horizon=2)
+    for t in range(2):
+      np.testing.assert_allclose(got[t], ref[t], atol=1e-5)
+
+    # Non-JAX payloads and host scalar selectors packed via core `pack_stream`
+    # / `unpack_stream` must NOT enter `jax.jit` islands.
+    def mixed_pack_prog():
+      x = Stream([jnp.array(1.0, jnp.float32), jnp.array(2.0, jnp.float32)])
+      tags = Stream(['a', 'b'])
+      k = Stream([0, 1]) + 1
+      p_str = pack_stream((pjax.jnp.sin(x), tags, 'lit'))
+      a_s, t_s, l_s = unpack_stream(p_str, 3)
+      p_jcons = pack_stream((pjax.jnp.sin(x), tags))
+      _, t_j = pjax.unpack_stream(p_jcons, 2)
+      j_head = pjax.lift(lambda pair: jnp.sin(pair[0]), pure=True)(p_jcons)
+      p_sel = pack_stream({'x': pjax.jnp.sin(x), 'k': k})
+      u_sel = unpack_stream(p_sel, {'x': 0, 'k': 0})
+      with match(u_sel['k']) as m:
+        with case(1):
+          m.out = 10
+        with default():
+          m.out = 20
+      return (
+          pjax.jnp.cos(a_s),
+          t_s,
+          l_s,
+          t_j,
+          j_head,
+          pjax.jnp.cos(u_sel['x']),
+          m.out,
+      )
+
+    g_mix = build_graph(mixed_pack_prog, semantics=Semantics.SYNC)
+    _, t_got, l_got, tj_got, _, _, m_got = Scheduler.run_graph(
+        pjax.jit_graph(g_mix), horizon=2
+    )
+    self.assertEqual(
+        (t_got, l_got, tj_got, m_got),
+        (['a', 'b'], ['lit', 'lit'], ['a', 'b'], [10, 20]),
+    )
+
+    # `jit` rejects impure JAX ops, host `to_numpy`, and inherits `pure=False`.
+    for bad_fn, pat in (
+        (jax.debug.print, 'Impure/IO'),
+        (pjax.to_numpy, 'host NumPy'),
+    ):
+      with self.assertRaisesRegex(TypeError, pat):
+        pjax.jit(bad_fn)
+    impure_j = pjax.jit(pjax.lift(lambda x: x + 1, pure=False))
+    self.assertFalse(getattr(impure_j, '_psyre_pure', True))
 
 
 if __name__ == '__main__':

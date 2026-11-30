@@ -79,10 +79,11 @@ named `merge`, `when`, `fby`, `ifthenelse`, etc.:
   `when`/`whennot`, `post`, `fby`/`morph`, `current`/`ifthenelse`, and
   `merge`/`switch` shared by `is_bool_stream`, scalar inference, and
   `optimization._selector_tag_domain`.
-- **Reset-clock inheritance (`inherits_reset_clock`)**: `True` only for stateful
-  `pre`, `fby`, and `static_stream`, enabling manual subclocked resets and
-  synthetic latches while keeping bare subclock resets on `counter`/`morph`/
-  `prefix_sum`/`scan` checked against matching arms.
+- **Reset-clock inheritance**: Any stateful node (`is_stateful == True`,
+  including `pre`, `fby`, `static_stream`, `counter`, `morph`, `prefix_sum`,
+  `scan`, `post`, `current`, `buffer`, and `@psyre_sequ`/`@psyre_loop`
+  generators) with no dynamic `rate_inputs()` inherits the deepest enclosing
+  `reset(...)` clock compatible with its `arms` scope.
 
 ### Coinductive Boolean Classification & Shared Selector Unwrapping
 
@@ -130,7 +131,7 @@ Re-exported from top-level `psyre`.
   `merge_arms: tuple[tuple[ArmScope, ...], ...] | None`.
 - **Properties & methods**: `is_resolved`, `resolve(*, inputs, resets=())`,
   `input_streams()`, `rate_inputs()`, `is_primitive(*ops)`,
-  `is_stream_op(*ops)`, `is_static_stream()`, `inherits_reset_clock()`,
+  `is_stream_op(*ops)`, `is_static_stream()`,
   `arms_at_reset(reset_index)`, `prefixes_at_reset(reset_index)`,
   `value_forward_args(args=None)`, `instantaneous_input_streams()`,
   `delayed_input_streams()`.

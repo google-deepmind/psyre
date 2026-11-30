@@ -127,6 +127,8 @@ class GraphBuilder:
   - `next_fsm_id() -> int`: Allocates sequential IDs for anonymous `automaton()`
     prefixes (`fsm_0`, `fsm_1`, …).
   - `add_stream(stream: Stream) -> Stream`
+  - `resolve_stream(stream_or_thunk: Any) -> Stream` (staticmethod delegating to
+    `psyre.stream.resolve_stream`)
   - `add_loop_node(step_func, *args, _prepare=None, **kwargs) -> Stream`:
     Validates active builder, runs `_prepare`, attaches qualified prefix name,
     records pending inputs/resets, and returns the output `Stream`.
@@ -135,6 +137,9 @@ class GraphBuilder:
     `source`.
   - `is_bool_stream(stream: Stream) -> bool`: Pre-resolution boolean stream
     check inspecting pending unresolved node inputs.
+  - `arm_is_stateless(arm_scope, *, extra_values=())`:
+    Returns `True` when `arm_scope` contains no stateful nodes, deferred thunks,
+    or raw non-1-periodic literals (`list`, `StaticWord`, `StaticSequence`).
   - `bind_output(output: Any) -> None`
   - `resolve_pending_nodes(start_idx: int, resolve_fn: Callable[[Any], Stream]) -> int`
   - `finalize(resolve_fn: Callable[[Any], Stream] = resolve_stream) -> Graph`

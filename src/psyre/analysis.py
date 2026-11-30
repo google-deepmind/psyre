@@ -123,6 +123,65 @@ def _extract_shortest_cycle(
   return tuple(nodes[node_id] for node_id in rotated)
 
 
+def _find_nonpositive_delay_cycle(
+    graph: Graph, nodes: Sequence[Node]
+) -> tuple[Node, ...] | None:
+  """Detects any cycle with total signed delay <= 0 when `post` is present."""
+  if not any(node.is_primitive('post') for node in nodes):
+    return None
+  num_nodes = len(nodes)
+  # Scaling integer delay weights by `(N + 1)` and subtracting `1` maps every
+  # elementary cycle of length `L <= N` and delay `W <= 0` strictly below 0
+  # while keeping every causal cycle (`W >= 1`) strictly positive.
+  scale = num_nodes + 1
+  edges: list[tuple[int, int, int]] = []
+  for node in nodes:
+    delay = int(node.kwargs.get('n', 1))
+    is_fby = node.is_primitive('fby')
+    base_w = (
+        delay
+        if node.is_primitive('pre')
+        else (-delay if node.is_primitive('post') else 0)
+    )
+    for port_idx, stream in enumerate(node.inputs):
+      prod = graph.producer(stream)
+      if prod is not None:
+        w = (0 if port_idx == 0 else delay) if is_fby else base_w
+        edges.append((prod.id, node.id, w * scale - 1))
+    for stream in node.resets:
+      prod = graph.producer(stream)
+      if prod is not None:
+        edges.append((prod.id, node.id, -1))
+
+  dist = [0] * num_nodes
+  parent = [-1] * num_nodes
+  updated = -1
+  for _ in range(num_nodes):
+    updated = -1
+    for u, v, w in edges:
+      cand = dist[u] + w
+      if cand < dist[v]:
+        dist[v] = cand
+        parent[v] = u
+        if updated == -1:
+          updated = v
+    if updated == -1:
+      return None
+
+  curr = updated
+  for _ in range(num_nodes):
+    curr = parent[curr]
+  cycle_ids = [curr]
+  nxt = parent[curr]
+  while nxt != curr:
+    cycle_ids.append(nxt)
+    nxt = parent[nxt]
+  cycle_ids.reverse()
+  min_pos = min(range(len(cycle_ids)), key=cycle_ids.__getitem__)
+  rotated = cycle_ids[min_pos:] + cycle_ids[:min_pos]
+  return tuple(nodes[node_id] for node_id in rotated)
+
+
 def find_instantaneous_cycle(graph: Graph) -> tuple[Node, ...] | None:
   """Finds a deterministic elementary instantaneous cycle if present.
 
@@ -130,12 +189,14 @@ def find_instantaneous_cycle(graph: Graph) -> tuple[Node, ...] | None:
   deterministic seed node (`seed_id` reached by walking backward from the
   lowest-ID node remaining after peeling). Note that if `graph` contains
   multiple disconnected cycles, this need not be the globally shortest cycle.
+  When the graph contains `post` (negative delay `-n`), also rejects any
+  feedback cycle whose total signed delay is `<= 0`.
 
   Args:
     graph: Finalized Psyre `Graph` to inspect.
 
   Returns:
-    A non-empty tuple of `Node`s forming an elementary instantaneous cycle
+    A non-empty tuple of `Node`s forming an elementary non-causal cycle
     rotated to start at the minimum node ID, or `None` if `graph` is causal.
 
   Raises:
@@ -143,7 +204,7 @@ def find_instantaneous_cycle(graph: Graph) -> tuple[Node, ...] | None:
   """
   nodes, order, preds, succs, in_deg = _peel_causal_prefix(graph)
   if len(order) == len(nodes):
-    return None
+    return _find_nonpositive_delay_cycle(graph, nodes)
   return _extract_shortest_cycle(nodes, preds, succs, in_deg)
 
 
@@ -179,6 +240,9 @@ def topological_sort(graph: Graph) -> tuple[Node, ...]:
   nodes, order, preds, succs, in_deg = _peel_causal_prefix(graph)
   if len(order) < len(nodes):
     raise CausalityError(_extract_shortest_cycle(nodes, preds, succs, in_deg))
+  delay_cycle = _find_nonpositive_delay_cycle(graph, nodes)
+  if delay_cycle is not None:
+    raise CausalityError(delay_cycle)
   return tuple(order)
 
 

@@ -80,14 +80,14 @@ unification:
    - Unifies `node_term` with all non-polymorphic `rate_inputs()`.
    - Defers input-free nodes with arm scopes (`node.arms` on stateful or
      input-bearing nodes; zero-input stateless nodes such as `random_stream()`
-     stay on `BASE_CLOCK`) or reset-clock inheritance (`pre`, `fby`,
-     `static_stream`) so they anchor to their scope clocks rather than premature
-     `BASE_CLOCK`.
+     stay on `BASE_CLOCK`) or stateful reset scopes (`node.is_stateful` with
+     dynamic `node.resets`) so they anchor to their scope clocks rather than
+     premature `BASE_CLOCK`.
    - Emits output `_OnTerm` constraints for `when`, `whennot`, and `buffer`, and
      subclock port constraints for `merge` arms (`1 + idx`) and `buffer` input
      port `0`.
 3. **Phase 2 (Grounding)**: Grounds any remaining free `_ClockVar`s in priority
-   order: enclosing scope defaults (`arms` / `inherits_reset_clock` resets),
+   order: enclosing scope defaults (`arms` / stateful `resets`),
    deepest `current` consumers (for unbound `i_stream`), and finally
    `BASE_CLOCK`.
 4. **Phase 3 (Materialization & Validation)**:
@@ -187,6 +187,12 @@ Immutable query table returned by `check_clocks(graph)`:
   clock for each enclosing `ArmScope` on `node`.
 - `node_activity_clocks(node: Node) -> tuple[Clock, ...]`: All prefix clocks
   from root down to `node_clock(node)`.
+- `stream_clocks(streams=None) -> dict[str, Clock]`: Maps each label in
+  `streams: Mapping[str, Stream] | None` (defaulting to `graph.output` when it
+  is a `Mapping[str, Stream]`) to its `stream_clock`.
+- `format_clocks(streams=None, *, indent: str = '  ') -> str`: Formats aligned
+  `name : clock` lines for `streams: Mapping[str, Stream] | None` (defaulting
+  to `graph.output`).
 
 ### `check_clocks`
 

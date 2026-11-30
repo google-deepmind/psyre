@@ -1285,6 +1285,157 @@ class AutomatonTest(absltest.TestCase):
       with self.assertRaisesRegex(TypeError, 'scalar truth value'):
         build_graph(bad_prog)
 
+  def test_stateless_target_reset_elision_and_thunk_conservatism(self):
+    def mixed_stateful_automaton(explicit_reset_false: bool):
+      def prog():
+        go = Stream([False, True, False, False, True, False], name='go')
+        stop = Stream([False, False, False, True, False, False], name='stop')
+        with automaton(init='IDLE', name='m') as fsm:
+          with state('IDLE', unless(go, 'RUN')):
+            fsm.y = 0
+          with state(
+              'RUN',
+              unless(stop, 'IDLE', reset=not explicit_reset_false),
+          ):
+            fsm.y = counter(start=1, name='c')
+        return fsm.y
+
+      return prog
+
+    g_auto = build_graph(mixed_stateful_automaton(False))
+    g_manual = build_graph(mixed_stateful_automaton(True))
+    self.assertEqual(len(g_auto.nodes), len(g_manual.nodes))
+    for sem in (Semantics.SYNC, Semantics.KAHN):
+      with self.subTest(semantics=sem):
+        self.assertEqual(
+            Scheduler.run(
+                mixed_stateful_automaton(False), horizon=6, semantics=sem
+            ),
+            [0, 1, 2, 0, 1, 2],
+        )
+
+    # Weak transition targeting a state whose stateful node lives inside a
+    # deferred thunk must NOT elide its reset.
+    def deferred_stateful_target():
+      flip = when(
+          Stream(True),
+          Stream([True, False, True, True, False, False], name='flip'),
+      )
+      with automaton(init='A', name='m') as fsm:
+        with state('A'):
+          fsm.y = 0
+          until(flip, 'B')
+        with state('B'):
+          fsm.y = lambda: counter(start=10, name='late_c')
+          until(flip, 'A')
+      return fsm.y
+
+    self.assertEqual(
+        Scheduler.run(deferred_stateful_target, horizon=6),
+        [0, 10, 11, 0, 10, 11],
+    )
+
+    # Strong transition targeting a stateless state drops `state_r` when all
+    # resets come solely from weak transitions (`r_stream is pnr_stream`).
+    def weak_into_stateful_strong_into_stateless():
+      go = when(Stream(True), Stream([True, False, False, True, False]))
+      abort = Stream([False, False, True, False, False])
+      with automaton(init='IDLE', name='m') as fsm:
+        with state('IDLE'):
+          fsm.y = 0
+          until(go, 'RUN')
+        with state('RUN', unless(abort, 'IDLE')):
+          fsm.y = counter(start=1)
+      return fsm.y
+
+    g_ws = build_graph(weak_into_stateful_strong_into_stateless)
+    self.assertNotIn('m/state_r', [n.name for n in g_ws.nodes])
+    self.assertEqual(
+        Scheduler.run_graph(g_ws, horizon=5), [0, 1, 0, 0, 1]
+    )
+
+    # Higher-priority strong transition targeting a stateless state leaves a
+    # lower-priority reset expression unwrapped (don't-care `reset_acc`).
+    def prioritized_dont_care():
+      off = Stream([False, False, False, True, False], name='off')
+      go = Stream([False, True, False, False, True], name='go')
+      with automaton(init='STANDBY', name='m') as fsm:
+        with state('OFF', unless(go, 'RUN')):
+          fsm.y = 0
+        with state('STANDBY', unless(off, 'OFF'), unless(go, 'RUN')):
+          fsm.y = 0
+        with state('RUN', unless(off, 'OFF')):
+          fsm.y = counter(start=1)
+      return fsm.y
+
+    g_dc = build_graph(prioritized_dont_care)
+    self.assertEqual(
+        [n.op for n in g_dc.nodes].count('ifthenelse'), 4
+    )
+    for sem in (Semantics.SYNC, Semantics.KAHN):
+      with self.subTest(prioritized_semantics=sem):
+        self.assertEqual(
+            Scheduler.run(prioritized_dont_care, horizon=5, semantics=sem),
+            [0, 1, 2, 0, 1],
+        )
+
+    # Raw non-1-periodic literals (`list`, tuple-wrapped `list`, `until` timer)
+    # materialize stateful `static_stream` nodes on finalization and must NOT
+    # be classified as stateless (regression for P0 reset-elision bug).
+    def raw_list_output_resets_on_reentry():
+      go = when(Stream(True), Stream([True, False, False, True, False, False]))
+      back = when(
+          Stream(True), Stream([False, False, True, False, False, False])
+      )
+      with automaton(init='A', name='raw_seq') as fsm:
+        with state('A'):
+          fsm.out = 0
+          until(go, 'B', reset=True)
+        with state('B'):
+          fsm.out = [10, 20, 30]
+          until(back, 'A', reset=True)
+      return fsm.out
+
+    def raw_list_timer_resets_on_reentry():
+      with automaton(init='A', name='raw_timer') as fsm:
+        with state('A'):
+          fsm.out = 0
+          until(True, 'B', reset=True)
+        with state('B'):
+          fsm.out = 1
+          until([False, True], 'A', reset=True)
+      return fsm.out
+
+    for sem in (Semantics.SYNC, Semantics.KAHN):
+      with self.subTest(raw_list_semantics=sem):
+        self.assertEqual(
+            Scheduler.run(
+                raw_list_output_resets_on_reentry, horizon=6, semantics=sem
+            ),
+            [0, 10, 20, 0, 10, 20],
+        )
+        self.assertEqual(
+            Scheduler.run(
+                raw_list_timer_resets_on_reentry, horizon=6, semantics=sem
+            ),
+            [0, 1, 1, 0, 1, 1],
+        )
+
+    # Unhashable weak transition target must raise ValueError (not TypeError)
+    # even when the automaton contains stateless states.
+    def unhashable_weak_target():
+      with automaton(init='A') as fsm:
+        with state('A'):
+          fsm.out = 0
+          until(True, ['A', 'B'])
+      return fsm.out
+
+    self._assert_psyre_error(
+        unhashable_weak_target,
+        ValueError,
+        'Transition target.*does not match any state',
+    )
+
 
 if __name__ == '__main__':
   absltest.main()

@@ -45,27 +45,53 @@ from psyre.common import (
     prepare_switch,
     prepare_when,
     prepare_whennot,
-    psyre_comb,
     psyre_loop,
     psyre_sequ,
     pull,
     pull_all,
     register_primitives,
 )
+# Re-export semantics-independent pure combinational primitives so
+# `register_primitives(Semantics.SYNC, ...)` exposes them alongside SYNC loops.
+from psyre.common_primitives import (  # pylint: disable=unused-import
+    ifthenelse,
+    is_,
+    is_not,
+    pack_stream,
+    to_bool,
+    to_float,
+    to_int,
+    unpack_stream,
+)
 from psyre.stream import StreamPort
 
 # pylint: enable=g-importing-member,g-multiple-import
 
-
-@psyre_comb(pure=True)
-def ifthenelse(c, t, f):
-  """Length-preserving strictly scalar multiplexer (`t if c else f`).
-
-  Evaluates `c` as a Python scalar truth value. For elementwise selection over
-  NumPy or JAX boolean arrays, use `np.where`, `jnp.where`, or `jax.lax.select`
-  instead.
-  """
-  return t if c else f
+__all__ = (
+    'buffer',
+    'counter',
+    'current',
+    'fby',
+    'fby_step',
+    'fby_step_1',
+    'ifthenelse',
+    'is_',
+    'is_not',
+    'merge',
+    'morph',
+    'pack_stream',
+    'post',
+    'pre',
+    'prefix_sum',
+    'scan',
+    'switch',
+    'to_bool',
+    'to_float',
+    'to_int',
+    'unpack_stream',
+    'when',
+    'whennot',
+)
 
 
 @psyre_loop(prepare=prepare_when)
@@ -141,10 +167,10 @@ async def buffer(o_stream, i_stream, i_p_stream, o_p_stream, *, size=1):
     if start:
       buf = RingBuffer(size)
     if pull_p:
-      buf.pull(await pull(i_stream))
+      buf.enqueue(await pull(i_stream))
     else:
       i_stream.skip_absent()
-    o_stream.push(buf.push() if push_p else Absent)
+    o_stream.push(buf.dequeue() if push_p else Absent)
 
 
 async def fby_step_1(
@@ -207,16 +233,14 @@ async def fby_step(
   Yields:
     None at each tick while receiving the start/reset flag (`bool` or `Absent`).
   """
-  # O(1)-per-tick equivalent of `n` chained `fby_step_1` stages:
-  # - `j_ticks`: interlock queue (True = active tick, False = deferred `Absent`
-  #   tick) so `j_stream.skip_absent()` stays behind the `n - 1` active-tick
-  #   lag and never overtakes buffered active slots.
-  # - `active_lag`: count of `True` entries currently queued in `j_ticks`.
+  # O(1)-per-tick and O(n)-space equivalent of `n` chained `fby_step_1` stages:
+  # - `absent_after`: run-length-encoded deque storing the count of contiguous
+  #   deferred `Absent` ticks following each queued active tick (`len <= n`),
+  #   keeping `j_stream.skip_absent()` behind the `n - 1` active-tick lag.
   # - `init_held`/`rem`: active reset fill counter emitting `init_held` for `n`
   #   active ticks after start or any reset before releasing `state`.
   # - `state`: tail register emitted once `rem == 0`.
-  j_ticks: collections.deque[bool] = collections.deque()
-  active_lag = 0
+  absent_after: collections.deque[int] = collections.deque()
   init_held: Any = Bottom
   state: Any = Bottom
   rem = 0
@@ -227,9 +251,9 @@ async def fby_step(
       if i_stream is not None:
         i_stream.skip_absent()
       o_stream.push(Absent)
-      if active_lag:
+      if absent_after:
         # Defer the `Absent` skip until buffered active ticks drain past `j`.
-        j_ticks.append(False)
+        absent_after[-1] += 1
       else:
         j_stream.skip_absent()
       continue
@@ -243,16 +267,13 @@ async def fby_step(
       o_stream.push(init_held)
     else:
       o_stream.push(state)
-    j_ticks.append(True)
-    active_lag += 1
-    if active_lag == n:
+    absent_after.append(0)
+    if len(absent_after) == n:
       # Lag of `n - 1` active ticks is full: advance `state` by one `j` tick
       # and drain any contiguous deferred `Absent` ticks immediately behind it.
-      j_ticks.popleft()
-      active_lag -= 1
+      deferred_absents = absent_after.popleft()
       state = await pull(j_stream)
-      while j_ticks and not j_ticks[0]:
-        j_ticks.popleft()
+      for _ in range(deferred_absents):
         j_stream.skip_absent()
 
 
@@ -332,34 +353,53 @@ async def current(o_stream, b_stream, i_stream, default_stream):
       i_stream.skip()
 
 
-@psyre_sequ(prepare=prepare_counter)
-def counter(init_val, tick_val=True, max_val=UNSET):
+@psyre_sequ(prepare=prepare_counter, static_literals=False)
+def counter(init_val, tick_val=True, max_val=UNSET, mod_val=UNSET):
   """Resettable integer counter enabled by `tick_val` from `init_val`."""
   has_max = max_val is not UNSET
+  has_mod = mod_val is not UNSET
+  if has_mod:
+    if has_max and max_val is not None:
+      raise ValueError('counter cannot specify both max_val and mod_val.')
+    if init_val < 0:
+      raise ValueError(
+          'counter start must be non-negative when mod_val is set, '
+          f'got {init_val!r}.'
+      )
   cur = init_val
   while True:
-    if has_max and max_val is not None:
+    if has_mod and mod_val is not None:
+      if isinstance(mod_val, bool) or mod_val <= 0:
+        raise ValueError(f'counter mod_val must be positive, got {mod_val!r}.')
+      cur = cur % mod_val
+    elif has_max and max_val is not None:
       cur = min(cur, max_val)
     out = cur
     if tick_val:
       cur = cur + 1
     sent = yield out
-    if has_max:
+    if has_mod:
+      _, tick_val, _, mod_val = sent
+    elif has_max:
       _, tick_val, max_val = sent
     else:
       _, tick_val = sent
 
 
-@psyre_sequ(prepare=prepare_prefix_sum)
-def prefix_sum(data_val, init_val):
-  """Resettable running sum of an input stream starting from init_val."""
-  acc = init_val
+@psyre_sequ(prepare=prepare_prefix_sum, static_literals=False)
+def prefix_sum(data_val, init_val=UNSET):
+  """Resettable running sum of `data_val`, optionally seeded by `init_val`."""
+  has_init = init_val is not UNSET
+  acc = init_val + data_val if has_init else data_val
   while True:
+    sent = yield acc
+    data_val = sent[0] if has_init else sent
     acc = acc + data_val
-    data_val, _ = yield acc
 
 
-@psyre_sequ(prepare=prepare_scan, static_argnames=('bin_op',))
+@psyre_sequ(
+    prepare=prepare_scan, static_argnames=('bin_op',), static_literals=False
+)
 def scan(data_val, *, bin_op):
   """Applies binary stream operator bin_op cumulatively across data_val."""
   acc = data_val
@@ -371,18 +411,19 @@ def scan(data_val, *, bin_op):
 @psyre_loop(prepare=prepare_post)
 async def post(o_stream, i_stream, *, n: int = 1):
   """Post node equivalent to n chained `post` stages."""
+  # `post` stays stateful (`async def` generator) so `lower_resets` delivers
+  # `start is Absent` on inactive `SYNC` ticks and `primed` persists across
+  # ticks. Lookahead crosses reset boundaries without rewinding `i_stream`
+  # (rewinding to `o_stream.index` and re-skipping `n` active ticks lands on
+  # the exact slot `i_stream` already occupies under both `SYNC` and `KAHN`).
+  primed = False
   while True:
     start = yield
     if start is Absent:
-      # Inactive tick: emit `Absent` without advancing `i_stream` (its ahead
-      # cursor already stays parked at or ahead of the next active index).
       o_stream.push(Absent)
       continue
-    if start:
-      # Rewind lookahead cursor to the output index on start/reset and drop
-      # `n` active ticks (`Scheduler` tracks `(in_port, o_port)` watermarks so
-      # slot `o_stream.index` is never evicted before reset completes).
-      i_stream.index = o_stream.index
+    if not primed:
+      primed = True
       for _ in range(n):
         while (await pull(i_stream)) is Absent:
           pass

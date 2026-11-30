@@ -28,6 +28,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 from typing import Any
 
 from psyre import analysis
@@ -39,14 +40,34 @@ from psyre import stream as stream_lib
 import pydot
 
 RankDir = gui.RankDir
+SplineMode = gui.SplineMode
 GraphVisualization = gui.GraphVisualization
+
+_DOT_SPLINE_MODES: Mapping[str, str] = {
+    'spline': 'true',
+    'rounded': 'polyline',
+    'polyline': 'polyline',
+    'curved': 'curved',
+    'ortho': 'ortho',
+    'line': 'line',
+}
 
 _SELECTOR_OPS = ('when', 'whennot')
 _MUX_OPS = ('merge', 'switch')
 _FBY_LIKE_OPS = ('fby', 'pre')
+_COUNTED_STATEFUL_OPS = (*_FBY_LIKE_OPS, 'post', 'morph')
+_COUNTER_PORT_LABELS: Mapping[int, str] = {
+    0: 'start',
+    1: 'tick',
+    2: 'max',
+    3: '%',
+}
 _NET_REF_THRESHOLD = 80
+_BROADCAST_FANOUT_THRESHOLD = 8
 _FONT = '"Helvetica"'
 _SLUG_RE = re.compile(r'[^A-Za-z0-9_]+')
+_GRID_NAME_RE = re.compile(r'^(?P<stem>.+)_(?P<row>\d+)_(?P<col>\d+)$')
+_ANON_OUT_RE = re.compile(r'out(\[\d+\])*')
 
 _BINARY_OP_GLYPHS: Mapping[str, str] = {
     'add': '+',
@@ -79,7 +100,6 @@ _DUNDER_OP_GLYPHS: Mapping[str, str] = {
 }
 _DUNDER_GLYPH_SET = frozenset(_DUNDER_OP_GLYPHS.values())
 
-# Auto-generated or alias node local names that differ from `node.op`.
 _DEFAULT_NODE_LOCAL_NAMES = frozenset({
     'case',
     'last',
@@ -94,11 +114,112 @@ _DEFAULT_NODE_LOCAL_NAMES = frozenset({
     'whennot',
 })
 
-
 _DOT_INSTALL_HINT = (
     'Install Graphviz so `dot` is on PATH (e.g. `apt install graphviz` or '
     '`brew install graphviz`), or pass `dot_prog=/path/to/dot`.'
 )
+
+
+def _fmt_dot_attrs(attrs: Mapping[str, Any]) -> str:
+  if not attrs:
+    return ''
+  return ' [' + ', '.join(f'{k}={v}' for k, v in attrs.items()) + ']'
+
+
+class _FastNode:
+  """Lightweight direct-DOT node stand-in avoiding `pydot` quoting overhead."""
+
+  __slots__ = ('name', 'attrs')
+
+  def __init__(self, name: str, **attrs: Any) -> None:
+    self.name = name
+    self.attrs = attrs
+
+  def set(self, key: str, value: Any) -> None:
+    self.attrs[key] = value
+
+  def write_to(self, out: list[str]) -> None:
+    out.append(f'{self.name}{_fmt_dot_attrs(self.attrs)};')
+
+
+class _FastGraph:
+  """Lightweight direct-DOT container for `digraph`, `cluster`, and `subgraph`."""
+
+  __slots__ = ('header', 'attrs', 'items')
+
+  def __init__(self, header: str, **attrs: Any) -> None:
+    self.header, self.attrs, self.items = header, attrs, []
+
+  def add_node(self, node: _FastNode) -> None:
+    self.items.append(node)
+
+  def add_edge(self, edge: str) -> None:
+    self.items.append(edge)
+
+  def add_subgraph(self, sg: '_FastGraph') -> None:
+    self.items.append(sg)
+
+  def set(self, key: str, value: Any) -> None:
+    self.attrs[key] = value
+
+  def write_to(self, out: list[str]) -> None:
+    out.append(f'{self.header} {{')
+    out.extend(f'{k}={v};' for k, v in self.attrs.items())
+    for item in self.items:
+      if isinstance(item, str):
+        out.append(item)
+      else:
+        item.write_to(out)
+    out.append('}')
+
+  def to_string(self) -> str:
+    out: list[str] = []
+    self.write_to(out)
+    return '\n'.join(out)
+
+
+class _ReachDAG:
+  """Incremental bitset reachability tracker over DOT node identifiers."""
+
+  __slots__ = ('_ids', '_reach', '_rev')
+
+  def __init__(self) -> None:
+    self._ids: dict[str, int] = {}
+    self._reach: list[int] = []
+    self._rev: list[list[int]] = []
+
+  def _idx(self, key: str) -> int:
+    idx = self._ids.get(key)
+    if idx is None:
+      idx = len(self._reach)
+      self._ids[key] = idx
+      self._reach.append(0)
+      self._rev.append([])
+    return idx
+
+  def can_reach(self, start: str, target: str) -> bool:
+    if start == target:
+      return True
+    u, v = self._ids.get(start), self._ids.get(target)
+    return u is not None and v is not None and bool((self._reach[u] >> v) & 1)
+
+  def add_edge(self, src: str, dst: str) -> None:
+    """Records constrained edge `src -> dst` and propagates reachability."""
+    if src == dst:
+      return
+    u, v = self._idx(src), self._idx(dst)
+    add_mask = (1 << v) | self._reach[v]
+    if (self._reach[u] & add_mask) == add_mask:
+      return
+    self._rev[v].append(u)
+    stack = [u]
+    while stack:
+      curr = stack.pop()
+      cur_mask = self._reach[curr]
+      new_mask = cur_mask | add_mask
+      if new_mask != cur_mask:
+        self._reach[curr] = new_mask
+        stack.extend(self._rev[curr])
 
 
 def _get_dot_binary(dot_prog: str | None = None) -> str:
@@ -110,12 +231,11 @@ def _get_dot_binary(dot_prog: str | None = None) -> str:
   )
   if os.path.isfile(bundled) and os.access(bundled, os.X_OK):
     return bundled
-  found = shutil.which('dot')
-  if found is None:
-    raise FileNotFoundError(
-        f'Graphviz `dot` executable not found on PATH. {_DOT_INSTALL_HINT}'
-    )
-  return found
+  if (found := shutil.which('dot')) is not None:
+    return found
+  raise FileNotFoundError(
+      f'Graphviz `dot` executable not found on PATH. {_DOT_INSTALL_HINT}'
+  )
 
 
 def _run_dot_svg(dot_src: str, prog: str) -> str:
@@ -132,24 +252,22 @@ def _run_dot_svg(dot_src: str, prog: str) -> str:
         f'Graphviz executable {prog!r} not found. {_DOT_INSTALL_HINT}'
     ) from err
   err_msg = proc.stderr.decode('utf-8', errors='replace').strip()
-  has_svg = b'<svg' in proc.stdout and b'</svg>' in proc.stdout
-  if not has_svg:
+  if b'<svg' not in proc.stdout or b'</svg>' not in proc.stdout:
     raise RuntimeError(
         f'Graphviz dot failed (code {proc.returncode}): '
         f'{err_msg or "missing <svg> output"}'
     )
   if proc.returncode != 0:
-    # Retain noisy headless/container font warnings when dot wrote valid SVG.
     common.logger.warning(
-        'Graphviz dot exited with code %d while emitting SVG: %s',
+        'Graphviz dot exited with code %d but produced valid SVG: %s',
         proc.returncode,
-        err_msg[:240],
+        err_msg or '(no stderr)',
     )
   return proc.stdout.decode('utf-8')
 
 
 def _quote_dot(text: str) -> str:
-  """Quotes an arbitrary string safely for pydot / Graphviz DOT syntax."""
+  """Quotes an arbitrary string safely for Graphviz DOT syntax."""
   escaped = (
       text.replace('\\', '\\\\')
       .replace('"', '\\"')
@@ -157,6 +275,17 @@ def _quote_dot(text: str) -> str:
       .replace('\n', '\\n')
   )
   return f'"{escaped}"'
+
+
+def _left_port_col_pt(port_labels: tuple[str, ...]) -> float:
+  """Returns reserved left-column width in points for interior pin labels."""
+  non_empty = [p for p in port_labels if p]
+  if not non_empty:
+    return 0.0
+  return (
+      max((10.0 if p == 'tick' else 4.5) + 4.8 * len(p) for p in non_empty)
+      + 6.0
+  )
 
 
 def _format_dot_label(
@@ -167,15 +296,13 @@ def _format_dot_label(
     min_width_in: float = 0.0,
     min_height_in: float = 0.0,
     pad_pt: int = 6,
+    left_pad_pt: int = 0,
 ) -> str:
   """Formats a DOT node label, adding vertical left input ports in LR mode."""
   if rankdir != 'LR' or num_left_inputs < 2:
     return _quote_dot(label)
-  # Use an invisible zero-width left column of `<TD PORT="in{idx}">` cells
-  # alongside a single ROWSPAN label cell so multi-input edges attach vertically
-  # spaced on the west border instead of overlapping at one compass point.
   escaped = html.escape(label).replace('\n', '<BR/>')
-  w_pt = max(0, round(min_width_in * 72.0))
+  w_pt = max(0, round(min_width_in * 72.0) - left_pad_pt)
   h_pt = max(14 * num_left_inputs, round(min_height_in * 72.0))
   row_h = max(12, h_pt // num_left_inputs)
   td_attrs = f'ROWSPAN="{num_left_inputs}" HEIGHT="{h_pt}"'
@@ -184,13 +311,14 @@ def _format_dot_label(
   if label:
     td_attrs += f' CELLPADDING="{pad_pt}"'
   rows = [
-      f'<TR><TD PORT="in0" WIDTH="0" HEIGHT="{row_h}"></TD>'
+      f'<TR><TD PORT="in0" WIDTH="{left_pad_pt}" HEIGHT="{row_h}"></TD>'
       f'<TD {td_attrs}>{escaped}</TD></TR>'
   ]
-  for idx in range(1, num_left_inputs):
-    rows.append(
-        f'<TR><TD PORT="in{idx}" WIDTH="0" HEIGHT="{row_h}"></TD></TR>'
-    )
+  rows.extend(
+      f'<TR><TD PORT="in{idx}" WIDTH="{left_pad_pt}"'
+      f' HEIGHT="{row_h}"></TD></TR>'
+      for idx in range(1, num_left_inputs)
+  )
   return (
       '<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0">'
       + ''.join(rows)
@@ -199,101 +327,82 @@ def _format_dot_label(
 
 
 def _join_truncated(items: Sequence[str], limit: int, sep: str) -> str:
-  """Joins up to `limit` items, appending an ellipsis when truncated."""
   joined = sep.join(items[:limit])
   return f'{joined}{sep}…' if len(items) > limit else joined
 
 
 def _slug(text: str) -> str:
-  """Sanitizes `text` into a DOT-safe identifier fragment."""
   return _SLUG_RE.sub('_', text)
 
 
+def _decode_prefix_label(pfx: str) -> str:
+  """Decodes percent-escaped scope prefix segments for human-readable labels."""
+  return pfx.replace('%2F', '/').replace('%25', '%')
+
+
 def _parent_prefix(pfx: str) -> str:
-  """Returns the parent slash-separated scope prefix of `pfx`, or `''`."""
   return pfx.rsplit('/', 1)[0] if '/' in pfx else ''
 
 
-def _ancestor_prefixes(pfx: str) -> list[str]:
-  """Returns non-empty cumulative slash-separated prefixes of `pfx`."""
+def _ancestor_prefixes(pfx: str) -> tuple[str, ...]:
   if not pfx:
-    return []
-  parts = pfx.split('/')
-  return ['/'.join(parts[:depth]) for depth in range(1, len(parts) + 1)]
+    return ()
+  parts = [part for part in pfx.split('/') if part]
+  return tuple('/'.join(parts[:depth]) for depth in range(1, len(parts) + 1))
 
 
-def _format_act_clock(act_key: tuple[str, ...]) -> str:
-  """Formats a concrete activity clock step tuple in Lustre `on` notation."""
-  return f". {' '.join(act_key)}" if act_key else '.'
+def _format_act_clock(act_key: tuple[clock.ClockStep, ...]) -> str:
+  return f". {' '.join(str(step) for step in act_key)}" if act_key else '.'
 
 
 def _format_static_stream(stream: stream_lib.Stream) -> str:
-  """Formats a static periodic Stream concisely for input badges."""
   spec = stream.static_sequence
   return '' if spec is None else spec.format_compact()
 
 
 def _node_automaton_prefix(node: graph_lib.Node) -> str:
-  """Returns the slash-separated automaton scope prefix of `node` (or '')."""
-  return '/'.join(seg for seg, _ in node.prefixes) if node.prefixes else ''
+  if not node.prefixes:
+    return ''
+  return '/'.join(
+      seg.replace('%', '%25').replace('/', '%2F') for seg, _ in node.prefixes
+  )
 
 
-def _node_local_name(node: graph_lib.Node) -> str:
-  """Returns the local name of `node` with any automaton prefix stripped."""
+def _node_local_name(
+    node: graph_lib.Node, raw_pfx: str | None = None
+) -> str:
+  """Returns `node.name` stripped of its enclosing hierarchy prefix."""
   if not node.name:
     return ''
-  pfx = _node_automaton_prefix(node)
-  if pfx and node.name.startswith(f'{pfx}/'):
-    return node.name[len(pfx) + 1 :]
+  if node.prefixes:
+    pfx = (
+        '/'.join(seg for seg, _ in node.prefixes)
+        if raw_pfx is None
+        else raw_pfx
+    )
+    if pfx and node.name.startswith(f'{pfx}/'):
+      return node.name[len(pfx) + 1 :]
   return node.name
 
 
-def _has_custom_node_name(node: graph_lib.Node) -> bool:
-  """Returns True if `node` was assigned an explicit non-default local name."""
-  local = _node_local_name(node)
-  return (
-      bool(local)
-      and local != node.op
-      and local not in _DEFAULT_NODE_LOCAL_NAMES
-  )
+def _is_custom_local_name(local: str, op: str) -> bool:
+  return bool(local) and local != op and local not in _DEFAULT_NODE_LOCAL_NAMES
 
 
-def _explicit_stream_names(
-    target_graph: graph_lib.Graph,
-) -> dict[int, str]:
-  """Maps stream IDs to explicit user-assigned Stream names when present."""
-  names: dict[int, str] = target_graph.explicit_stream_names()
-  # Prefer an explicit stream alias distinct from the producer node's own name
-  # so tooltips expose `stream=<alias>` alongside `name=<node.name>`.
-  for stream in target_graph.streams:
-    prod = target_graph.producer(stream)
-    if prod is None:
-      continue
-    for s_name in target_graph.stream_names(stream):
-      if s_name != prod.name and target_graph.is_explicit_stream_name(
-          stream, s_name
-      ):
-        names[stream.id] = s_name
-        break
-  return names
+def _counted_delay(node: graph_lib.Node) -> int | None:
+  """Returns `n > 1` for counted stateful ops (`fby`/`pre`/`post`/`morph`)."""
+  if not node.is_primitive(*_COUNTED_STATEFUL_OPS):
+    return None
+  n_val = node.kwargs.get('n', 1)
+  if isinstance(n_val, int) and not isinstance(n_val, bool) and n_val > 1:
+    return n_val
+  return None
 
 
-def _is_unnamed_scalar_constant(
-    stream: stream_lib.Stream,
-    target_graph: graph_lib.Graph,
-    stream_names: Mapping[int, str],
-) -> bool:
-  """Returns True for unnamed single-element static scalar constants."""
-  return (
-      target_graph.producer(stream) is None
-      and stream.is_one_periodic
-      and stream.id not in stream_names
-  )
-
-
-def _node_display_name(node: graph_lib.Node) -> str:
-  """Returns the Stage-1 display name printed on a primitive Node."""
-  key = _node_local_name(node) or node.op
+def _node_display_name(
+    node: graph_lib.Node, local: str | None = None
+) -> str:
+  key = (_node_local_name(node) if local is None else local) or node.op
   if node.is_static_stream() and key == 'static_stream':
     src = node.kwargs.get('source')
     if isinstance(src, stream_lib.Stream):
@@ -301,43 +410,100 @@ def _node_display_name(node: graph_lib.Node) -> str:
   return _DUNDER_OP_GLYPHS.get(key, key)
 
 
-def _node_full_display_name(node: graph_lib.Node) -> str:
-  """Returns the full (automaton-prefixed) display name of `node`."""
-  pfx = _node_automaton_prefix(node)
-  local = _node_display_name(node)
-  return f'{pfx}/{local}' if pfx else local
+def _label_line_metrics(text: str) -> tuple[int, int]:
+  """Returns `(num_lines, max_line_len)` for a node label."""
+  lines = text.splitlines() or [text]
+  return len(lines), max(len(line) for line in lines)
+
+
+def _is_counter_elided_none(
+    node: graph_lib.Node,
+    port_idx: int,
+    stream: stream_lib.Stream,
+    producer_by_sid: Mapping[int, graph_lib.Node],
+    stream_names: Mapping[int, str],
+) -> bool:
+  """Returns True for `counter`'s unused static `None` slot when `mod_val` is set."""
+  return (
+      port_idx == 2
+      and len(node.inputs) >= 4
+      and node.is_primitive('counter')
+      and stream.id not in producer_by_sid
+      and stream.id not in stream_names
+      and stream.is_one_periodic
+      and stream.const_value is None
+  )
+
+
+def _explicit_stream_names(
+    target_graph: graph_lib.Graph,
+    producer_by_sid: Mapping[int, graph_lib.Node],
+) -> dict[int, str]:
+  """Maps stream IDs to explicit user-assigned names in a single scan."""
+  names: dict[int, str] = {}
+  for stream in target_graph.streams:
+    prod = producer_by_sid.get(stream.id)
+    first_explicit = ''
+    for s_name in target_graph.stream_names(stream):
+      if not target_graph.is_explicit_stream_name(stream, s_name):
+        continue
+      if not first_explicit:
+        first_explicit = s_name
+      if prod is not None and s_name != prod.name:
+        names[stream.id] = s_name
+        break
+    else:
+      if first_explicit:
+        names[stream.id] = first_explicit
+  return names
 
 
 def _iter_output_paths(
     value: Any,
     prefix: str = 'out',
     stream_names: Mapping[int, str] | None = None,
+    seen: set[int] | None = None,
 ) -> Iterator[tuple[str, stream_lib.Stream]]:
   """Yields `(label_path, Stream)` pairs for leaves of `graph.output`."""
   if value is None:
     return
-  is_anon_prefix = bool(re.fullmatch(r'out(\[\d+\])*', prefix))
+  is_anon = bool(_ANON_OUT_RE.fullmatch(prefix))
   if isinstance(value, stream_lib.Stream):
-    if is_anon_prefix and stream_names and value.id in stream_names:
+    if is_anon and stream_names and value.id in stream_names:
       yield stream_names[value.id].rsplit('/', 1)[-1], value
     else:
       yield prefix, value
     return
-  if common.is_namedtuple(value):
-    for field_name, item in zip(value._fields, value):  # pylint: disable=protected-access
-      sub = field_name if is_anon_prefix else f'{prefix}.{field_name}'
-      yield from _iter_output_paths(item, sub, stream_names)
+  reg = graph_lib.decompose_registered_pytree(value)
+  if reg is None and not isinstance(value, (tuple, list, Mapping)):
     return
-  if isinstance(value, (tuple, list)):
-    for idx, item in enumerate(value):
-      yield from _iter_output_paths(item, f'{prefix}[{idx}]', stream_names)
-    return
-  if isinstance(value, Mapping):
-    for key, item in value.items():
-      key_str = str(key)
-      sub = key_str if is_anon_prefix else f'{prefix}.{key_str}'
-      yield from _iter_output_paths(item, sub, stream_names)
-    return
+  active = set() if seen is None else seen
+  obj_id = id(value)
+  if obj_id in active:
+    raise ValueError('Cyclic container detected in Psyre output.')
+  active.add(obj_id)
+  try:
+    if common.is_namedtuple(value):
+      for field_name, item in zip(value._fields, value):  # pylint: disable=protected-access
+        sub = field_name if is_anon else f'{prefix}.{field_name}'
+        yield from _iter_output_paths(item, sub, stream_names, active)
+    elif reg is not None:
+      for idx, item in enumerate(reg[1]):
+        yield from _iter_output_paths(
+            item, f'{prefix}[{idx}]', stream_names, active
+        )
+    elif isinstance(value, Mapping):
+      for key, item in value.items():
+        key_str = str(key)
+        sub = key_str if is_anon else f'{prefix}.{key_str}'
+        yield from _iter_output_paths(item, sub, stream_names, active)
+    else:
+      for idx, item in enumerate(value):
+        yield from _iter_output_paths(
+            item, f'{prefix}[{idx}]', stream_names, active
+        )
+  finally:
+    active.discard(obj_id)
 
 
 def _merge_arm_labels(node: graph_lib.Node) -> dict[int, str]:
@@ -367,8 +533,8 @@ def _when_selector_label(node: graph_lib.Node) -> str:
   if not isinstance(selector, common.WhenSelector) or selector.is_boolean:
     return ''
   tags = [
-      common.format_tag(val, 12)
-      for _, val in sorted(selector.values, key=common.tag_sort_key)
+      common.format_tag(tag, 12)
+      for _, tag in sorted(selector.values, key=repr)
   ]
   if not tags:
     return '*' if selector.negated else '∅'
@@ -384,10 +550,14 @@ def _node_palette(node: graph_lib.Node, in_cycle: bool) -> tuple[str, str, str]:
     return gui.STYLE_CYCLE
   if node.is_primitive(*_SELECTOR_OPS):
     return gui.STYLE_SELECTOR
-  if node.is_primitive(*_MUX_OPS):
+  if node.is_primitive(*_MUX_OPS, 'current'):
     return gui.STYLE_MUX
-  if node.is_primitive(*_FBY_LIKE_OPS, 'post'):
+  if node.is_primitive(*_FBY_LIKE_OPS):
     return gui.STYLE_FBY
+  if node.is_primitive('post'):
+    return gui.STYLE_POST
+  if node.is_static_stream():
+    return gui.STYLE_STATIC_STREAM
   if node.is_stateful:
     return gui.STYLE_STATEFUL
   return gui.STYLE_COMB
@@ -395,30 +565,24 @@ def _node_palette(node: graph_lib.Node, in_cycle: bool) -> tuple[str, str, str]:
 
 def _node_tooltip(
     node: graph_lib.Node,
-    clocks: clock.ClockAnalysis,
+    disp_name: str,
+    full_name: str,
+    clk_str: str,
     stream_names: Mapping[int, str],
     in_cycle: bool,
 ) -> str:
   """Builds a multi-field summary string for tooltips and node inspection."""
-  disp_name = _node_display_name(node)
-  full_name = _node_full_display_name(node)
-  op_str = node.op
-  clk_str = str(clocks.node_clock(node))
-  out_name = stream_names.get(node.output.id, '')
   parts: list[str] = []
-  if full_name != op_str:
+  if full_name != node.op:
     parts.append(f'name={full_name}')
-  parts.extend([
-      f'op={op_str}',
-      f'id=#{node.id}',
-      f'clock={clk_str}',
-  ])
+  parts.extend((f'op={node.op}', f'id=#{node.id}', f'clock={clk_str}'))
+  out_name = stream_names.get(node.output.id, '')
   if out_name and out_name not in {disp_name, full_name, node.name}:
     parts.append(f'stream={out_name}')
-  if node.is_primitive('when'):
-    sel_lbl = _when_selector_label(node)
-    if sel_lbl:
-      parts.append(f'match={sel_lbl}')
+  if node.is_primitive('when') and (sel_lbl := _when_selector_label(node)):
+    parts.append(f'match={sel_lbl}')
+  if (n_val := _counted_delay(node)) is not None:
+    parts.append(f'n={n_val}')
   if node.is_static_stream():
     src = node.kwargs.get('source')
     if isinstance(src, stream_lib.Stream):
@@ -431,35 +595,29 @@ def _node_tooltip(
 
 
 def _is_selector_input_port(node: graph_lib.Node, port_idx: int) -> bool:
-  """Returns True if `port_idx` is a top-connected selector/control input."""
   return port_idx == 0 and node.is_primitive(
-      *_SELECTOR_OPS, *_MUX_OPS, 'ifthenelse'
+      *_SELECTOR_OPS, *_MUX_OPS, 'current', 'ifthenelse'
   )
 
 
-def _is_inline_source(
-    stream: stream_lib.Stream,
-    prod: graph_lib.Node | None,
-) -> bool:
-  """Returns True if `stream` renders as a re-instantiated inline arrow."""
-  return prod is None and stream.static
-
-
-def _make_pydot_op_node(
+def _make_op_node_attrs(
     node: graph_lib.Node,
     *,
     rankdir: RankDir,
-    clocks: clock.ClockAnalysis,
+    disp_name: str,
+    full_name: str,
+    clk_str: str,
     stream_names: Mapping[int, str],
     in_cycle: bool,
     num_left_inputs: int,
-) -> tuple[pydot.Node, gui.NodeShapeSpec, str]:
-  """Creates the pydot.Node, SVG shape spec, and tooltip for a Psyre Node."""
-  dot_name = f'n_{node.id}'
+    left_port_labels: tuple[str, ...] = (),
+) -> tuple[dict[str, Any], gui.NodeShapeSpec, str]:
+  """Computes DOT attrs, `NodeShapeSpec`, and tooltip for a primitive Node."""
   dom_id = f'psyre_n_{node.id}'
-  label = _node_display_name(node)
   fill, border, text_color = _node_palette(node, in_cycle)
-  tooltip = _node_tooltip(node, clocks, stream_names, in_cycle)
+  tooltip = _node_tooltip(
+      node, disp_name, full_name, clk_str, stream_names, in_cycle
+  )
   use_table_ports = (
       rankdir == 'LR'
       and num_left_inputs >= 2
@@ -470,13 +628,7 @@ def _make_pydot_op_node(
       if (rankdir == 'LR' and num_left_inputs >= 2)
       else 0.0
   )
-  n_val = node.kwargs.get('n', 1)
-  n_sub = (
-      str(n_val)
-      if isinstance(n_val, int) and not isinstance(n_val, bool) and n_val > 1
-      else ''
-  )
-
+  n_val = _counted_delay(node)
   attrs: dict[str, Any] = {
       'id': _quote_dot(dom_id),
       'shape': 'box',
@@ -488,45 +640,62 @@ def _make_pydot_op_node(
       'color': _quote_dot(border),
       'penwidth': '1.6',
   }
-
   kind: gui.NodeKind = 'other'
-  subscript = ''
-  display_label = label
-  min_w_in = 0.0
-  min_h_in = min_left_h
-  pad_pt = 6
+  display_label = disp_name if n_val is None else f'{disp_name} (n={n_val})'
+  left_col_pt = _left_port_col_pt(left_port_labels)
+  has_pin_labels = left_col_pt > 0.0
+  left_col_in = left_col_pt / 72.0
+  min_w_in, min_h_in, pad_pt, left_pad_pt = (
+      0.0,
+      min_left_h,
+      6,
+      round(left_col_pt),
+  )
+  set_wh = False
+
   if node.is_primitive(*_FBY_LIKE_OPS, 'post'):
     kind = 'post' if node.op == 'post' else 'fby'
-    subscript = n_sub
+    n_lines, max_len = _label_line_metrics(display_label)
+    text_w_in = 0.095 * max_len + (0.22 if has_pin_labels else 0.34)
+    cap_in = 1.75 if has_pin_labels else 1.45
     side_in = max(
         0.60,
         min_left_h,
-        min(1.45, 0.095 * (len(label) + len(subscript)) + 0.34),
+        0.22 * n_lines + 0.30,
+        min(cap_in, left_col_in + text_w_in),
     )
     attrs['fixedsize'] = 'true'
-    attrs['width'] = attrs['height'] = f'{side_in:.2f}'
     min_w_in = min_h_in = side_in
-    pad_pt = 4
-  elif node.is_primitive(*_SELECTOR_OPS, *_MUX_OPS):
-    if node.op in _MUX_OPS:
-      kind = 'merge'
+    set_wh, pad_pt = True, 4
+  elif node.is_primitive(*_SELECTOR_OPS, *_MUX_OPS, 'current'):
+    if node.is_primitive(*_MUX_OPS, 'current'):
+      kind = 'current' if node.is_primitive('current') else 'merge'
       tb_shape = 'invtrapezium'
       base_h = max(0.64, 0.26 * max(2, len(node.inputs) - 1))
     else:
-      selector = node.kwargs.get('selector')
-      is_neg_bool = (
-          isinstance(selector, common.WhenSelector)
-          and selector.is_boolean
-          and selector.negated
+      sel = node.kwargs.get('selector')
+      is_neg = (
+          isinstance(sel, common.WhenSelector)
+          and sel.is_boolean
+          and sel.negated
       )
-      kind = 'whennot' if (node.op == 'whennot' or is_neg_bool) else 'when'
-      tb_shape = 'trapezium'
-      base_h = 0.62
+      kind = 'whennot' if (node.op == 'whennot' or is_neg) else 'when'
+      tb_shape, base_h = 'trapezium', 0.62
     if rankdir == 'TB':
       attrs['shape'] = tb_shape
+      if kind == 'current':
+        attrs['peripheries'] = '2'
       attrs['margin'] = _quote_dot('0.14,0.08')
     else:
-      min_w_in = 0.68
+      if has_pin_labels:
+        _, max_len = _label_line_metrics(display_label)
+        # Include the concentric inner-trapezoid left inset (~3.4 pt).
+        inner_pad_pt = left_col_pt + 4.0
+        min_w_in = max(0.68, inner_pad_pt / 72.0 + 0.10 * max_len + 0.28)
+        left_pad_pt = round(inner_pad_pt)
+        set_wh = True
+      else:
+        min_w_in = 0.68
       min_h_in = max(base_h, min_left_h)
       attrs['height'] = f'{min_h_in:.2f}'
       attrs['margin'] = _quote_dot('0.14,0.10')
@@ -538,57 +707,61 @@ def _make_pydot_op_node(
     if min_left_h > 0.0:
       attrs['height'] = f'{max(0.56, min_left_h):.2f}'
   elif node.is_primitive('prefix_sum'):
-    kind = 'sigma'
-    display_label = 'Σ'
+    kind, display_label = 'sigma', 'Σ'
     attrs['fontsize'] = '18'
     attrs['margin'] = _quote_dot('0.12,0.06')
-    min_w_in = 0.54
-    min_h_in = max(0.42, min_left_h)
+    min_w_in = (left_col_in + 0.44) if has_pin_labels else 0.54
+    min_h_in = max(0.48 if has_pin_labels else 0.42, min_left_h)
+    set_wh = has_pin_labels
   elif node.is_primitive('buffer'):
-    kind = 'fifo'
-    display_label = ''
+    kind, display_label = 'fifo', ''
     attrs['fixedsize'] = 'true'
-    if rankdir == 'TB':
-      attrs['width'] = '0.32'
-      attrs['height'] = '0.68'
-    else:
-      min_w_in = 0.68
-      min_h_in = max(0.32, min_left_h)
-      attrs['width'] = f'{min_w_in:.2f}'
-      attrs['height'] = f'{min_h_in:.2f}'
+    min_w_in, min_h_in = (
+        (0.32, 0.68) if rankdir == 'TB' else (0.68, max(0.32, min_left_h))
+    )
+    set_wh = True
   elif node.is_primitive('counter'):
     kind = 'counter'
-    display_label = '042'
     attrs['fixedsize'] = 'true'
-    min_w_in = 0.72
-    min_h_in = max(0.38, min_left_h)
-    attrs['width'] = f'{min_w_in:.2f}'
-    attrs['height'] = f'{min_h_in:.2f}'
+    n_lines, max_len = _label_line_metrics(display_label)
+    if has_pin_labels:
+      min_h_in = max(
+          0.56, 0.24 * len(left_port_labels) + 0.08, 0.22 * n_lines + 0.22
+      )
+    else:
+      min_h_in = max(0.44, 0.22 * n_lines + 0.22)
+    min_w_in = left_col_in + max(0.54, 0.095 * max_len + 0.20)
+    set_wh = True
+  elif node.is_static_stream():
+    kind = 'static_stream_node'
+    n_lines, max_len = _label_line_metrics(display_label)
+    min_w_in = left_col_in + max(1.04, 0.105 * max_len + 0.66)
+    min_h_in = max(0.56, 0.24 * n_lines + 0.30, min_left_h)
+    attrs['margin'] = _quote_dot('0.18,0.12')
+    set_wh = True
   elif node.is_stateful:
-    subscript = n_sub
     attrs['peripheries'] = '2'
     attrs['margin'] = _quote_dot('0.12,0.08')
-    min_w_in = 0.62
-    min_h_in = max(0.42, min_left_h)
-  elif label in _DUNDER_GLYPH_SET:
+    if has_pin_labels:
+      n_lines, max_len = _label_line_metrics(display_label)
+      min_w_in = left_col_in + max(0.56, 0.10 * max_len + 0.28)
+      min_h_in = max(0.48, 0.22 * n_lines + 0.22, min_left_h)
+      set_wh = True
+    else:
+      min_w_in, min_h_in = 0.62, max(0.42, min_left_h)
+  elif disp_name in _DUNDER_GLYPH_SET:
     attrs['style'] = _quote_dot('rounded,filled')
     attrs['fontsize'] = '13'
-    min_w_in = 0.42
-    min_h_in = max(0.36, min_left_h)
-    attrs['width'] = f'{min_w_in:.2f}'
-    attrs['height'] = f'{min_h_in:.2f}'
     attrs['margin'] = _quote_dot('0.08,0.05')
-    pad_pt = 5
+    min_w_in, min_h_in, set_wh, pad_pt = 0.42, max(0.36, min_left_h), True, 5
   else:
     attrs['style'] = _quote_dot('rounded,filled')
     attrs['margin'] = _quote_dot('0.12,0.08')
-    min_w_in = 0.56
-    min_h_in = max(0.38, min_left_h)
+    min_w_in, min_h_in = 0.56, max(0.38, min_left_h)
 
   if use_table_ports:
     attrs.pop('fixedsize', None)
-    attrs['width'] = '0'
-    attrs['height'] = '0'
+    attrs['width'] = attrs['height'] = '0'
     attrs['margin'] = _quote_dot('0,0')
     attrs['label'] = _format_dot_label(
         display_label,
@@ -597,75 +770,71 @@ def _make_pydot_op_node(
         min_width_in=min_w_in,
         min_height_in=min_h_in,
         pad_pt=pad_pt,
+        left_pad_pt=left_pad_pt,
     )
   else:
+    if set_wh:
+      attrs['width'] = f'{min_w_in:.2f}'
+      attrs['height'] = f'{min_h_in:.2f}'
     attrs['label'] = _quote_dot(display_label)
   spec = gui.NodeShapeSpec(
       kind=kind,
       border_color=border,
-      subscript=subscript,
+      label=disp_name if kind in ('fifo', 'counter') else '',
+      text_color=(
+          text_color if (kind in ('fifo', 'counter') or has_pin_labels) else ''
+      ),
+      port_labels=left_port_labels,
   )
-  return pydot.Node(dot_name, **attrs), spec, tooltip
+  return attrs, spec, tooltip
 
 
-def _make_terminal_dot_node(
-    dot_name: str,
+def _terminal_node_attrs(
     dom_id: str,
     label: str,
     palette: tuple[str, str, str],
     *,
     compact: bool = False,
-) -> pydot.Node:
-  """Creates a styled input, constant, or output terminal pydot.Node."""
+) -> dict[str, Any]:
+  """Returns DOT attributes for a styled input, ref, or output terminal."""
   fill, border, text_color = palette
-  return pydot.Node(
-      dot_name,
-      id=_quote_dot(dom_id),
-      label=_quote_dot(label),
-      shape='box',
-      style=_quote_dot('rounded,filled'),
-      fillcolor=_quote_dot(fill),
-      color=_quote_dot(border),
-      fontcolor=_quote_dot(text_color),
-      fontname=_FONT,
-      fontsize='9.5' if compact else '10.5',
-      penwidth='1.2',
-      height='0.28' if compact else '0.36',
-      margin=_quote_dot('0.07,0.04' if compact else '0.10,0.06'),
-  )
-
-
-def _activity_key(
-    node: graph_lib.Node, clocks: clock.ClockAnalysis
-) -> tuple[str, ...]:
-  """Returns the tuple of enclosing ClockStep strings for scope clustering."""
-  return tuple(str(step) for step in clocks.node_clock(node).steps)
+  return {
+      'id': _quote_dot(dom_id),
+      'label': _quote_dot(label),
+      'shape': 'box',
+      'style': _quote_dot('rounded,filled'),
+      'fillcolor': _quote_dot(fill),
+      'color': _quote_dot(border),
+      'fontcolor': _quote_dot(text_color),
+      'fontname': _FONT,
+      'fontsize': '9.5' if compact else '10.5',
+      'penwidth': '1.2',
+      'height': '0.28' if compact else '0.36',
+      'margin': _quote_dot('0.07,0.04' if compact else '0.10,0.06'),
+  }
 
 
 def _valid_expansion_states(
     fsm_prefixes: Sequence[str],
 ) -> list[frozenset[str]]:
   """Returns valid hierarchical sets of expanded automaton/node prefixes."""
-  # Take the Cartesian product of sibling subtree states while its size stays
-  # within 8; beyond that threshold, intentionally fall back to the linear union
-  # of individual subtree states plus expand-all/collapse-all (not a hard total
-  # cap) so every automaton/PE box stays clickable.
-  if not fsm_prefixes:
+  clean_prefixes = [pfx for pfx in fsm_prefixes if pfx]
+  if not clean_prefixes:
     return [frozenset()]
   children: dict[str, list[str]] = {'': []}
-  for pfx in fsm_prefixes:
+  for pfx in clean_prefixes:
     children.setdefault(pfx, [])
     children.setdefault(_parent_prefix(pfx), []).append(pfx)
 
   def subtree_states(root: str) -> list[frozenset[str]]:
-    direct_children = children.get(root, ())
-    leaf_children = [c for c in direct_children if not children.get(c)]
-    branch_children = [c for c in direct_children if children.get(c)]
-    if len(leaf_children) > 4:
-      child_lists = [subtree_states(c) for c in branch_children]
-      child_lists.append([frozenset(), frozenset(leaf_children)])
+    direct = children.get(root, ())
+    leaves = [c for c in direct if not children.get(c)]
+    branches = [c for c in direct if children.get(c)]
+    if len(leaves) > 4:
+      child_lists = [subtree_states(c) for c in branches]
+      child_lists.append([frozenset(), frozenset(leaves)])
     else:
-      child_lists = [subtree_states(c) for c in direct_children]
+      child_lists = [subtree_states(c) for c in direct]
     if math.prod(max(1, len(opts)) for opts in child_lists) <= 8:
       combos = [
           frozenset(itertools.chain.from_iterable(parts))
@@ -677,7 +846,7 @@ def _valid_expansion_states(
               itertools.chain(
                   (frozenset(),),
                   itertools.chain.from_iterable(child_lists),
-                  (frozenset(direct_children),),
+                  (frozenset(direct),),
               )
           )
       )
@@ -686,7 +855,7 @@ def _valid_expansion_states(
     return [frozenset(), *(frozenset({root}) | c for c in combos)]
 
   states = subtree_states('')
-  full = frozenset(fsm_prefixes)
+  full = frozenset(clean_prefixes)
   if full not in states:
     states.append(full)
   return states
@@ -694,9 +863,8 @@ def _valid_expansion_states(
 
 @dataclasses.dataclass(frozen=True)
 class _LayoutOptions:
-  """View-level layout options shared across schematic builders."""
-
   rankdir: RankDir = 'LR'
+  splines: SplineMode = 'spline'
   show_constants: bool = True
   group_by_activity: bool = True
   show_reset_edges: bool = True
@@ -708,124 +876,281 @@ def _net_ref_label(
     stream: stream_lib.Stream,
     prod: graph_lib.Node | None,
     stream_names: Mapping[int, str],
-    collapsed_pfx: str | None = None,
+    disp_names: Mapping[int, str],
+    collapsed_disp: str | None = None,
+    *,
+    short: bool = False,
 ) -> str:
   """Formats a compact schematic net-reference badge label for `stream`."""
   explicit = stream_names.get(stream.id, '')
   if prod is not None:
-    base = explicit or _node_display_name(prod)
-    if collapsed_pfx:
-      return f'↪ {collapsed_pfx}.{base.removeprefix(f"{collapsed_pfx}/")}'
+    base = explicit or disp_names[prod.id]
+    if short:
+      return f'↪ {base.rsplit("/", 1)[-1]}'
+    if collapsed_disp:
+      return f'↪ {collapsed_disp}.{base.removeprefix(f"{collapsed_disp}/")}'
     return f'↪ {base}#{prod.id}'
   return f'↪ {explicit or f"S_{stream.id}"}'
 
 
-def _can_reach(
-    adj: Mapping[str, set[str]], start: str, target: str
-) -> bool:
-  """Returns True if `target` is reachable from `start` in `adj`."""
-  if start == target:
-    return True
-  visited: set[str] = {start}
-  stack: list[str] = [start]
-  while stack:
-    curr = stack.pop()
-    for nxt in adj.get(curr, ()):
-      if nxt == target:
-        return True
-      if nxt not in visited:
-        visited.add(nxt)
-        stack.append(nxt)
-  return False
-
-
 @dataclasses.dataclass(frozen=True)
 class _InputEdgeInfo:
-  """Classification of a visible input edge shared by pre-pass and emission."""
-
   prod: graph_lib.Node | None
   is_inline_src: bool
   is_delayed: bool
   prod_collapsed_pfx: str | None
   prod_box_dot: str | None
+  prod_key: str | None
   on_cycle: bool
   same_cluster: bool
   is_fby_immediate: bool
   use_net_ref: bool
 
 
-@dataclasses.dataclass(frozen=True)
 class _GraphVizContext:
-  """Precomputed graph-wide analysis shared across expansion state views."""
+  """Precomputed graph-wide analysis & lazy caches shared across all views."""
 
-  clocks: clock.ClockAnalysis
-  stream_names: dict[int, str]
-  cycle_ids: set[int]
-  cycle_edges: set[tuple[int, int]]
-  stream_fanout: dict[int, int]
-  fsm_prefixes: list[str]
-  fsm_prefix_index: dict[str, int]
-  descendant_nodes: dict[str, list[graph_lib.Node]]
-  base_act: dict[str, tuple[str, ...]]
+  def __init__(self, target_graph: graph_lib.Graph) -> None:
+    target_graph.require_finalized()
+    self.clocks = clock.check_clocks(target_graph)
+    self.nodes = target_graph.nodes
+    self.producer_by_sid = {n.output.id: n for n in self.nodes}
+    self.stream_names = _explicit_stream_names(
+        target_graph, self.producer_by_sid
+    )
+    self.consumers_by_sid: dict[int, tuple[graph_lib.Node, ...]] = {
+        n.output.id: target_graph.consumers(n.output) for n in self.nodes
+    }
+    cycle = analysis.find_instantaneous_cycle(target_graph)
+    self.cycle_ids = {n.id for n in cycle} if cycle is not None else set()
+    self.cycle_edges: set[tuple[int, int]] = set()
+    if cycle is not None:
+      for idx, src_node in enumerate(cycle):
+        self.cycle_edges.add((src_node.id, cycle[(idx + 1) % len(cycle)].id))
 
+    self.stream_fanout: dict[int, int] = {}
+    self.descendant_nodes: dict[str, list[graph_lib.Node]] = {}
+    self.encoded_pfx_by_nid: dict[int, str] = {}
+    self.ancestors_by_pfx: dict[str, tuple[str, ...]] = {'': ()}
+    self.decoded_pfx_by_pfx: dict[str, str] = {'': ''}
+    self.local_name_by_nid: dict[int, str] = {}
+    self.disp_name_by_nid: dict[int, str] = {}
+    self.full_name_by_nid: dict[int, str] = {}
+    self.act_by_nid: dict[int, tuple[clock.ClockStep, ...]] = {}
+    self.nid_to_bit: dict[int, int] = {}
+    unnamed_consts: set[int] = set()
 
-def _analyze_graph(target_graph: graph_lib.Graph) -> _GraphVizContext:
-  """Computes view-independent clock, cycle, fanout, and hierarchy metadata."""
-  target_graph.require_finalized()
-  clocks = clock.check_clocks(target_graph)
-  stream_names = _explicit_stream_names(target_graph)
-  cycle = analysis.find_instantaneous_cycle(target_graph)
-  cycle_ids = {n.id for n in cycle} if cycle is not None else set()
-  cycle_edges: set[tuple[int, int]] = set()
-  if cycle is not None:
-    for idx, src_node in enumerate(cycle):
-      cycle_edges.add((src_node.id, cycle[(idx + 1) % len(cycle)].id))
+    def record_const(s: stream_lib.Stream) -> None:
+      if (
+          s.id not in self.producer_by_sid
+          and s.is_one_periodic
+          and s.id not in self.stream_names
+      ):
+        unnamed_consts.add(s.id)
 
-  stream_fanout: dict[int, int] = {}
-  descendant_nodes: dict[str, list[graph_lib.Node]] = {}
-  for node in target_graph.nodes:
-    for s in node.inputs:
-      stream_fanout[s.id] = stream_fanout.get(s.id, 0) + 1
-    for anc in _ancestor_prefixes(_node_automaton_prefix(node)):
-      descendant_nodes.setdefault(anc, []).append(node)
-  for out_s in graph_lib.iter_output_leaves(target_graph.output):
-    stream_fanout[out_s.id] = stream_fanout.get(out_s.id, 0) + 1
+    for bit_idx, node in enumerate(self.nodes):
+      self.nid_to_bit[node.id] = 1 << bit_idx
+      pfx = _node_automaton_prefix(node)
+      self.encoded_pfx_by_nid[node.id] = pfx
+      if pfx not in self.ancestors_by_pfx:
+        self.ancestors_by_pfx[pfx] = _ancestor_prefixes(pfx)
+        self.decoded_pfx_by_pfx[pfx] = _decode_prefix_label(pfx)
+      ancs = self.ancestors_by_pfx[pfx]
+      dec_pfx = self.decoded_pfx_by_pfx[pfx]
+      local = _node_local_name(node, dec_pfx)
+      disp = _node_display_name(node, local)
+      self.local_name_by_nid[node.id] = local
+      self.disp_name_by_nid[node.id] = disp
+      self.full_name_by_nid[node.id] = f'{dec_pfx}/{disp}' if dec_pfx else disp
+      self.act_by_nid[node.id] = self.clocks.node_clock(node).steps
+      for port_idx, s in enumerate(node.inputs):
+        if not _is_counter_elided_none(
+            node, port_idx, s, self.producer_by_sid, self.stream_names
+        ):
+          self.stream_fanout[s.id] = self.stream_fanout.get(s.id, 0) + 1
+        record_const(s)
+      for r in node.resets:
+        record_const(r)
+      for depth, anc in enumerate(ancs, 1):
+        if anc not in self.decoded_pfx_by_pfx:
+          self.decoded_pfx_by_pfx[anc] = _decode_prefix_label(anc)
+        if anc not in self.ancestors_by_pfx:
+          self.ancestors_by_pfx[anc] = ancs[:depth]
+        self.descendant_nodes.setdefault(anc, []).append(node)
+    for out_s in graph_lib.iter_output_leaves(target_graph.output):
+      self.stream_fanout[out_s.id] = self.stream_fanout.get(out_s.id, 0) + 1
+      record_const(out_s)
 
-  fsm_prefixes = list(descendant_nodes)
-  base_act: dict[str, tuple[str, ...]] = {}
-  for pfx, members in descendant_nodes.items():
-    clocked_members = [n for n in members if n.inputs or n.resets] or members
-    common_key = _activity_key(clocked_members[0], clocks)
-    for member in clocked_members[1:]:
-      member_key = _activity_key(member, clocks)
-      limit = min(len(common_key), len(member_key))
-      lcp = next(
-          (i for i in range(limit) if common_key[i] != member_key[i]), limit
-      )
-      common_key = common_key[:lcp]
-    base_act[pfx] = common_key
+    self.unnamed_const_sids = frozenset(unnamed_consts)
+    self.fsm_prefixes = list(self.descendant_nodes)
+    self.fsm_prefix_index = {pfx: i for i, pfx in enumerate(self.fsm_prefixes)}
+    self.descendant_node_ids = {
+        pfx: frozenset(n.id for n in members)
+        for pfx, members in self.descendant_nodes.items()
+    }
+    self.base_act: dict[str, tuple[clock.ClockStep, ...]] = {}
+    for pfx, members in self.descendant_nodes.items():
+      clocked = [n for n in members if n.inputs or n.resets] or members
+      common_key = self.act_by_nid[clocked[0].id]
+      for member in clocked[1:]:
+        m_key = self.act_by_nid[member.id]
+        lim = min(len(common_key), len(m_key))
+        lcp = next((i for i in range(lim) if common_key[i] != m_key[i]), lim)
+        common_key = common_key[:lcp]
+      self.base_act[pfx] = common_key
 
-  return _GraphVizContext(
-      clocks=clocks,
-      stream_names=stream_names,
-      cycle_ids=cycle_ids,
-      cycle_edges=cycle_edges,
-      stream_fanout=stream_fanout,
-      fsm_prefixes=fsm_prefixes,
-      fsm_prefix_index={pfx: i for i, pfx in enumerate(fsm_prefixes)},
-      descendant_nodes=descendant_nodes,
-      base_act=base_act,
-  )
+    self._lock = threading.Lock()
+    self._clock_str_by_sid: dict[int, str] = {}
+    self._node_clk_str_by_nid: dict[int, str] = {}
+    self._downstream_bits: dict[int, int] = {}
+    self._box_reach_bits: dict[str, int] = {}
+    self._box_ports_cache: dict[
+        tuple[str, bool],
+        list[tuple[bool, stream_lib.Stream, tuple[graph_lib.Node, ...]]],
+    ] = {}
+    self._box_back_cache: dict[tuple[str, int], bool] = {}
+
+  def stream_clock_str(self, stream: stream_lib.Stream) -> str:
+    with self._lock:
+      s_str = self._clock_str_by_sid.get(stream.id)
+      if s_str is None:
+        s_str = str(self.clocks.stream_clock(stream))
+        self._clock_str_by_sid[stream.id] = s_str
+      return s_str
+
+  def node_clock_str(self, node: graph_lib.Node) -> str:
+    with self._lock:
+      n_str = self._node_clk_str_by_nid.get(node.id)
+      if n_str is None:
+        n_str = str(self.clocks.node_clock(node))
+        self._node_clk_str_by_nid[node.id] = n_str
+      return n_str
+
+  def downstream_mask(self, seeds: Iterable[graph_lib.Node]) -> int:
+    """Returns bitmask of node IDs reachable forward from `seeds`."""
+    mask = 0
+    with self._lock:
+      for seed in seeds:
+        cached = self._downstream_bits.get(seed.id)
+        if cached is not None:
+          mask |= cached
+          continue
+        seen_mask = self.nid_to_bit[seed.id]
+        stack = [seed]
+        while stack:
+          for cons in self.consumers_by_sid.get(stack.pop().output.id, ()):
+            c_bit = self.nid_to_bit[cons.id]
+            if not (seen_mask & c_bit):
+              c_cached = self._downstream_bits.get(cons.id)
+              if c_cached is not None:
+                seen_mask |= c_cached
+              else:
+                seen_mask |= c_bit
+                stack.append(cons)
+        self._downstream_bits[seed.id] = seen_mask
+        mask |= seen_mask
+    return mask
+
+  def box_ports(
+      self, pfx: str, show_reset_edges: bool
+  ) -> list[tuple[bool, stream_lib.Stream, tuple[graph_lib.Node, ...]]]:
+    """Returns cached deduplicated external ports for collapsed box `pfx`."""
+    key = (pfx, show_reset_edges)
+    with self._lock:
+      cached = self._box_ports_cache.get(key)
+      if cached is not None:
+        return cached
+    pfx_ids = self.descendant_node_ids[pfx]
+    port_order: list[tuple[bool, stream_lib.Stream]] = []
+    members_by_key: dict[tuple[bool, int], list[graph_lib.Node]] = {}
+    for member in self.descendant_nodes[pfx]:
+      groups: list[tuple[bool, Sequence[stream_lib.Stream]]] = [
+          (False, member.inputs)
+      ]
+      if show_reset_edges and member.is_stateful:
+        groups.append((True, member.resets))
+      for is_reset, streams in groups:
+        for stream in streams:
+          if stream.id in self.unnamed_const_sids:
+            continue
+          prod = self.producer_by_sid.get(stream.id)
+          if prod is not None and prod.id in pfx_ids:
+            continue
+          p_key = (is_reset, stream.id)
+          if p_key not in members_by_key:
+            members_by_key[p_key] = [member]
+            port_order.append((is_reset, stream))
+          elif members_by_key[p_key][-1] is not member:
+            members_by_key[p_key].append(member)
+    result = [
+        (is_r, s, tuple(members_by_key[(is_r, s.id)]))
+        for is_r, s in port_order
+    ]
+    with self._lock:
+      self._box_ports_cache[key] = result
+    return result
+
+  def is_box_back_edge(
+      self,
+      pfx: str,
+      prod: graph_lib.Node | None,
+      members: Sequence[graph_lib.Node],
+      stream: stream_lib.Stream,
+  ) -> bool:
+    """Returns True when `prod -> members` feeds back into collapsed `pfx`."""
+    if prod is None:
+      return False
+    cache_key = (pfx, stream.id)
+    with self._lock:
+      if (cached := self._box_back_cache.get(cache_key)) is not None:
+        return cached
+      box_reach = self._box_reach_bits.get(pfx)
+    if box_reach is None:
+      box_reach = self.downstream_mask(self.descendant_nodes[pfx])
+      with self._lock:
+        self._box_reach_bits[pfx] = box_reach
+    prod_bit = self.nid_to_bit[prod.id]
+    if not (box_reach & prod_bit):
+      res = False
+    else:
+      pfx_ids = self.descendant_node_ids[pfx]
+      inst_seeds: list[graph_lib.Node] = []
+      for member in members:
+        inst_ports = (
+            member.inputs[:1]
+            if member.is_primitive('fby')
+            else (() if member.is_primitive('pre') else member.inputs)
+        )
+        if any(inp is stream for inp in inst_ports):
+          inst_seeds.append(member)
+      if not inst_seeds:
+        res = True
+      else:
+        inst_seen = {m.id for m in inst_seeds}
+        stack = list(inst_seeds)
+        exits: list[graph_lib.Node] = []
+        while stack:
+          curr = stack.pop()
+          for cons in self.consumers_by_sid.get(curr.output.id, ()):
+            if cons.id not in pfx_ids:
+              exits.append(cons)
+            elif cons.id not in inst_seen and any(
+                inp is curr.output for inp in cons.instantaneous_input_streams()
+            ):
+              inst_seen.add(cons.id)
+              stack.append(cons)
+        res = not exits or not (self.downstream_mask(exits) & prod_bit)
+    with self._lock:
+      self._box_back_cache[cache_key] = res
+    return res
 
 
 def _validate_expanded_automata(
     expanded: Iterable[str], available: Iterable[str]
 ) -> set[str]:
-  """Validates `expanded_automata` prefixes and returns them as a set."""
   req = set(expanded)
   avail_set = set(available)
-  unknown = sorted(req - avail_set)
-  if unknown:
+  if unknown := sorted(req - avail_set):
     raise ValueError(
         f'Unknown expanded_automata prefix(es): {unknown!r}. '
         f'Available: {sorted(avail_set)!r}.'
@@ -833,28 +1158,30 @@ def _validate_expanded_automata(
   return req
 
 
-def _prod_key(prod: graph_lib.Node, box_dot: str | None) -> str:
-  """Returns the DOT node identifier representing `prod` (or its box)."""
-  return box_dot if box_dot is not None else f'n_{prod.id}'
-
-
 class _DotBuilder:
-  """Constructs a `pydot.Dot` schematic and DOM metadata for one view state."""
+  """Constructs a DOT schematic (`pydot.Dot` or `_FastGraph`) and metadata."""
 
   def __init__(
       self,
       target_graph: graph_lib.Graph,
       ctx: _GraphVizContext,
       opts: _LayoutOptions,
+      *,
+      use_pydot: bool = False,
   ) -> None:
     if opts.rankdir not in ('LR', 'TB'):
       raise ValueError(
           f"rankdir must be 'LR' or 'TB', got {opts.rankdir!r}."
       )
+    if opts.splines not in _DOT_SPLINE_MODES:
+      raise ValueError(
+          f'splines must be one of {tuple(_DOT_SPLINE_MODES)!r}, '
+          f'got {opts.splines!r}.'
+      )
     self.graph = target_graph
     self.ctx = ctx
     self.opts = opts
-    self.out_port = 'e' if opts.rankdir == 'LR' else 's'
+    self.use_pydot = use_pydot
     self.in_port = 'w' if opts.rankdir == 'LR' else 'n'
     self.sel_port = 'n' if opts.rankdir == 'LR' else 'w'
 
@@ -868,38 +1195,39 @@ class _DotBuilder:
       self.expanded_set = set(ctx.fsm_prefixes)
 
     self.collapsed_owner: dict[int, str | None] = {
-        node.id: next(
+        n.id: next(
             (
                 anc
-                for anc in _ancestor_prefixes(_node_automaton_prefix(node))
+                for anc in ctx.ancestors_by_pfx[ctx.encoded_pfx_by_nid[n.id]]
                 if anc not in self.expanded_set
             ),
             None,
         )
-        for node in target_graph.nodes
+        for n in ctx.nodes
     }
-    owned_prefixes = set(self.collapsed_owner.values())
-    self.active_collapsed = [
-        pfx for pfx in ctx.fsm_prefixes if pfx in owned_prefixes
-    ]
+    owned = set(self.collapsed_owner.values())
+    self.active_collapsed = [p for p in ctx.fsm_prefixes if p in owned]
     self.visible_nodes = [
-        n for n in target_graph.nodes if self.collapsed_owner[n.id] is None
+        n for n in ctx.nodes if self.collapsed_owner[n.id] is None
     ]
     self.large_graph = (
         len(self.visible_nodes) + len(self.active_collapsed)
     ) > _NET_REF_THRESHOLD
 
-    self.dot = pydot.Dot(
-        'psyre_graph',
-        graph_type='digraph',
-        rankdir=opts.rankdir,
-        newrank='true',
-        splines='true',
-        nodesep='0.38',
-        ranksep='0.58',
-        pad='0.22',
-        bgcolor=_quote_dot('#FFFFFF'),
-        fontname=_FONT,
+    graph_attrs = {
+        'rankdir': opts.rankdir,
+        'splines': _DOT_SPLINE_MODES[opts.splines],
+        'outputorder': 'edgesfirst',
+        'nodesep': '0.38',
+        'ranksep': '0.58',
+        'pad': '0.24',
+        'bgcolor': _quote_dot('#FFFFFF'),
+        'fontname': _FONT,
+    }
+    self.dot: Any = (
+        pydot.Dot('psyre_graph', graph_type='digraph', **graph_attrs)
+        if use_pydot
+        else _FastGraph('digraph psyre_graph', **graph_attrs)
     )
     self.shape_specs: dict[str, gui.NodeShapeSpec] = {}
     self.info_by_dom_id: dict[str, str] = {}
@@ -908,38 +1236,179 @@ class _DotBuilder:
     self.fsm_cluster_by_dom_id: dict[str, str] = {}
     self.static_edge_to_node: dict[str, str] = {}
     self.reversed_edge_ids: set[str] = set()
-    self.containers: dict[tuple[str, tuple[str, ...]], pydot.Cluster] = {}
+    self.containers: dict[tuple[str, tuple[clock.ClockStep, ...]], Any] = {}
     self._next_act_idx = 0
     self.box_dot_by_prefix: dict[str, str] = {}
-    self.box_container_by_prefix: dict[str, pydot.Dot | pydot.Cluster] = {}
+    self.box_container_by_prefix: dict[str, Any] = {}
     self.box_ports_by_prefix: dict[
-        str, list[tuple[bool, stream_lib.Stream, graph_lib.Node]]
+        str, list[tuple[bool, stream_lib.Stream, tuple[graph_lib.Node, ...]]]
     ] = {}
-    self.node_containers: dict[int, pydot.Dot | pydot.Cluster] = {}
+    self.box_port_groups: dict[
+        str, list[tuple[bool, bool, list[stream_lib.Stream]]]
+    ] = {}
+    self.node_containers: dict[int, Any] = {}
+    self.visible_inputs_by_id: dict[
+        int, list[tuple[int, stream_lib.Stream]]
+    ] = {}
+    self.visible_resets_by_id: dict[
+        int, list[tuple[int, stream_lib.Stream]]
+    ] = {}
     self.left_inputs_by_id: dict[int, int] = {}
     self.same_name_groups: dict[
-        tuple[int, str], list[tuple[graph_lib.Node, pydot.Node]]
+        tuple[int, str], list[tuple[graph_lib.Node, Any]]
     ] = {}
+    self.grid_candidates: dict[
+        tuple[int, bool, str], list[tuple[int, int, str]]
+    ] = {}
+    self.grid_containers: dict[int, Any] = {}
+    self.valid_grids: list[
+        tuple[int, dict[tuple[int, int], str], list[int], list[int]]
+    ] = []
+    self.grid_coords: dict[str, tuple[int, bool, str, int, int]] = {}
     self.fby_primary_consumer: dict[int, int] = {}
     self.ext_sources: set[int] = set()
     self.direct_out_producers: set[str] = set()
     self.net_ref_by_source: dict[str, dict[int, int]] = {}
-    self.constrained_adj: dict[str, set[str]] = {}
+    self.reach = _ReachDAG()
     self._edge_infos: dict[tuple[int, int], _InputEdgeInfo] = {}
+    self.box_stream_fanout: dict[int, int] = {}
+    self._max_grid_stub_chars = 0
+    self.reset_edge_ids: set[str] = set()
+    self._pending_reset_edges: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
 
-  def build(self) -> pydot.Dot:
-    """Populates and returns the `pydot.Dot` schematic graph."""
+  def _node(self, name: str, **attrs: Any) -> Any:
+    cls = pydot.Node if self.use_pydot else _FastNode
+    return cls(name, **attrs)
+
+  def _edge(self, src: str, dst: str, **attrs: Any) -> Any:
+    if self.use_pydot:
+      return pydot.Edge(src, dst, **attrs)
+    return f'{src} -> {dst}{_fmt_dot_attrs(attrs)};'
+
+  def _cluster(self, name: str, **attrs: Any) -> Any:
+    if self.use_pydot:
+      return pydot.Cluster(name, **attrs)
+    return _FastGraph(f'subgraph cluster_{name}', **attrs)
+
+  def _subgraph(self, name: str, **attrs: Any) -> Any:
+    if self.use_pydot:
+      return pydot.Subgraph(name, **attrs)
+    return _FastGraph(f'subgraph {name}', **attrs)
+
+  def _add_invis_edge(
+      self,
+      container: Any,
+      src: str,
+      dst: str,
+      *,
+      weight: str = '',
+      count: int = 1,
+  ) -> None:
+    """Appends `count` constrained invisible layout edges to `container`."""
+    attrs: dict[str, Any] = {'style': '"invis"', 'constraint': 'true'}
+    if weight:
+      attrs['weight'] = weight
+    if not self.use_pydot:
+      edge_str = f'{src} -> {dst}{_fmt_dot_attrs(attrs)};'
+      if count == 1:
+        container.items.append(edge_str)
+      else:
+        container.items.extend([edge_str] * count)
+      return
+    for _ in range(count):
+      container.add_edge(pydot.Edge(src, dst, **attrs))
+
+  def _add_terminal(
+      self,
+      container: Any,
+      dot_name: str,
+      label: str,
+      palette: tuple[str, str, str],
+      info: str,
+      *,
+      compact: bool = False,
+      net_key: str | None = None,
+      fsm_pfx: str | None = None,
+  ) -> str:
+    """Adds a styled terminal/badge node and records its DOM metadata."""
+    dom_id = f'psyre_{dot_name}'
+    container.add_node(
+        self._node(
+            dot_name,
+            **_terminal_node_attrs(dom_id, label, palette, compact=compact),
+        )
+    )
+    self.info_by_dom_id[dom_id] = info
+    if net_key is not None:
+      self.net_by_dom_id[dom_id] = net_key
+    if fsm_pfx is not None:
+      self.fsm_box_by_dom_id[dom_id] = fsm_pfx
+    return dot_name
+
+  def _add_reset_edge(
+      self,
+      parent: Any,
+      src_ep: str,
+      dst_ep: str,
+      e_dom: str,
+      info: str,
+      *,
+      is_inline: bool,
+      constraint: str,
+      on_cycle: bool = False,
+      label: str = 'rst',
+      penwidth: str = '',
+      stub_node: str = '',
+  ) -> None:
+    """Queues a dotted reset edge so all reset wires emit after data edges."""
+    self.reset_edge_ids.add(e_dom)
+    self._pending_reset_edges.append((
+        (parent, src_ep, dst_ep, e_dom, info),
+        {
+            'color': '#DC2626' if on_cycle else '#E11D48',
+            'style': 'dotted',
+            'penwidth': penwidth or ('2.0' if on_cycle else '1.2'),
+            'arrowsize': '0.6',
+            'is_inline': is_inline,
+            'constraint': constraint,
+            'label': label,
+            'fontsize': '8.5',
+            'fontcolor': '#DC2626' if on_cycle else '#BE123C',
+            'stub_node': stub_node,
+        },
+    ))
+
+  def _adjust_grid_stub_ranksep(self) -> None:
+    """Widens LR `ranksep` when virtual 2D-grid stubs need extra clearance."""
+    if self.opts.rankdir != 'LR' or not self._max_grid_stub_chars:
+      return
+    needed_in = (30.0 + 5.6 * self._max_grid_stub_chars) / 72.0
+    if needed_in > 0.58:
+      self.dot.set('ranksep', f'{needed_in:.2f}')
+
+  def _flush_pending_reset_edges(self) -> None:
+    """Emits deferred reset edges after all primary data and badge edges."""
+    for args, kwargs in self._pending_reset_edges:
+      self._add_edge(*args, **kwargs)
+    self._pending_reset_edges.clear()
+
+  def build(self) -> Any:
+    """Populates and returns the schematic DOT graph."""
     self._init_clusters()
-    self._add_collapsed_boxes()
     self._add_visible_nodes()
+    self._add_collapsed_boxes()
     self._add_same_name_chains()
+    self._identify_2d_grids()
     self._compute_fby_primary_consumers()
-    self._add_collapsed_box_edges()
     self._prepopulate_constrained_adj()
+    self._emit_2d_grid_constraints()
     for node in self.visible_nodes:
       self._add_edges_for_node(node)
+    self._add_collapsed_box_edges()
     self._add_output_terminals()
     self._add_net_out_badges()
+    self._adjust_grid_stub_ranksep()
+    self._flush_pending_reset_edges()
     return self.dot
 
   def to_schematic_view(self, raw_svg: str, dot_src: str) -> gui.SchematicView:
@@ -955,17 +1424,14 @@ class _DotBuilder:
         fsm_cluster_by_dom_id=self.fsm_cluster_by_dom_id,
         static_edge_to_node=self.static_edge_to_node,
         reversed_edge_ids=frozenset(self.reversed_edge_ids),
+        reset_edge_ids=frozenset(self.reset_edge_ids),
+        round_edge_corners=self.opts.splines == 'rounded',
     )
 
   def _get_container(
-      self,
-      fsm_pfx: str,
-      act_key: tuple[str, ...],
-  ) -> pydot.Dot | pydot.Cluster:
+      self, fsm_pfx: str, act_key: tuple[clock.ClockStep, ...]
+  ) -> Any:
     """Returns or creates the nested DOT cluster for `(fsm_pfx, act_key)`."""
-    # Strict tree nesting invariant: each automaton cluster (`fsm_pfx`) lives
-    # inside the longest-common-prefix subclock `base_act[fsm_pfx]` shared by
-    # its members; deeper `act_key` subclock clusters nest inside `fsm_pfx`.
     ctx = self.ctx
     group_act = self.opts.group_by_activity
     b_act = ctx.base_act.get(fsm_pfx, ()) if (fsm_pfx and group_act) else ()
@@ -975,20 +1441,19 @@ class _DotBuilder:
     if not fsm_pfx and not eff_act:
       return self.dot
     key = (fsm_pfx, eff_act)
-    existing = self.containers.get(key)
-    if existing is not None:
+    if (existing := self.containers.get(key)) is not None:
       return existing
+    disp_pfx = ctx.decoded_pfx_by_pfx.get(fsm_pfx, '')
     if len(eff_act) > len(b_act):
       parent = self._get_container(fsm_pfx, eff_act[:-1])
       scope_clk = _format_act_clock(eff_act)
-      fsm_slug = _slug(fsm_pfx) if fsm_pfx else 'root'
-      act_slug = _slug('_'.join(eff_act))
       act_idx = self._next_act_idx
       self._next_act_idx += 1
-      act_dom = f'psyre_act_cluster_{act_idx}'
-      cluster = pydot.Cluster(
-          f'act_{act_idx}_{fsm_slug}_{act_slug}',
-          id=_quote_dot(act_dom),
+      dom_id = f'psyre_act_cluster_{act_idx}'
+      act_slug = _slug('_'.join(str(step) for step in eff_act))
+      cluster = self._cluster(
+          f'act_{act_idx}_{_slug(fsm_pfx) if fsm_pfx else "root"}_{act_slug}',
+          id=_quote_dot(dom_id),
           label=_quote_dot(f'clock: {scope_clk}'),
           style=_quote_dot('rounded,dashed,filled'),
           color=_quote_dot('#CBD5E1'),
@@ -999,121 +1464,71 @@ class _DotBuilder:
           margin='10',
       )
       if fsm_pfx:
-        self.fsm_cluster_by_dom_id[act_dom] = fsm_pfx
-        self.info_by_dom_id[act_dom] = (
-            f'automaton={fsm_pfx} | clock={scope_clk} | Click to collapse'
+        self.fsm_cluster_by_dom_id[dom_id] = fsm_pfx
+        self.info_by_dom_id[dom_id] = (
+            f'scope={disp_pfx} | clock={scope_clk} | Click to collapse'
         )
-      parent.add_subgraph(cluster)
-      self.containers[key] = cluster
-      return cluster
-
-    parent = self._get_container(_parent_prefix(fsm_pfx), b_act)
-    fsm_idx = ctx.fsm_prefix_index[fsm_pfx]
-    c_dom = f'psyre_fsm_cluster_{fsm_idx}'
-    members = ctx.descendant_nodes[fsm_pfx]
-    cluster = pydot.Cluster(
-        f'fsm_{fsm_idx}_{_slug(fsm_pfx)}',
-        id=_quote_dot(c_dom),
-        label=_quote_dot(f'⊟ {fsm_pfx} ({len(members)} nodes)'),
-        style=_quote_dot('rounded,filled'),
-        color=_quote_dot('#6366F1'),
-        fillcolor=_quote_dot('#F5F7FF'),
-        penwidth='1.8',
-        fontname=_quote_dot('Helvetica-Bold'),
-        fontsize='10.5',
-        fontcolor=_quote_dot('#312E81'),
-        margin='12',
-    )
-    self.fsm_cluster_by_dom_id[c_dom] = fsm_pfx
-    self.info_by_dom_id[c_dom] = (
-        f'automaton={fsm_pfx} | nodes={len(members)} | '
-        f'clock={_format_act_clock(b_act)} | Click header or box to collapse'
-    )
+    else:
+      parent = self._get_container(_parent_prefix(fsm_pfx), b_act)
+      fsm_idx = ctx.fsm_prefix_index[fsm_pfx]
+      dom_id = f'psyre_fsm_cluster_{fsm_idx}'
+      members = ctx.descendant_nodes[fsm_pfx]
+      cluster = self._cluster(
+          f'fsm_{fsm_idx}_{_slug(fsm_pfx)}',
+          id=_quote_dot(dom_id),
+          label=_quote_dot(f'⊟ {disp_pfx} ({len(members)} nodes)'),
+          style=_quote_dot('rounded,filled'),
+          color=_quote_dot(gui.STYLE_AGGREGATE_CLUSTER[1]),
+          fillcolor=_quote_dot(gui.STYLE_AGGREGATE_CLUSTER[0]),
+          penwidth='1.8',
+          fontname=_quote_dot('Helvetica-Bold'),
+          fontsize='10.5',
+          fontcolor=_quote_dot(gui.STYLE_AGGREGATE_CLUSTER[2]),
+          margin='12',
+      )
+      self.fsm_cluster_by_dom_id[dom_id] = fsm_pfx
+      self.info_by_dom_id[dom_id] = (
+          f'scope={disp_pfx} | nodes={len(members)} | '
+          f'clock={_format_act_clock(b_act)} | Click header or box to collapse'
+      )
     parent.add_subgraph(cluster)
     self.containers[key] = cluster
     return cluster
 
-  def _iter_visible_inputs(
-      self, node: graph_lib.Node
-  ) -> Iterator[tuple[int, stream_lib.Stream]]:
-    """Yields visible `(port_idx, stream)` inputs of `node`."""
-    stream_names = self.ctx.stream_names
-    show_consts = self.opts.show_constants
-    for port_idx, stream in enumerate(node.inputs):
-      if not show_consts and _is_unnamed_scalar_constant(
-          stream, self.graph, stream_names
-      ):
-        continue
-      yield port_idx, stream
-
-  def _visible_resets(
-      self, node: graph_lib.Node
-  ) -> list[tuple[int, stream_lib.Stream]]:
-    """Returns visible `(rst_idx, stream)` reset inputs for `node`."""
-    if not (self.opts.show_reset_edges and node.is_stateful):
-      return []
-    show_consts = self.opts.show_constants
-    stream_names = self.ctx.stream_names
-    return [
-        (idx, r)
-        for idx, r in enumerate(node.resets)
-        if show_consts
-        or not _is_unnamed_scalar_constant(r, self.graph, stream_names)
-    ]
-
-  def _count_left_inputs(self, node: graph_lib.Node) -> int:
-    """Counts visible left-connected inputs (including resets)."""
-    n_in = sum(
-        1
-        for port_idx, _ in self._iter_visible_inputs(node)
-        if not _is_selector_input_port(node, port_idx)
-    )
-    return n_in + len(self._visible_resets(node))
-
-  def _collect_collapsed_box_ports(
-      self, box_pfx: str, members: Sequence[graph_lib.Node]
-  ) -> list[tuple[bool, stream_lib.Stream, graph_lib.Node]]:
-    """Collects deduplicated external `(is_reset, stream, member)` ports."""
-    stream_names = self.ctx.stream_names
-    seen_inputs: set[int] = set()
-    seen_resets: set[int] = set()
-    ports: list[tuple[bool, stream_lib.Stream, graph_lib.Node]] = []
-    for member in members:
-      groups = [(False, member.inputs, seen_inputs)]
-      if self.opts.show_reset_edges and member.is_stateful:
-        groups.append((True, member.resets, seen_resets))
-      for is_reset, streams, seen in groups:
-        for stream in streams:
-          if stream.id in seen or _is_unnamed_scalar_constant(
-              stream, self.graph, stream_names
-          ):
-            continue
-          prod = self.graph.producer(stream)
-          if prod is not None and self.collapsed_owner.get(prod.id) == box_pfx:
-            continue
-          seen.add(stream.id)
-          ports.append((is_reset, stream, member))
-    return ports
-
   def _collapsed_box_for_prod(
       self, prod: graph_lib.Node | None
   ) -> tuple[str | None, str | None]:
-    """Returns `(collapsed_pfx, box_dot)` when `prod` lives inside a box."""
     if prod is None:
       return None, None
-    pfx = self.collapsed_owner.get(prod.id)
-    if pfx is None:
+    if (pfx := self.collapsed_owner.get(prod.id)) is None:
       return None, None
     return pfx, self.box_dot_by_prefix.get(pfx)
 
-  def _record_direct_out(self, src_ep: str, dst_key: str) -> None:
-    src_key = src_ep.split(':', 1)[0]
-    if src_key != dst_key:
-      self.direct_out_producers.add(src_key)
+  def _register_virtual_stub(
+      self,
+      dot_name: str,
+      label: str,
+      text_color: str,
+      info: str,
+      *,
+      net_key: str,
+      fsm_pfx: str | None = None,
+  ) -> str:
+    """Records metadata for a port self-loop stub materialized in SVG."""
+    dom_id = f'psyre_{dot_name}'
+    self.shape_specs[dom_id] = gui.NodeShapeSpec(
+        kind='static_stream', border_color=text_color, label=label
+    )
+    self.info_by_dom_id[dom_id] = info
+    self.net_by_dom_id[dom_id] = net_key
+    if fsm_pfx is not None:
+      self.fsm_box_by_dom_id[dom_id] = fsm_pfx
+    self._max_grid_stub_chars = max(self._max_grid_stub_chars, len(label))
+    return dot_name
 
   def _emit_net_ref_endpoint(
       self,
-      container: pydot.Dot | pydot.Cluster,
+      container: Any,
       *,
       ref_dot: str,
       stream: stream_lib.Stream,
@@ -1122,59 +1537,63 @@ class _DotBuilder:
       collapsed_pfx: str | None = None,
       collapsed_box_dot: str | None = None,
       register_fsm_box: bool = True,
+      virtual: bool = False,
   ) -> str:
-    """Adds a local schematic net-reference badge and returns its endpoint."""
-    ref_dom = f'psyre_{ref_dot}'
-    stream_names = self.ctx.stream_names
-    ref_label = _net_ref_label(stream, prod, stream_names, collapsed_pfx)
-    s_clk = str(self.ctx.clocks.stream_clock(stream))
+    """Emits a compact net-reference badge (or virtual SVG stub) for a port."""
+    ctx = self.ctx
+    dec_pfx = ctx.decoded_pfx_by_pfx[collapsed_pfx] if collapsed_pfx else None
+    ref_label = _net_ref_label(
+        stream, prod, ctx.stream_names, ctx.disp_name_by_nid, dec_pfx,
+        short=virtual,
+    )
     if prod is not None:
-      src_key = _prod_key(prod, collapsed_box_dot)
-      src_counts = self.net_ref_by_source.setdefault(src_key, {})
-      src_counts[stream.id] = src_counts.get(stream.id, 0) + 1
+      src_key = collapsed_box_dot or f'n_{prod.id}'
+      counts = self.net_ref_by_source.setdefault(src_key, {})
+      counts[stream.id] = counts.get(stream.id, 0) + 1
+    fsm_pfx = None
     if collapsed_pfx and collapsed_box_dot:
-      net_key = collapsed_box_dot
-      src_desc = collapsed_pfx
-      if register_fsm_box:
-        self.fsm_box_by_dom_id[ref_dom] = collapsed_pfx
+      net_key, src_desc = collapsed_box_dot, dec_pfx
+      fsm_pfx = collapsed_pfx if register_fsm_box else None
     elif prod is not None:
       net_key = f'n_{prod.id}'
-      src_desc = f'{_node_full_display_name(prod)}#{prod.id}'
+      src_desc = f'{ctx.full_name_by_nid[prod.id]}#{prod.id}'
     else:
       net_key = f'in_{stream.id}'
-      src_desc = stream_names.get(stream.id) or f'S_{stream.id}'
-    self.info_by_dom_id[ref_dom] = (
-        f'net_ref={src_desc} | stream=S_{stream.id} | clock={s_clk}'
+      src_desc = ctx.stream_names.get(stream.id) or f'S_{stream.id}'
+    info = (
+        f'net_ref={src_desc} | stream=S_{stream.id} | '
+        f'clock={ctx.stream_clock_str(stream)}'
     )
-    self.net_by_dom_id[ref_dom] = net_key
-    container.add_node(
-        _make_terminal_dot_node(
-            ref_dot, ref_dom, ref_label, palette, compact=True
-        )
+    if virtual:
+      return self._register_virtual_stub(
+          ref_dot, ref_label, palette[2], info, net_key=net_key, fsm_pfx=fsm_pfx
+      )
+    return self._add_terminal(
+        container, ref_dot, ref_label, palette, info,
+        compact=True, net_key=net_key, fsm_pfx=fsm_pfx,
     )
-    return f'{ref_dot}:{self.out_port}'
 
   def _resolve_source(
       self,
-      local_container: pydot.Dot | pydot.Cluster,
+      local_container: Any,
       stream: stream_lib.Stream,
       tag_suffix: str,
+      *,
+      virtual: bool = False,
   ) -> str:
-    """Returns the direct DOT source endpoint (`node:port`) for `stream`."""
-    stream_names = self.ctx.stream_names
-    clocks = self.ctx.clocks
-    prod = self.graph.producer(stream)
+    """Returns the DOT source ID, creating inline/external nodes as needed."""
+    ctx = self.ctx
+    prod = ctx.producer_by_sid.get(stream.id)
     if prod is not None:
       _, prod_box_dot = self._collapsed_box_for_prod(prod)
-      return f'{_prod_key(prod, prod_box_dot)}:{self.out_port}'
+      return prod_box_dot or f'n_{prod.id}'
+    s_clk = ctx.stream_clock_str(stream)
     if stream.static:
       c_dot = f'c_{tag_suffix}'
-      c_dom = f'psyre_{c_dot}'
-      s_name = stream_names.get(stream.id, '')
+      s_name = ctx.stream_names.get(stream.id, '')
       seq_str = _format_static_stream(stream)
       c_label = s_name or seq_str
-      s_clk = str(clocks.stream_clock(stream))
-      if _is_unnamed_scalar_constant(stream, self.graph, stream_names):
+      if stream.id in ctx.unnamed_const_sids:
         c_tip = f'constant={c_label} | stream=S_{stream.id} | clock={s_clk}'
         text_color = gui.STYLE_CONST[2]
       else:
@@ -1184,8 +1603,13 @@ class _DotBuilder:
         if s_name:
           c_tip = f'{c_tip} | values={seq_str}'
         text_color = gui.STYLE_INPUT[2]
+      if virtual:
+        return self._register_virtual_stub(
+            c_dot, c_label, text_color, c_tip, net_key=f'in_{stream.id}'
+        )
+      c_dom = f'psyre_{c_dot}'
       local_container.add_node(
-          pydot.Node(
+          self._node(
               c_dot,
               id=_quote_dot(c_dom),
               label=_quote_dot(c_label),
@@ -1206,141 +1630,113 @@ class _DotBuilder:
       return c_dot
     src_dot = f'in_{stream.id}'
     if stream.id not in self.ext_sources:
-      src_dom = f'psyre_{src_dot}'
-      s_label = stream_names.get(stream.id, '') or f'S_{stream.id}'
-      s_clk = str(clocks.stream_clock(stream))
-      self.dot.add_node(
-          _make_terminal_dot_node(src_dot, src_dom, s_label, gui.STYLE_INPUT)
-      )
       self.ext_sources.add(stream.id)
-      self.info_by_dom_id[src_dom] = (
-          f'input={s_label} | stream=S_{stream.id} | clock={s_clk}'
+      in_lbl = ctx.stream_names.get(stream.id) or f'in_{stream.id}'
+      info = f'input={in_lbl} | stream=S_{stream.id} | clock={s_clk}'
+      self._add_terminal(
+          self.dot, src_dot, in_lbl, gui.STYLE_INPUT, info, net_key=src_dot
       )
-      self.net_by_dom_id[src_dom] = src_dot
-    return f'{src_dot}:{self.out_port}'
+    return src_dot
 
-  def _add_reset_edge(
+  def _add_edge(
       self,
-      parent: pydot.Dot | pydot.Cluster,
-      src_ep: str,
-      dst_ep: str,
-      e_dom: str,
-      info_text: str,
-      *,
-      is_inline: bool,
-      constraint: str,
-  ) -> None:
-    """Emits a dotted `rst` edge and registers its DOM metadata."""
-    if is_inline:
-      self.static_edge_to_node[e_dom] = f"psyre_{src_ep.split(':', 1)[0]}"
-    self.info_by_dom_id[e_dom] = info_text
-    parent.add_edge(
-        pydot.Edge(
-            src_ep,
-            dst_ep,
-            id=_quote_dot(e_dom),
-            color=_quote_dot('#E11D48'),
-            style=_quote_dot('dotted'),
-            penwidth='1.2',
-            arrowsize='0.6',
-            constraint=constraint,
-            label=_quote_dot(' rst '),
-            fontname=_FONT,
-            fontsize='8.5',
-            fontcolor=_quote_dot('#BE123C'),
-        )
-    )
-
-  def _add_data_edge(
-      self,
-      parent: pydot.Dot | pydot.Cluster,
+      parent: Any,
       src_ep: str,
       dst_ep: str,
       e_dom: str,
       info_text: str,
       *,
       color: str,
-      style: str,
-      penwidth: str,
-      is_inline: bool,
-      constraint: str,
+      style: str = '',
+      penwidth: str = '1.3',
+      arrowsize: str = '0.7',
+      is_inline: bool = False,
+      constraint: str = '',
       label: str = '',
+      fontsize: str = '9',
+      fontcolor: str = '',
       weight: str = '',
       reverse_in_dot: bool = False,
+      stub_node: str = '',
   ) -> None:
-    """Emits a data/selector/feedback edge and registers its DOM metadata."""
+    """Adds a styled DOT edge and registers its DOM metadata."""
     self.info_by_dom_id[e_dom] = info_text
-    if is_inline:
-      self.static_edge_to_node[e_dom] = f"psyre_{src_ep.split(':', 1)[0]}"
-    edge_attrs: dict[str, Any] = {
+    if stub_node:
+      self.static_edge_to_node[e_dom] = f'psyre_{stub_node}'
+      src_ep, constraint = dst_ep, 'false'
+    elif is_inline:
+      self.static_edge_to_node[e_dom] = f'psyre_{src_ep}'
+    attrs: dict[str, Any] = {
         'id': _quote_dot(e_dom),
         'color': _quote_dot(color),
-        'style': _quote_dot(style),
         'penwidth': penwidth,
-        'arrowsize': '0.65' if is_inline else '0.7',
-        'constraint': constraint,
+        'arrowsize': arrowsize,
     }
+    if style:
+      attrs['style'] = _quote_dot(style)
+    if constraint:
+      attrs['constraint'] = constraint
     if label:
-      edge_attrs.update({
-          'label': _quote_dot(f' {label} '),
+      # Use `xlabel` on unconstrained non-stub edges so Graphviz does not
+      # insert virtual label nodes into `ns.c:init_rank`.
+      if constraint == 'false' and not stub_node:
+        label_key, label_val = 'xlabel', label
+      else:
+        label_key, label_val = 'label', f' {label} '
+      attrs.update({
+          label_key: _quote_dot(label_val),
           'fontname': _FONT,
-          'fontsize': '9',
-          'fontcolor': _quote_dot(color),
+          'fontsize': fontsize,
+          'fontcolor': _quote_dot(fontcolor or color),
       })
     if weight:
-      edge_attrs['weight'] = weight
+      attrs['weight'] = weight
     if reverse_in_dot:
-      edge_attrs['dir'] = _quote_dot('back')
+      attrs['dir'] = _quote_dot('back')
       self.reversed_edge_ids.add(e_dom)
-      parent.add_edge(pydot.Edge(dst_ep, src_ep, **edge_attrs))
+      parent.add_edge(self._edge(dst_ep, src_ep, **attrs))
     else:
-      parent.add_edge(pydot.Edge(src_ep, dst_ep, **edge_attrs))
+      parent.add_edge(self._edge(src_ep, dst_ep, **attrs))
 
   def _classify_input_edge(
-      self,
-      node: graph_lib.Node,
-      port_idx: int,
-      stream: stream_lib.Stream,
+      self, node: graph_lib.Node, port_idx: int, stream: stream_lib.Stream
   ) -> _InputEdgeInfo:
-    """Classifies routing, cycle, cluster, and net-ref flags for an input."""
+    """Classifies delay, cycle, cluster locality, and net-ref routing."""
+    ctx = self.ctx
     is_delayed = (
         node.is_primitive('fby') and port_idx >= 1
     ) or node.is_primitive('pre')
-    prod = self.graph.producer(stream)
-    is_inline_src = _is_inline_source(stream, prod)
-    prod_collapsed_pfx, prod_box_dot = self._collapsed_box_for_prod(prod)
+    prod = ctx.producer_by_sid.get(stream.id)
+    is_inline_src = prod is None and stream.static
+    prod_pfx, prod_box_dot = self._collapsed_box_for_prod(prod)
     on_cycle = (
         not is_delayed
         and prod is not None
-        and prod_collapsed_pfx is None
-        and (prod.id, node.id) in self.ctx.cycle_edges
+        and prod_pfx is None
+        and (prod.id, node.id) in ctx.cycle_edges
     )
     node_cont = self.node_containers[node.id]
     same_cluster = False
     if prod is not None:
       src_cont = (
-          self.box_container_by_prefix[prod_collapsed_pfx]
-          if prod_collapsed_pfx is not None
+          self.box_container_by_prefix[prod_pfx]
+          if prod_pfx is not None
           else self.node_containers.get(prod.id, self.dot)
       )
       same_cluster = src_cont is node_cont
     is_fby_prod = (
         prod is not None
         and prod.is_primitive(*_FBY_LIKE_OPS)
-        and prod_collapsed_pfx is None
+        and prod_pfx is None
     )
-    is_fby_immediate = (
+    is_fby_imm = (
         is_fby_prod
         and same_cluster
         and prod is not None
         and self.fby_primary_consumer.get(prod.id) == node.id
     )
-    # Break long cross-cluster, high-fanout (`>6` inputs / `>8` nodes), or
-    # long-span (`node.id - prod.id > 16`) wires into local `↪` endpoints on
-    # large graphs; keep causality cycles, inline arrows, and `fby`'s primary
-    # edge direct.
     if (
-        is_fby_immediate
+        is_fby_imm
         or not self.large_graph
         or on_cycle
         or is_inline_src
@@ -1349,227 +1745,424 @@ class _DotBuilder:
     elif is_fby_prod or (node.is_primitive('fby') and port_idx == 0):
       use_net_ref = True
     elif prod is None:
-      fanout = self.ctx.stream_fanout.get(stream.id, 0)
-      use_net_ref = is_delayed or (node_cont is not self.dot) or fanout > 6
+      use_net_ref = (
+          is_delayed
+          or (node_cont is not self.dot)
+          or ctx.stream_fanout.get(stream.id, 0) > 6
+      )
     else:
       use_net_ref = (
           (not same_cluster)
           or prod.id >= node.id
           or (node.id - prod.id) > 16
-          or self.ctx.stream_fanout.get(stream.id, 0) > 8
+          or ctx.stream_fanout.get(stream.id, 0) > _BROADCAST_FANOUT_THRESHOLD
       )
     return _InputEdgeInfo(
         prod=prod,
         is_inline_src=is_inline_src,
         is_delayed=is_delayed,
-        prod_collapsed_pfx=prod_collapsed_pfx,
+        prod_collapsed_pfx=prod_pfx,
         prod_box_dot=prod_box_dot,
+        prod_key=(prod_box_dot or f'n_{prod.id}') if prod is not None else None,
         on_cycle=on_cycle,
         same_cluster=same_cluster,
-        is_fby_immediate=is_fby_immediate,
+        is_fby_immediate=is_fby_imm,
         use_net_ref=use_net_ref,
     )
 
   def _init_clusters(self) -> None:
-    """Materializes expanded automaton and subclock clusters."""
     ctx = self.ctx
     for pfx in ctx.fsm_prefixes:
-      if all(anc in self.expanded_set for anc in _ancestor_prefixes(pfx)):
+      if all(anc in self.expanded_set for anc in ctx.ancestors_by_pfx[pfx]):
         self._get_container(pfx, ctx.base_act[pfx])
     for node in sorted(
         self.visible_nodes,
-        key=lambda n: (len(n.prefixes), len(ctx.clocks.node_clock(n))),
+        key=lambda n: (len(n.prefixes), len(ctx.act_by_nid[n.id])),
     ):
       self._get_container(
-          _node_automaton_prefix(node), _activity_key(node, ctx.clocks)
+          ctx.encoded_pfx_by_nid[node.id], ctx.act_by_nid[node.id]
       )
 
+  def _record_grid_candidate(
+      self, container: Any, is_box: bool, local_name: str, dot_key: str
+  ) -> None:
+    if (m := _GRID_NAME_RE.fullmatch(local_name)) is None:
+      return
+    cont_id = id(container)
+    self.grid_containers[cont_id] = container
+    self.grid_candidates.setdefault(
+        (cont_id, is_box, m.group('stem')), []
+    ).append((int(m.group('row')), int(m.group('col')), dot_key))
+
+  def _group_box_ports(
+      self, pfx: str
+  ) -> list[tuple[bool, bool, list[stream_lib.Stream]]]:
+    """Bundles parallel direct streams sharing `(src_key, is_reset, is_back)`."""
+    ctx = self.ctx
+    groups: list[tuple[bool, bool, list[stream_lib.Stream]]] = []
+    bundle_idx: dict[tuple[str, bool, bool], int] = {}
+    for is_reset, stream, members in self.box_ports_by_prefix[pfx]:
+      prod = ctx.producer_by_sid.get(stream.id)
+      is_inline = prod is None and stream.static
+      use_ref = self._use_box_net_ref(pfx, stream, prod)
+      is_back = (not is_reset) and ctx.is_box_back_edge(
+          pfx, prod, members, stream
+      )
+      if is_inline or use_ref or prod is None:
+        groups.append((is_reset, is_back, [stream]))
+        continue
+      _, prod_box_dot = self._collapsed_box_for_prod(prod)
+      key = (prod_box_dot or f'n_{prod.id}', is_reset, is_back)
+      if (idx := bundle_idx.get(key)) is not None:
+        groups[idx][2].append(stream)
+      else:
+        bundle_idx[key] = len(groups)
+        groups.append((is_reset, is_back, [stream]))
+    return groups
+
   def _add_collapsed_boxes(self) -> None:
-    """Adds summary box nodes for collapsed automata."""
+    """Emits aggregate double-bordered box nodes for collapsed scopes."""
     ctx = self.ctx
     rankdir = self.opts.rankdir
+    box_fanout: dict[int, int] = {}
     for pfx in self.active_collapsed:
-      fsm_idx = ctx.fsm_prefix_index[pfx]
-      box_dot = f'fsm_box_{fsm_idx}'
+      self.box_dot_by_prefix[pfx] = f'fsm_box_{ctx.fsm_prefix_index[pfx]}'
+      self.box_container_by_prefix[pfx] = self._get_container(
+          _parent_prefix(pfx), ctx.base_act[pfx]
+      )
+      ports = ctx.box_ports(pfx, self.opts.show_reset_edges)
+      self.box_ports_by_prefix[pfx] = ports
+      for _, stream, _ in ports:
+        box_fanout[stream.id] = box_fanout.get(stream.id, 0) + 1
+    self.box_stream_fanout = box_fanout
+    for pfx in self.active_collapsed:
+      box_dot = self.box_dot_by_prefix[pfx]
       box_dom = f'psyre_{box_dot}'
       members = ctx.descendant_nodes[pfx]
       b_act = ctx.base_act[pfx]
-      box_container = self._get_container(_parent_prefix(pfx), b_act)
-      ports = self._collect_collapsed_box_ports(pfx, members)
-      self.box_ports_by_prefix[pfx] = ports
-      box_left_in = len(ports)
+      box_container = self.box_container_by_prefix[pfx]
+      groups = self._group_box_ports(pfx)
+      self.box_port_groups[pfx] = groups
+      box_left_in = len(groups)
       use_box_table = rankdir == 'LR' and box_left_in >= 2
-      box_container.add_node(
-          pydot.Node(
-              box_dot,
-              id=_quote_dot(box_dom),
-              label=_format_dot_label(
-                  f'⊞ {pfx}\n({len(members)} nodes)',
-                  box_left_in,
-                  rankdir,
-                  min_width_in=1.10,
-                  min_height_in=max(0.52, 0.22 * (box_left_in - 1) + 0.28),
-                  pad_pt=10,
-              ),
-              shape='box',
-              peripheries='2',
-              style=_quote_dot('rounded,filled'),
-              fillcolor=_quote_dot('#EEF2FF'),
-              color=_quote_dot('#4F46E5'),
-              fontcolor=_quote_dot('#1E1B4B'),
-              fontname=_quote_dot('Helvetica-Bold'),
-              fontsize='11',
-              penwidth='1.8',
-              width='0' if use_box_table else '1.10',
-              height='0' if use_box_table else '0.52',
-              margin=_quote_dot('0,0' if use_box_table else '0.16,0.10'),
-          )
+      dec_pfx = ctx.decoded_pfx_by_pfx[pfx]
+      box_node = self._node(
+          box_dot,
+          id=_quote_dot(box_dom),
+          label=_format_dot_label(
+              f'⊞ {dec_pfx}\n({len(members)} nodes)',
+              box_left_in,
+              rankdir,
+              min_width_in=1.10,
+              min_height_in=max(0.52, 0.22 * (box_left_in - 1) + 0.28),
+              pad_pt=10,
+          ),
+          shape='box',
+          peripheries='2',
+          style=_quote_dot('rounded,filled'),
+          fillcolor=_quote_dot(gui.STYLE_AGGREGATE[0]),
+          color=_quote_dot(gui.STYLE_AGGREGATE[1]),
+          fontcolor=_quote_dot(gui.STYLE_AGGREGATE[2]),
+          fontname=_quote_dot('Helvetica-Bold'),
+          fontsize='11',
+          penwidth='1.8',
+          width='0' if use_box_table else '1.10',
+          height='0' if use_box_table else '0.52',
+          margin=_quote_dot('0,0' if use_box_table else '0.16,0.10'),
       )
-      self.box_dot_by_prefix[pfx] = box_dot
-      self.box_container_by_prefix[pfx] = box_container
+      box_container.add_node(box_node)
+      self._record_grid_candidate(
+          box_container,
+          True,
+          _decode_prefix_label(pfx.rsplit('/', 1)[-1]),
+          box_dot,
+      )
       self.fsm_box_by_dom_id[box_dom] = pfx
       self.net_by_dom_id[box_dom] = box_dot
       self.info_by_dom_id[box_dom] = (
-          f'automaton={pfx} | nodes={len(members)} | '
+          f'scope={dec_pfx} | nodes={len(members)} | '
           f'clock={_format_act_clock(b_act)} | Click to expand'
       )
 
   def _add_visible_nodes(self) -> None:
-    """Adds primitive pydot.Nodes to their enclosing clusters."""
+    """Emits DOT nodes and port specs for all uncollapsed nodes."""
     ctx = self.ctx
+    show_c = self.opts.show_constants
+    show_r = self.opts.show_reset_edges
+    is_lr = self.opts.rankdir == 'LR'
     for node in self.visible_nodes:
-      num_left_in = self._count_left_inputs(node)
+      is_counter = node.is_primitive('counter')
+      vis_in: list[tuple[int, stream_lib.Stream]] = []
+      for port_idx, s in enumerate(node.inputs):
+        if (
+            is_counter
+            and port_idx == 2
+            and _is_counter_elided_none(
+                node, port_idx, s, ctx.producer_by_sid, ctx.stream_names
+            )
+        ):
+          continue
+        if not show_c and s.id in ctx.unnamed_const_sids:
+          continue
+        vis_in.append((port_idx, s))
+      vis_rst: list[tuple[int, stream_lib.Stream]] = []
+      if show_r and node.is_stateful:
+        vis_rst = [
+            (idx, r)
+            for idx, r in enumerate(node.resets)
+            if show_c or r.id not in ctx.unnamed_const_sids
+        ]
+      self.visible_inputs_by_id[node.id] = vis_in
+      self.visible_resets_by_id[node.id] = vis_rst
+      non_sel = [
+          p_idx
+          for p_idx, _ in vis_in
+          if not _is_selector_input_port(node, p_idx)
+      ]
+      num_left_in = len(non_sel) + len(vis_rst)
       self.left_inputs_by_id[node.id] = num_left_in
-      p_node, spec, tooltip = _make_pydot_op_node(
+      port_labels: tuple[str, ...] = ()
+      if is_lr:
+        if is_counter:
+          port_labels = tuple(
+              [_COUNTER_PORT_LABELS.get(p, f'in{p}') for p in non_sel]
+              + ['rst'] * len(vis_rst)
+          )
+        elif node.is_stateful and not node.is_primitive('buffer') and vis_rst:
+          port_labels = tuple([''] * len(non_sel) + ['rst'] * len(vis_rst))
+      node_attrs, spec, tooltip = _make_op_node_attrs(
           node,
           rankdir=self.opts.rankdir,
-          clocks=ctx.clocks,
+          disp_name=ctx.disp_name_by_nid[node.id],
+          full_name=ctx.full_name_by_nid[node.id],
+          clk_str=ctx.node_clock_str(node),
           stream_names=ctx.stream_names,
           in_cycle=node.id in ctx.cycle_ids,
           num_left_inputs=num_left_in,
+          left_port_labels=port_labels,
       )
+      p_node = self._node(f'n_{node.id}', **node_attrs)
       dom_id = f'psyre_n_{node.id}'
       self.shape_specs[dom_id] = spec
       self.info_by_dom_id[dom_id] = tooltip
       self.net_by_dom_id[dom_id] = f'n_{node.id}'
       container = self._get_container(
-          _node_automaton_prefix(node), _activity_key(node, ctx.clocks)
+          ctx.encoded_pfx_by_nid[node.id], ctx.act_by_nid[node.id]
       )
       self.node_containers[node.id] = container
-      if _has_custom_node_name(node):
+      local_name = ctx.local_name_by_nid[node.id]
+      if _is_custom_local_name(local_name, node.op):
         self.same_name_groups.setdefault((id(container), node.name), []).append(
             (node, p_node)
+        )
+        self._record_grid_candidate(
+            container, False, local_name, f'n_{node.id}'
         )
       container.add_node(p_node)
 
   def _add_same_name_chains(self) -> None:
-    """Aligns same-named stateful/operator nodes with invisible rank chains.
-
-    Sharing a DOT `group` attribute and high-weight invisible edges keeps
-    unrolled/iterated stages with the same custom name collinear along rank.
-    """
-    for (_, same_name), group in self.same_name_groups.items():
+    """Aligns same-named stateful/operator nodes within each cluster."""
+    for (cont_id, same_name), group in self.same_name_groups.items():
       if len(group) < 2:
         continue
-      group_attr = _quote_dot(f'same_name_{same_name}')
+      group_attr = _quote_dot(f'same_name_{cont_id}_{same_name}')
       for _, p_node in group:
         p_node.set('group', group_attr)
       container = self.node_containers[group[0][0].id]
       for (u_prev, _), (u_curr, _) in zip(group, group[1:]):
-        e_dom = f'psyre_e_same_name_{u_prev.id}_{u_curr.id}'
-        self.constrained_adj.setdefault(f'n_{u_prev.id}', set()).add(
-            f'n_{u_curr.id}'
+        prev_k, curr_k = f'n_{u_prev.id}', f'n_{u_curr.id}'
+        self.reach.add_edge(prev_k, curr_k)
+        self._add_invis_edge(container, prev_k, curr_k, weight='20')
+
+  def _identify_2d_grids(self) -> None:
+    """Validates `<stem>_<row>_<col>` groups and populates `grid_coords`."""
+    is_lr = self.opts.rankdir == 'LR'
+    for (cont_id, is_box, stem), entries in self.grid_candidates.items():
+      cells: dict[tuple[int, int], str] = {}
+      has_dup = False
+      for row, col, dot_key in entries:
+        lr_key = (row, col) if is_lr else (col, row)
+        if lr_key in cells:
+          has_dup = True
+          break
+        cells[lr_key] = dot_key
+      lanes = sorted({k[0] for k in cells})
+      ranks = sorted({k[1] for k in cells})
+      if has_dup or len(lanes) < 2 or len(ranks) < 2:
+        continue
+      for (l_k, r_k), dot_key in cells.items():
+        row, col = (l_k, r_k) if is_lr else (r_k, l_k)
+        self.grid_coords[dot_key] = (cont_id, is_box, stem, row, col)
+      self.valid_grids.append((cont_id, cells, lanes, ranks))
+
+  def _emit_2d_grid_constraints(self) -> None:
+    """Emits `rank=same`, ordered table anchors, and collinear lane chains."""
+    # Invisible HTML `<TABLE>` anchors give Graphviz strictly monotonic port
+    # coordinates in both `LR` (top-to-bottom rows) and `TB` (left-to-right
+    # columns), both inside clusters and at root level. Avoid setting `group`
+    # on lanes: `dot` gives same-group edges `ED_xpenalty = CL_CROSS (1000)`,
+    # which locks single-rank `mincross` sweeps into scrambled initial BFS lane
+    # permutations (`1e6` crossing barrier). Tapering parallel lane-edge counts
+    # strictly downward from head to tail (`..., 8, 6, 4`, with `anchor_copies`
+    # strictly above the first step) breaks interior-column ties so single-rank
+    # `transpose_step()` sweeps unwind any initial permutation monotonically.
+    is_lr = self.opts.rankdir == 'LR'
+    for grid_idx, (cont_id, cells, lanes, ranks) in enumerate(self.valid_grids):
+      n_steps = max(1, len(ranks) - 1)
+      first_step_copies = min(12, 4 + 2 * (n_steps - 1))
+      anchor_copies = first_step_copies + 4
+      container = self.grid_containers[cont_id]
+      head_dot, tail_dot = f'grid_{grid_idx}_head', f'grid_{grid_idx}_tail'
+      if is_lr:
+        tbl_body = ''.join(
+            f'<TR><TD PORT="p{i}" WIDTH="1" HEIGHT="2"></TD></TR>'
+            for i in range(len(lanes))
         )
-        container.add_edge(
-            pydot.Edge(
-                f'n_{u_prev.id}',
-                f'n_{u_curr.id}',
-                id=_quote_dot(e_dom),
+      else:
+        tbl_body = (
+            '<TR>'
+            + ''.join(
+                f'<TD PORT="p{i}" WIDTH="2" HEIGHT="1"></TD>'
+                for i in range(len(lanes))
+            )
+            + '</TR>'
+        )
+      tbl_label = (
+          '<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="0">'
+          + tbl_body
+          + '</TABLE>>'
+      )
+      for anc_dot in (head_dot, tail_dot):
+        container.add_node(
+            self._node(
+                anc_dot,
+                shape='plaintext',
                 style=_quote_dot('invis'),
-                constraint='true',
-                weight='20',
+                width='0',
+                height='0',
+                margin='0',
+                label=tbl_label,
             )
         )
+      for l_idx, l_key in enumerate(lanes):
+        lane = [cells[(l_key, r_k)] for r_k in ranks if (l_key, r_k) in cells]
+        if not lane:
+          continue
+        self._add_invis_edge(
+            container, f'{head_dot}:p{l_idx}', lane[0], count=anchor_copies
+        )
+        self._add_invis_edge(
+            container, lane[-1], f'{tail_dot}:p{l_idx}', count=anchor_copies
+        )
+        for step_idx, (prev_k, curr_k) in enumerate(zip(lane, lane[1:])):
+          if not self.reach.can_reach(curr_k, prev_k):
+            self.reach.add_edge(prev_k, curr_k)
+            step_copies = max(4, first_step_copies - 2 * step_idx)
+            self._add_invis_edge(
+                container, prev_k, curr_k, weight='50', count=step_copies
+            )
+      for r_key in ranks:
+        members = [
+            cells[(l_k, r_key)] for l_k in lanes if (l_k, r_key) in cells
+        ]
+        if len(members) < 2:
+          continue
+        rank_sg = self._subgraph(f'grid_{grid_idx}_rank_{r_key}', rank='same')
+        for dot_key in members:
+          rank_sg.add_node(self._node(dot_key))
+        container.add_subgraph(rank_sg)
+
+  def _same_rank_grid_endpoints(
+      self, src_key: str, dst_key: str
+  ) -> tuple[str, str] | None:
+    """Returns compass endpoints for an intra-rank 2D grid edge, or None."""
+    src_gc = self.grid_coords.get(src_key)
+    dst_gc = self.grid_coords.get(dst_key)
+    if src_gc is None or dst_gc is None or src_gc[:3] != dst_gc[:3]:
+      return None
+    _, _, _, src_r, src_c = src_gc
+    _, _, _, dst_r, dst_c = dst_gc
+    if self.opts.rankdir == 'LR' and src_c == dst_c and src_r != dst_r:
+      return (
+          (f'{src_key}:s', f'{dst_key}:n')
+          if src_r < dst_r
+          else (f'{src_key}:n', f'{dst_key}:s')
+      )
+    if self.opts.rankdir == 'TB' and src_r == dst_r and src_c != dst_c:
+      return (
+          (f'{src_key}:e', f'{dst_key}:w')
+          if src_c < dst_c
+          else (f'{src_key}:w', f'{dst_key}:e')
+      )
+    return None
 
   def _compute_fby_primary_consumers(self) -> None:
-    """Finds the first same-cluster forward consumer for each `fby`/`pre`."""
+    """Picks each `fby`/`pre` node's immediate same-cluster consumer."""
+    ctx = self.ctx
     for u_node in self.visible_nodes:
       if not u_node.is_primitive(*_FBY_LIKE_OPS):
         continue
       u_cont = self.node_containers[u_node.id]
       fwd = [
           v.id
-          for v in self.graph.consumers(u_node.output)
+          for v in ctx.consumers_by_sid.get(u_node.output.id, ())
           if v.id > u_node.id
           and self.node_containers.get(v.id) is u_cont
-          and (u_node.id, v.id) not in self.ctx.cycle_edges
+          and (u_node.id, v.id) not in ctx.cycle_edges
           and any(s is u_node.output for s in v.inputs)
       ]
       if fwd:
         self.fby_primary_consumer[u_node.id] = min(fwd)
 
-  def _add_collapsed_box_edges(self) -> None:
-    """Adds external data and reset edges feeding collapsed automaton boxes."""
-    for pfx in self.active_collapsed:
-      box_dot = self.box_dot_by_prefix[pfx]
-      box_container = self.box_container_by_prefix[pfx]
-      ports = self.box_ports_by_prefix[pfx]
-      use_left_ports = self.opts.rankdir == 'LR' and len(ports) >= 2
-      left_idx = 0
-      in_idx = 0
-      rst_idx = 0
-      for is_reset, stream, member in ports:
-        prod = self.graph.producer(stream)
-        is_inline = _is_inline_source(stream, prod)
-        if is_reset:
-          rst_idx += 1
-          suffix = f'{box_dot}_rst{rst_idx}'
-        else:
-          suffix = f'{box_dot}_in{in_idx}'
-        src_ep = self._resolve_source(box_container, stream, suffix)
-        src_key = src_ep.split(':', 1)[0]
-        self._record_direct_out(src_ep, box_dot)
-        if use_left_ports:
-          dst_ep = f'{box_dot}:in{left_idx}:w'
-          left_idx += 1
-        else:
-          dst_ep = f'{box_dot}:{self.in_port}'
-        edge_parent = box_container if is_inline else self.dot
-        if is_reset:
-          self._add_reset_edge(
-              edge_parent,
-              src_ep,
-              dst_ep,
-              f'psyre_e_{box_dot}_rst{rst_idx}',
-              f'reset -> {pfx} | stream=S_{stream.id}',
-              is_inline=is_inline,
-              constraint='true' if is_inline else 'false',
-          )
-        else:
-          e_dom = f'psyre_e_{box_dot}_in{in_idx}'
-          in_idx += 1
-          s_clk = str(self.ctx.clocks.stream_clock(stream))
-          is_back = prod is not None and prod.id > member.id
-          if not is_back and not is_inline and src_key != box_dot:
-            self.constrained_adj.setdefault(src_key, set()).add(box_dot)
-          self._add_data_edge(
-              edge_parent,
-              src_ep,
-              dst_ep,
-              e_dom,
-              f'edge -> {pfx} | stream=S_{stream.id} | clock={s_clk}',
-              color='#7C3AED' if is_back else '#334155',
-              style='dashed' if is_back else 'solid',
-              penwidth='1.5' if is_back else '1.4',
-              is_inline=is_inline,
-              constraint='false' if is_back else 'true',
-          )
+  def _use_box_net_ref(
+      self,
+      pfx: str,
+      stream: stream_lib.Stream,
+      prod: graph_lib.Node | None,
+  ) -> bool:
+    """Returns whether a collapsed-box port should use a local net-ref stub."""
+    if prod is None and stream.static:
+      return False
+    if self.box_stream_fanout.get(stream.id, 0) > _BROADCAST_FANOUT_THRESHOLD:
+      return True
+    if not self.large_graph:
+      return False
+    box_cont = self.box_container_by_prefix[pfx]
+    if prod is None:
+      return box_cont is not self.dot
+    prod_pfx, _ = self._collapsed_box_for_prod(prod)
+    src_cont = (
+        self.box_container_by_prefix[prod_pfx]
+        if prod_pfx is not None
+        else self.node_containers.get(prod.id, self.dot)
+    )
+    return src_cont is not box_cont
 
   def _prepopulate_constrained_adj(self) -> None:
-    """Seeds constrained forward edges and caches input edge metadata."""
+    """Seeds `self.reach` with forward constrained edges before layout."""
+    ctx = self.ctx
+    for pfx in self.active_collapsed:
+      box_dot = self.box_dot_by_prefix[pfx]
+      for is_reset, stream, members in self.box_ports_by_prefix[pfx]:
+        if is_reset:
+          continue
+        prod = ctx.producer_by_sid.get(stream.id)
+        if (
+            prod is None
+            or self._use_box_net_ref(pfx, stream, prod)
+            or ctx.is_box_back_edge(pfx, prod, members, stream)
+        ):
+          continue
+        _, prod_box_dot = self._collapsed_box_for_prod(prod)
+        src_key = prod_box_dot or f'n_{prod.id}'
+        if (
+            src_key != box_dot
+            and self._same_rank_grid_endpoints(src_key, box_dot) is None
+        ):
+          self.reach.add_edge(src_key, box_dot)
     for node in self.visible_nodes:
       dst_key = f'n_{node.id}'
-      for port_idx, stream in self._iter_visible_inputs(node):
+      for port_idx, stream in self.visible_inputs_by_id[node.id]:
         info = self._classify_input_edge(node, port_idx, stream)
         self._edge_infos[(node.id, port_idx)] = info
         if (
@@ -1579,22 +2172,169 @@ class _DotBuilder:
             or (info.is_delayed and not info.is_fby_immediate)
         ):
           continue
-        src_key = _prod_key(info.prod, info.prod_box_dot)
-        if src_key != dst_key:
-          self.constrained_adj.setdefault(src_key, set()).add(dst_key)
+        src_key = info.prod_key
+        if (
+            src_key is not None
+            and src_key != dst_key
+            and self._same_rank_grid_endpoints(src_key, dst_key) is None
+        ):
+          self.reach.add_edge(src_key, dst_key)
+
+  def _add_collapsed_box_edges(self) -> None:
+    """Emits external data and reset edges targeting collapsed boxes."""
+    ctx = self.ctx
+    for pfx in self.active_collapsed:
+      box_dot = self.box_dot_by_prefix[pfx]
+      box_container = self.box_container_by_prefix[pfx]
+      in_grid = box_dot in self.grid_coords
+      groups = self.box_port_groups[pfx]
+      dec_pfx = ctx.decoded_pfx_by_pfx[pfx]
+      use_left_ports = self.opts.rankdir == 'LR' and len(groups) >= 2
+      left_idx = in_idx = rst_idx = 0
+      for is_reset, is_back, streams in groups:
+        stream = streams[0]
+        count = len(streams)
+        prod = ctx.producer_by_sid.get(stream.id)
+        is_inline = prod is None and stream.static
+        use_ref = self._use_box_net_ref(pfx, stream, prod)
+        if is_reset:
+          rst_idx += 1
+          suffix = f'{box_dot}_rst{rst_idx}'
+        else:
+          suffix = f'{box_dot}_in{in_idx}'
+        is_virtual = in_grid and (is_inline or use_ref)
+        if use_ref:
+          prod_pfx, prod_box_dot = self._collapsed_box_for_prod(prod)
+          if is_reset:
+            ref_pal = gui.STYLE_RST_REF
+          elif prod is None:
+            ref_pal = gui.STYLE_INPUT
+          elif is_back:
+            ref_pal = gui.STYLE_FBY
+          else:
+            ref_pal = gui.STYLE_NET_REF
+          src_ep = self._emit_net_ref_endpoint(
+              box_container,
+              ref_dot=f'ref_{suffix}',
+              stream=stream,
+              prod=prod,
+              palette=ref_pal,
+              collapsed_pfx=prod_pfx,
+              collapsed_box_dot=prod_box_dot,
+              register_fsm_box=not is_reset,
+              virtual=is_virtual,
+          )
+        else:
+          src_ep = self._resolve_source(
+              box_container, stream, suffix, virtual=is_virtual
+          )
+          if src_ep != box_dot:
+            self.direct_out_producers.add(src_ep)
+        grid_eps = (
+            None
+            if (is_reset or is_inline or use_ref)
+            else self._same_rank_grid_endpoints(src_ep, box_dot)
+        )
+        if grid_eps is not None:
+          dst_ep = grid_eps[1]
+        elif use_left_ports:
+          dst_ep = f'{box_dot}:in{left_idx}:w'
+          left_idx += 1
+        else:
+          dst_ep = f'{box_dot}:{self.in_port}'
+        if count > 1:
+          names = ', '.join(
+              ctx.stream_names.get(s.id)
+              or ctx.disp_name_by_nid[ctx.producer_by_sid[s.id].id]
+              for s in streams
+          )
+        else:
+          names = ''
+        if is_reset:
+          rst_info = (
+              f'reset bus (×{count}) -> {dec_pfx} | streams={names}'
+              if count > 1
+              else f'reset -> {dec_pfx} | stream=S_{stream.id}'
+          )
+          self._add_reset_edge(
+              self.dot,
+              src_ep,
+              dst_ep if (is_inline or use_ref) else box_dot,
+              f'psyre_e_{box_dot}_rst{rst_idx}',
+              rst_info,
+              is_inline=is_inline,
+              constraint='true' if (is_inline or use_ref) else 'false',
+              label=f'rst ×{count}' if count > 1 else 'rst',
+              penwidth='2.0' if count > 1 else '',
+              stub_node=src_ep if is_virtual else '',
+          )
+          continue
+        e_dom = f'psyre_e_{box_dot}_in{in_idx}'
+        in_idx += 1
+        if use_ref or is_inline:
+          reverse_box_back = False
+          edge_constraint = 'false' if is_virtual else 'true'
+          edge_parent = self.dot if is_virtual else box_container
+          final_dst = dst_ep
+        elif grid_eps is not None:
+          src_ep, final_dst = grid_eps
+          reverse_box_back, edge_constraint, edge_parent = (
+              False, 'false', self.dot,
+          )
+        else:
+          reverse_box_back = (
+              is_back
+              and src_ep != box_dot
+              and not self.reach.can_reach(src_ep, box_dot)
+          )
+          if reverse_box_back:
+            self.reach.add_edge(box_dot, src_ep)
+          edge_constraint = (
+              'true' if (reverse_box_back or not is_back) else 'false'
+          )
+          edge_parent = self.dot
+          final_dst = box_dot if is_back else dst_ep
+        if count > 1:
+          edge_info = f'bus (×{count}) -> {dec_pfx} | streams={names}'
+          edge_penwidth = '2.0'
+        else:
+          edge_info = (
+              f'edge -> {dec_pfx} | stream=S_{stream.id} | '
+              f'clock={ctx.stream_clock_str(stream)}'
+          )
+          edge_penwidth = '1.5' if is_back else '1.4'
+        self._add_edge(
+            edge_parent,
+            src_ep,
+            final_dst,
+            e_dom,
+            edge_info,
+            color='#7C3AED' if is_back else '#334155',
+            style='dashed' if is_back else 'solid',
+            penwidth=edge_penwidth,
+            arrowsize='0.65' if (is_inline or is_virtual) else '0.7',
+            is_inline=is_inline,
+            constraint=edge_constraint,
+            label=f'×{count}' if count > 1 else '',
+            weight='2' if reverse_box_back else '',
+            reverse_in_dot=reverse_box_back,
+            stub_node=src_ep if is_virtual else '',
+        )
 
   def _add_edges_for_node(self, node: graph_lib.Node) -> None:
-    """Adds all visible incoming edges for a single `node`."""
+    """Emits all visible data, selector, and reset edges for `node`."""
+    ctx = self.ctx
     node_container = self.node_containers[node.id]
     num_left_inputs = self.left_inputs_by_id[node.id]
     dst_name = f'n_{node.id}'
+    in_grid = dst_name in self.grid_coords
+    full_name = ctx.full_name_by_nid[node.id]
     if node.is_primitive(*_MUX_OPS):
       arm_labels = _merge_arm_labels(node)
     elif node.is_primitive('ifthenelse'):
       arm_labels = {1: 'T', 2: 'F'}
-    elif node.is_primitive('when'):
-      sel_lbl = _when_selector_label(node)
-      arm_labels = {0: sel_lbl} if sel_lbl else {}
+    elif node.is_primitive('when') and (sel_lbl := _when_selector_label(node)):
+      arm_labels = {0: sel_lbl}
     else:
       arm_labels = {}
     use_left_ports = self.opts.rankdir == 'LR' and num_left_inputs >= 2
@@ -1604,198 +2344,219 @@ class _DotBuilder:
       nonlocal left_idx
       if not use_left_ports:
         return f'{dst_name}:{self.in_port}'
-      if node.is_primitive('ifthenelse') and num_left_inputs == 2:
-        compass = 'nw' if left_idx == 0 else 'sw'
+      if node.is_primitive('ifthenelse'):
+        compass = 'nw' if left_idx == 0 else ('sw' if left_idx == 1 else 'w')
         left_idx += 1
         return f'{dst_name}:{compass}'
       ep = f'{dst_name}:in{left_idx}:w'
       left_idx += 1
       return ep
 
-    for port_idx, stream in self._iter_visible_inputs(node):
-      is_selector_port = _is_selector_input_port(node, port_idx)
+    for port_idx, stream in self.visible_inputs_by_id[node.id]:
+      is_sel = _is_selector_input_port(node, port_idx)
       info = self._edge_infos[(node.id, port_idx)]
-      prod_key = (
-          _prod_key(info.prod, info.prod_box_dot)
-          if info.prod is not None
-          else None
-      )
-      is_delayed_self_loop = info.is_delayed and prod_key == dst_name
-      # A delayed `fby`/`pre` input is a feedback edge if `prod` is already
-      # reachable forward from `node`, or (for mutual-feedback cycles where
-      # neither direction is constrained yet) if `prod` was created later.
-      is_delayed_feedback = (
+      prod_key = info.prod_key
+      is_self_loop = info.is_delayed and prod_key == dst_name
+      is_delayed_fb = (
           info.is_delayed
           and not info.is_fby_immediate
-          and info.prod is not None
           and prod_key is not None
-          and not is_delayed_self_loop
+          and info.prod is not None
+          and not is_self_loop
           and (
-              _can_reach(self.constrained_adj, dst_name, prod_key)
+              self.reach.can_reach(dst_name, prod_key)
               or (
                   info.prod.id > node.id
-                  and not _can_reach(self.constrained_adj, prod_key, dst_name)
+                  and not self.reach.can_reach(prod_key, dst_name)
               )
           )
       )
-      is_back_edge = is_delayed_self_loop or is_delayed_feedback
-
+      is_back = is_self_loop or is_delayed_fb
+      is_virtual = in_grid and (info.use_net_ref or info.is_inline_src)
       if info.use_net_ref:
-        if info.prod is None:
-          ref_palette = gui.STYLE_INPUT
-        elif is_back_edge:
-          ref_palette = gui.STYLE_FBY
-        else:
-          ref_palette = gui.STYLE_NET_REF
+        ref_pal = (
+            gui.STYLE_INPUT
+            if info.prod is None
+            else (gui.STYLE_FBY if is_back else gui.STYLE_NET_REF)
+        )
         src_ep = self._emit_net_ref_endpoint(
             node_container,
             ref_dot=f'ref_{node.id}_p{port_idx}',
             stream=stream,
             prod=info.prod,
-            palette=ref_palette,
+            palette=ref_pal,
             collapsed_pfx=info.prod_collapsed_pfx,
             collapsed_box_dot=info.prod_box_dot,
+            virtual=is_virtual,
         )
       else:
-        src_ep = self._resolve_source(
-            node_container, stream, f'{node.id}_p{port_idx}'
-        )
-        self._record_direct_out(src_ep, dst_name)
+        if prod_key is not None:
+          src_ep = prod_key
+        else:
+          src_ep = self._resolve_source(
+              node_container, stream, f'{node.id}_p{port_idx}',
+              virtual=is_virtual,
+          )
+        if src_ep != dst_name:
+          self.direct_out_producers.add(src_ep)
 
       dst_ep = (
-          f'{dst_name}:{self.sel_port}'
-          if is_selector_port
-          else next_left_dst_ep()
+          f'{dst_name}:{self.sel_port}' if is_sel else next_left_dst_ep()
       )
-      edge_label = arm_labels.get(port_idx, '')
-      edge_color = '#334155'
-      edge_style = 'solid'
-      penwidth = '1.3'
-      constraint = 'true'
+      edge_color, edge_style, penwidth = '#334155', 'solid', '1.3'
+      constraint = 'false' if is_virtual else 'true'
       reverse_in_dot = False
-      src_key = src_ep.split(':', 1)[0]
+      grid_eps = None
+      if not (info.use_net_ref or info.is_inline_src or is_self_loop):
+        grid_eps = self._same_rank_grid_endpoints(src_ep, dst_name)
+
       if info.on_cycle:
-        edge_color = '#DC2626'
-        penwidth = '2.0'
+        edge_color, penwidth = '#DC2626', '2.0'
       elif info.is_delayed:
-        if is_back_edge:
-          edge_color = '#7C3AED'
-          edge_style = 'dashed'
-          penwidth = '1.5'
+        if is_back:
+          edge_color, edge_style, penwidth = '#7C3AED', 'dashed', '1.5'
         if (
             not info.use_net_ref
             and not info.is_fby_immediate
             and info.prod is not None
         ):
-          if is_delayed_self_loop:
+          if is_self_loop:
+            constraint, dst_ep = 'false', dst_name
+          elif grid_eps is not None:
             constraint = 'false'
-          elif is_delayed_feedback:
-            # Emit feedback back-edges in DOT's forward rank direction with
-            # dir="back" and constraint="true" so dot includes them in crossing
-            # minimization and coordinate alignment instead of convoluted
-            # unconstrained detours.
-            reverse_in_dot = True
-            self.constrained_adj.setdefault(dst_name, set()).add(src_key)
+          elif is_delayed_fb:
+            reverse_in_dot, dst_ep = True, dst_name
+            self.reach.add_edge(dst_name, src_ep)
           else:
-            self.constrained_adj.setdefault(src_key, set()).add(dst_name)
-      elif is_selector_port:
+            self.reach.add_edge(src_ep, dst_name)
+      elif is_sel:
         edge_color = (
             '#B45309' if node.is_primitive(*_SELECTOR_OPS) else '#0F766E'
         )
+      if grid_eps is not None:
+        if not is_sel:
+          src_ep, dst_ep = grid_eps
+        constraint = 'false'
+      elif (
+          not is_sel
+          and not info.use_net_ref
+          and not info.is_inline_src
+          and info.prod is not None
+          and info.prod.id > node.id
+          and src_ep != dst_name
+          and (info.on_cycle or self.reach.can_reach(dst_name, src_ep))
+      ):
+        dst_ep = dst_name
 
-      e_dom = f'psyre_e_{node.id}_p{port_idx}'
-      s_clk = str(self.ctx.clocks.stream_clock(stream))
-      if info.is_delayed:
-        role = 'delayed_next'
-      elif is_selector_port:
-        role = 'selector'
-      else:
-        role = f'in[{port_idx}]'
+      role = (
+          'delayed_next'
+          if info.is_delayed
+          else ('selector' if is_sel else f'in[{port_idx}]')
+      )
       is_local = constraint == 'true' and (
           info.use_net_ref or info.is_inline_src or info.same_cluster
       )
-      if info.is_inline_src:
-        edge_weight = ''
-      elif info.is_fby_immediate:
-        edge_weight = '10'
-      elif reverse_in_dot:
-        edge_weight = '2'
-      else:
-        edge_weight = ''
-      self._add_data_edge(
+      weight = (
+          '10' if info.is_fby_immediate else ('2' if reverse_in_dot else '')
+      )
+      self._add_edge(
           node_container if is_local else self.dot,
           src_ep,
           dst_ep,
-          e_dom,
-          f'edge -> {_node_full_display_name(node)}.{role} | '
-          f'stream=S_{stream.id} | clock={s_clk}',
+          f'psyre_e_{node.id}_p{port_idx}',
+          f'edge -> {full_name}.{role} | stream=S_{stream.id} | '
+          f'clock={ctx.stream_clock_str(stream)}',
           color=edge_color,
           style=edge_style,
           penwidth=penwidth,
+          arrowsize='0.65' if (info.is_inline_src or is_virtual) else '0.7',
           is_inline=info.is_inline_src,
           constraint=constraint,
-          label=edge_label,
-          weight=edge_weight,
+          label=arm_labels.get(port_idx, ''),
+          weight=weight,
           reverse_in_dot=reverse_in_dot,
+          stub_node=src_ep if is_virtual else '',
       )
 
-    for rst_idx, rst_s in self._visible_resets(node):
-      rst_prod = self.graph.producer(rst_s)
-      rst_is_inline = _is_inline_source(rst_s, rst_prod)
-      rst_collapsed_pfx, rst_box_dot = self._collapsed_box_for_prod(rst_prod)
-      if self.large_graph and not rst_is_inline:
+    for rst_idx, rst_s in self.visible_resets_by_id[node.id]:
+      rst_prod = ctx.producer_by_sid.get(rst_s.id)
+      rst_inline = rst_prod is None and rst_s.static
+      rst_pfx, rst_box_dot = self._collapsed_box_for_prod(rst_prod)
+      rst_on_cycle = (
+          rst_prod is not None
+          and rst_pfx is None
+          and (rst_prod.id, node.id) in ctx.cycle_edges
+      )
+      use_rst_ref = self.large_graph and not rst_inline and not rst_on_cycle
+      rst_virtual = in_grid and (rst_inline or use_rst_ref)
+      rst_dst_ep = next_left_dst_ep()
+      if use_rst_ref:
         src_ep = self._emit_net_ref_endpoint(
             node_container,
             ref_dot=f'ref_{node.id}_rst{rst_idx}',
             stream=rst_s,
             prod=rst_prod,
             palette=gui.STYLE_RST_REF,
-            collapsed_pfx=rst_collapsed_pfx,
+            collapsed_pfx=rst_pfx,
             collapsed_box_dot=rst_box_dot,
             register_fsm_box=False,
+            virtual=rst_virtual,
         )
-        rst_parent: pydot.Dot | pydot.Cluster = node_container
         rst_constraint = 'true'
       else:
         src_ep = self._resolve_source(
-            node_container, rst_s, f'{node.id}_rst{rst_idx}'
+            node_container, rst_s, f'{node.id}_rst{rst_idx}',
+            virtual=rst_virtual,
         )
-        self._record_direct_out(src_ep, dst_name)
-        rst_parent = node_container if rst_is_inline else self.dot
-        rst_constraint = 'true' if rst_is_inline else 'false'
+        if src_ep != dst_name:
+          self.direct_out_producers.add(src_ep)
+        same_rank = (
+            not rst_inline
+            and self._same_rank_grid_endpoints(src_ep, dst_name) is not None
+        )
+        is_forward = rst_inline or (
+            not same_rank
+            and not rst_on_cycle
+            and src_ep != dst_name
+            and not self.reach.can_reach(dst_name, src_ep)
+        )
+        rst_constraint = 'true' if rst_inline else 'false'
+        if not is_forward:
+          rst_dst_ep = dst_name
       self._add_reset_edge(
-          rst_parent,
+          self.dot,
           src_ep,
-          next_left_dst_ep(),
+          rst_dst_ep,
           f'psyre_e_{node.id}_rst{rst_idx}',
-          f'reset[{rst_idx}] -> {_node_full_display_name(node)} | '
-          f'stream=S_{rst_s.id}',
-          is_inline=rst_is_inline,
+          f'reset[{rst_idx}] -> {full_name} | stream=S_{rst_s.id}',
+          is_inline=rst_inline,
           constraint=rst_constraint,
+          on_cycle=rst_on_cycle,
+          stub_node=src_ep if rst_virtual else '',
       )
 
   def _add_output_terminals(self) -> None:
-    """Adds graph output terminal badges and incoming edges."""
+    """Emits terminal output badges and connecting edges."""
     ctx = self.ctx
     for out_idx, (out_label, out_s) in enumerate(
         _iter_output_paths(self.graph.output, stream_names=ctx.stream_names)
     ):
       out_dot = f'out_{out_idx}'
-      out_dom = f'psyre_{out_dot}'
-      out_clk = str(ctx.clocks.stream_clock(out_s))
-      out_tip = f'output={out_label} | stream=S_{out_s.id} | clock={out_clk}'
-      self.dot.add_node(
-          _make_terminal_dot_node(out_dot, out_dom, out_label, gui.STYLE_OUTPUT)
+      out_tip = (
+          f'output={out_label} | stream=S_{out_s.id} | '
+          f'clock={ctx.stream_clock_str(out_s)}'
       )
-      self.info_by_dom_id[out_dom] = out_tip
-      prod = self.graph.producer(out_s)
-      is_inline_out = _is_inline_source(out_s, prod)
+      self._add_terminal(
+          self.dot, out_dot, out_label, gui.STYLE_OUTPUT, out_tip
+      )
+      prod = ctx.producer_by_sid.get(out_s.id)
+      is_inline_out = prod is None and out_s.static
       if prod is not None:
-        prod_collapsed_pfx, prod_box_dot = self._collapsed_box_for_prod(prod)
+        prod_pfx, prod_box_dot = self._collapsed_box_for_prod(prod)
         if self.large_graph and (
             (self.node_containers.get(prod.id, self.dot) is not self.dot)
-            or prod_collapsed_pfx is not None
-            or ctx.stream_fanout.get(out_s.id, 0) > 8
+            or prod_pfx is not None
+            or ctx.stream_fanout.get(out_s.id, 0) > _BROADCAST_FANOUT_THRESHOLD
         ):
           src_ep = self._emit_net_ref_endpoint(
               self.dot,
@@ -1803,36 +2564,29 @@ class _DotBuilder:
               stream=out_s,
               prod=prod,
               palette=gui.STYLE_NET_REF,
-              collapsed_pfx=prod_collapsed_pfx,
+              collapsed_pfx=prod_pfx,
               collapsed_box_dot=prod_box_dot,
           )
         else:
-          src_key = _prod_key(prod, prod_box_dot)
-          self.direct_out_producers.add(src_key)
-          src_ep = f'{src_key}:{self.out_port}'
+          src_ep = prod_box_dot or f'n_{prod.id}'
+          self.direct_out_producers.add(src_ep)
       else:
         src_ep = self._resolve_source(self.dot, out_s, f'out_{out_idx}')
-
-      e_dom = f'psyre_e_out_{out_idx}'
-      if is_inline_out:
-        self.static_edge_to_node[e_dom] = (
-            f"psyre_{src_ep.split(':', 1)[0]}"
-        )
-      self.info_by_dom_id[e_dom] = out_tip
-      self.dot.add_edge(
-          pydot.Edge(
-              src_ep,
-              f'{out_dot}:{self.in_port}',
-              id=_quote_dot(e_dom),
-              color=_quote_dot('#2563EB'),
-              penwidth='1.4',
-              arrowsize='0.65' if is_inline_out else '0.7',
-          )
+      self._add_edge(
+          self.dot,
+          src_ep,
+          f'{out_dot}:{self.in_port}',
+          f'psyre_e_out_{out_idx}',
+          out_tip,
+          color='#2563EB',
+          penwidth='1.4',
+          arrowsize='0.65' if is_inline_out else '0.7',
+          is_inline=is_inline_out,
       )
 
   def _add_net_out_badge(
       self,
-      container: pydot.Dot | pydot.Cluster,
+      container: Any,
       *,
       src_key: str,
       out_ref_dot: str,
@@ -1843,32 +2597,24 @@ class _DotBuilder:
       penwidth: str,
       fsm_pfx: str | None = None,
   ) -> None:
-    """Attaches a net-reference fanout badge to a producer node or box."""
-    out_ref_dom = f'psyre_{out_ref_dot}'
-    container.add_node(
-        _make_terminal_dot_node(
-            out_ref_dot, out_ref_dom, ref_label, palette, compact=True
-        )
+    """Emits an outgoing net-reference badge attached to `src_key`."""
+    self._add_terminal(
+        container, out_ref_dot, ref_label, palette, out_tip,
+        compact=True, net_key=src_key, fsm_pfx=fsm_pfx,
     )
-    self.info_by_dom_id[out_ref_dom] = out_tip
-    self.net_by_dom_id[out_ref_dom] = src_key
-    if fsm_pfx is not None:
-      self.fsm_box_by_dom_id[out_ref_dom] = fsm_pfx
-    e_dom = f'psyre_e_{out_ref_dot}'
-    self.info_by_dom_id[e_dom] = out_tip
-    container.add_edge(
-        pydot.Edge(
-            f'{src_key}:{self.out_port}',
-            f'{out_ref_dot}:{self.in_port}',
-            id=_quote_dot(e_dom),
-            color=_quote_dot(edge_color),
-            penwidth=penwidth,
-            arrowsize='0.65',
-        )
+    self._add_edge(
+        container,
+        src_key,
+        f'{out_ref_dot}:{self.in_port}',
+        f'psyre_e_{out_ref_dot}',
+        out_tip,
+        color=edge_color,
+        penwidth=penwidth,
+        arrowsize='0.65',
     )
 
   def _add_net_out_badges(self) -> None:
-    """Adds net-reference output badges for nodes/boxes routed only via refs."""
+    """Emits net-out badges for producers reached only via net-refs."""
     ctx = self.ctx
     for node in self.visible_nodes:
       src_key = f'n_{node.id}'
@@ -1879,12 +2625,13 @@ class _DotBuilder:
         continue
       out_s = node.output
       fanout_cnt = self.net_ref_by_source[src_key].get(out_s.id, 1)
-      base_label = _net_ref_label(out_s, node, ctx.stream_names)
+      base_label = _net_ref_label(
+          out_s, node, ctx.stream_names, ctx.disp_name_by_nid
+      )
       ref_label = (
           base_label if fanout_cnt <= 1 else f'{base_label} (×{fanout_cnt})'
       )
       is_fby = node.is_primitive(*_FBY_LIKE_OPS)
-      s_clk = str(ctx.clocks.stream_clock(out_s))
       self._add_net_out_badge(
           self.node_containers[node.id],
           src_key=src_key,
@@ -1892,13 +2639,13 @@ class _DotBuilder:
           ref_label=ref_label,
           palette=gui.STYLE_FBY if is_fby else gui.STYLE_NET_REF,
           out_tip=(
-              f'net_out={_node_full_display_name(node)}#{node.id} | '
-              f'fanout={fanout_cnt} | stream=S_{out_s.id} | clock={s_clk}'
+              f'net_out={ctx.full_name_by_nid[node.id]}#{node.id} | '
+              f'fanout={fanout_cnt} | stream=S_{out_s.id} | '
+              f'clock={ctx.stream_clock_str(out_s)}'
           ),
           edge_color='#7C3AED' if is_fby else '#475569',
           penwidth='1.3',
       )
-
     for pfx in self.active_collapsed:
       box_dot = self.box_dot_by_prefix[pfx]
       if (
@@ -1907,12 +2654,12 @@ class _DotBuilder:
       ):
         continue
       streams_dict = self.net_ref_by_source[box_dot]
-      total_refs = sum(streams_dict.values())
-      num_streams = len(streams_dict)
+      total_refs, num_streams = sum(streams_dict.values()), len(streams_dict)
+      dec_pfx = ctx.decoded_pfx_by_pfx[pfx]
       ref_label = (
-          f'↪ {pfx} ({num_streams} nets, ×{total_refs})'
+          f'↪ {dec_pfx} ({num_streams} nets, ×{total_refs})'
           if num_streams > 1
-          else f'↪ {pfx} (×{total_refs})'
+          else f'↪ {dec_pfx} (×{total_refs})'
       )
       self._add_net_out_badge(
           self.box_container_by_prefix[pfx],
@@ -1921,57 +2668,19 @@ class _DotBuilder:
           ref_label=ref_label,
           palette=gui.STYLE_NET_REF,
           out_tip=(
-              f'net_out={pfx} | nets={num_streams} | '
+              f'net_out={dec_pfx} | nets={num_streams} | '
               f'consumers={total_refs} | Click to expand'
           ),
-          edge_color='#4F46E5',
+          edge_color=gui.STYLE_AGGREGATE[1],
           penwidth='1.4',
           fsm_pfx=pfx,
       )
 
 
-def build_pydot(
-    target_graph: graph_lib.Graph,
-    *,
-    rankdir: RankDir = 'LR',
-    show_constants: bool = True,
-    group_by_activity: bool = True,
-    show_reset_edges: bool = True,
-    collapse_automata: bool = False,
-    expanded_automata: Iterable[str] | None = None,
-) -> pydot.Dot:
-  """Builds the `pydot.Dot` representation of a Stage-1 finalized Psyre `Graph`.
-
-  Args:
-    target_graph: Finalized Stage-1 Psyre `Graph`.
-    rankdir: Layout flow direction (`'LR'` left-to-right or `'TB'`
-      top-to-bottom).
-    show_constants: Whether to display unnamed scalar constant inputs.
-    group_by_activity: Whether to group nodes sharing subclock steps into dashed
-      synchronous clock clusters.
-    show_reset_edges: Whether to draw dotted `rst` control wires on stateful
-      nodes.
-    collapse_automata: When True and `expanded_automata` is None, collapses all
-      automata into summary boxes (defaults to `False` for static DOT/SVG).
-    expanded_automata: Optional explicit iterable of automaton prefixes to
-      render expanded.
-
-  Returns:
-    A configured `pydot.Dot` instance ready for Graphviz layout.
-  """
-  ctx = _analyze_graph(target_graph)
-  return _DotBuilder(
-      target_graph,
-      ctx,
-      _LayoutOptions(
-          rankdir=rankdir,
-          show_constants=show_constants,
-          group_by_activity=group_by_activity,
-          show_reset_edges=show_reset_edges,
-          collapse_automata=collapse_automata,
-          expanded_automata=expanded_automata,
-      ),
-  ).build()
+def _canonical_state_key(expanded: Iterable[str]) -> str:
+  return '|'.join(
+      p.replace('%', '%25').replace('|', '%7C') for p in sorted(set(expanded))
+  )
 
 
 def _build_schematic_view(
@@ -1980,22 +2689,15 @@ def _build_schematic_view(
     *,
     prog: str,
     viz_ctx: _GraphVizContext | None = None,
+    keep_dot_src: bool = True,
 ) -> gui.SchematicView:
-  """Builds a `gui.SchematicView` by running Graphviz `dot -Tsvg`."""
-  ctx = _analyze_graph(target_graph) if viz_ctx is None else viz_ctx
-  builder = _DotBuilder(target_graph, ctx, opts)
+  """Builds a `gui.SchematicView` via direct DOT emission and `dot -Tsvg`."""
+  ctx = _GraphVizContext(target_graph) if viz_ctx is None else viz_ctx
+  builder = _DotBuilder(target_graph, ctx, opts, use_pydot=False)
   dot_src = builder.build().to_string()
-  return builder.to_schematic_view(_run_dot_svg(dot_src, prog), dot_src)
-
-
-def _encode_state_segment(prefix: str) -> str:
-  """Percent-escapes `%` and `|` inside a single expansion state prefix."""
-  return prefix.replace('%', '%25').replace('|', '%7C')
-
-
-def _canonical_state_key(expanded: Iterable[str]) -> str:
-  """Returns the canonical `|`-joined state key for an expanded prefix set."""
-  return '|'.join(_encode_state_segment(p) for p in sorted(set(expanded)))
+  return builder.to_schematic_view(
+      _run_dot_svg(dot_src, prog), dot_src if keep_dot_src else ''
+  )
 
 
 def _build_schematic_bundle(
@@ -2008,20 +2710,19 @@ def _build_schematic_bundle(
 ) -> gui.SchematicBundle:
   """Builds a `gui.SchematicBundle` covering all automaton expansion states."""
   gui.validate_height_px(height_px)
-  viz_ctx = _analyze_graph(target_graph)
+  viz_ctx = _GraphVizContext(target_graph)
   fsm_prefixes = viz_ctx.fsm_prefixes
   valid_states = _valid_expansion_states(fsm_prefixes)
   if opts.expanded_automata is not None:
     req = _validate_expanded_automata(opts.expanded_automata, fsm_prefixes)
-    fsm_set = set(fsm_prefixes)
     closed_req: set[str] = set()
     for pfx in req:
       closed_req.update(
-          anc for anc in _ancestor_prefixes(pfx) if anc in fsm_set
+          anc
+          for anc in viz_ctx.ancestors_by_pfx.get(pfx, ())
+          if anc in viz_ctx.fsm_prefix_index
       )
     req_state = frozenset(closed_req)
-    # Materialize explicitly requested valid states omitted by the linear
-    # product fallback in `_valid_expansion_states`.
     if req_state not in valid_states:
       valid_states.append(req_state)
     initial_key = _canonical_state_key(req_state)
@@ -2037,8 +2738,9 @@ def _build_schematic_bundle(
   )
 
   def render_state(state: frozenset[str]) -> tuple[str, gui.SchematicView]:
+    key = _canonical_state_key(state)
     return (
-        _canonical_state_key(state),
+        key,
         _build_schematic_view(
             target_graph,
             dataclasses.replace(
@@ -2046,6 +2748,7 @@ def _build_schematic_bundle(
             ),
             prog=prog,
             viz_ctx=viz_ctx,
+            keep_dot_src=(key == initial_key),
         ),
     )
 
@@ -2063,15 +2766,42 @@ def _build_schematic_bundle(
       fsm_prefixes=tuple(fsm_prefixes),
       title=title,
       semantics_label=sem,
-      node_count=len(target_graph.nodes),
+      node_count=len(viz_ctx.nodes),
       height_px=height_px,
   )
+
+
+def build_pydot(
+    target_graph: graph_lib.Graph,
+    *,
+    rankdir: RankDir = 'LR',
+    splines: SplineMode = 'spline',
+    show_constants: bool = True,
+    group_by_activity: bool = True,
+    show_reset_edges: bool = True,
+    collapse_automata: bool = False,
+    expanded_automata: Iterable[str] | None = None,
+) -> pydot.Dot:
+  """Builds the `pydot.Dot` representation of a Stage-1 finalized Psyre `Graph`."""
+  opts = _LayoutOptions(
+      rankdir=rankdir,
+      splines=splines,
+      show_constants=show_constants,
+      group_by_activity=group_by_activity,
+      show_reset_edges=show_reset_edges,
+      collapse_automata=collapse_automata,
+      expanded_automata=expanded_automata,
+  )
+  return _DotBuilder(
+      target_graph, _GraphVizContext(target_graph), opts, use_pydot=True
+  ).build()
 
 
 def render_svg(
     target_graph: graph_lib.Graph,
     *,
     rankdir: RankDir = 'LR',
+    splines: SplineMode = 'spline',
     show_constants: bool = True,
     group_by_activity: bool = True,
     show_reset_edges: bool = True,
@@ -2084,6 +2814,7 @@ def render_svg(
       target_graph,
       _LayoutOptions(
           rankdir=rankdir,
+          splines=splines,
           show_constants=show_constants,
           group_by_activity=group_by_activity,
           show_reset_edges=show_reset_edges,
@@ -2101,6 +2832,7 @@ def render_html(
     title: str = '',
     height_px: int = 560,
     rankdir: RankDir = 'LR',
+    splines: SplineMode = 'spline',
     show_constants: bool = True,
     group_by_activity: bool = True,
     show_reset_edges: bool = True,
@@ -2114,6 +2846,7 @@ def render_html(
       title=title,
       height_px=height_px,
       rankdir=rankdir,
+      splines=splines,
       show_constants=show_constants,
       group_by_activity=group_by_activity,
       show_reset_edges=show_reset_edges,
@@ -2129,6 +2862,7 @@ def visualize_graph(
     title: str = '',
     height_px: int = 560,
     rankdir: RankDir = 'LR',
+    splines: SplineMode = 'spline',
     show_constants: bool = True,
     group_by_activity: bool = True,
     show_reset_edges: bool = True,
@@ -2141,6 +2875,7 @@ def visualize_graph(
       target_graph,
       _LayoutOptions(
           rankdir=rankdir,
+          splines=splines,
           show_constants=show_constants,
           group_by_activity=group_by_activity,
           show_reset_edges=show_reset_edges,

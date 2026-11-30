@@ -45,7 +45,7 @@ Post-run traces (list[Any] / PyTree) + trace helpers     [trace.py]
   producer-less static streams (both 1-periodic constants and multi-element
   periodic sequences backed by symbolic [`StaticWord`](static_stream.md)s)
   instantiate independently at each consumer's clock unless explicitly anchored
-  (e.g. `when(Stream(True), seq)`).
+  with `Stream.on_base(seq)`.
 - **Mandatory `SYNC` clock calculus & `SYNC`/`KAHN` parity**: Static clock
   unification and `lower_resets()` are mandatory under `Semantics.SYNC` (and
   automatically enforced under `Semantics.KAHN` whenever subclocked resets,
@@ -54,31 +54,66 @@ Post-run traces (list[Any] / PyTree) + trace helpers     [trace.py]
 - **Step-function identity over string matching**: Primitives and pure
   combinational operators are identified by step-function identity and metadata
   (`Node.is_primitive`, `common.same_step_func`) rather than `node.op` strings,
-  keeping user functions safe from builtin-name collisions and eliminating
+  keeping user functions safe from built-in-name collisions and eliminating
   closure caches.
+
+## Rosetta Stone for Synchronous Languages
+
+| Lustre / Heptagon / Lucid Synchrone | Psyre (`Semantics.SYNC` & `Semantics.KAHN`) | Key Notes & Semantic Deltas |
+|---|---|---|
+| Constant `c : ∀ 'a. 'a` | `Stream(c)` or `Stream.constant(c)` | Unpinned static streams are clock-polymorphic (`∀ 'a. 'a`). Bare literals in `@psyre_comb`, `@psyre_sequ`, and `Stream` operators default to `static_literals=True` (use explicit `Stream([...])` for temporal waveforms). |
+| Periodic waveform `u · (v)^ω` | `Stream(prefix, period=p)` / `Stream.periodic(prefix, p)` | `Stream([v0, ..., vk])` stutters `vk` forever. Symbolic `O(1)` words: `StaticWord`, `repeat(v, k)`, `word_concat(*parts)`, `EMPTY_WORD`, `Stream.once(k)`. Outside `reset(...)`, unpinned static streams are `∀ 'a. 'a`. |
+| Monomorphic input stream (`.`) | `Stream()` (unbound) or `Stream.on_base(seq)` | `Stream.on_base(seq)` anchors a static waveform to `.` so `match`/`automaton` arms sample global ticks instead of pausing the cursor. |
+| Initialization `x -> y` | `morph(x, y, n=1)` | Emits `x` for `n` active ticks after start/reset (skipping `y`), then `y` (skipping `x`). **Instantaneous** on both inputs (does not break cycles). |
+| Uninitialized delay `pre x` | `pre(x, n=1)` | **Cycle-breaking.** Emits Python `None` (not `nil`/`Bottom`) for the first `n` active ticks; no static init analysis (`pre(x) + 1` fails at Stage 2 tick 0). |
+| Initialized delay `v0 fby x` (`v0 -> pre x`) | `fby(init, x, n=1)` | `init` is **instantaneous** (sampled once on start/reset, repeated `n` times for `n >= 2`); `x` is **delayed / cycle-breaking**. Subclocked use requires enclosing `reset`/`match`/`automaton`. |
+| *(No Lustre equiv.; bidirectional)* | `post(x, n=1)` | Lookahead `x[t + n]`; crosses reset boundaries; **instantaneous** (negative delay `-n`, checked by `check_causality`); pads truncated `SYNC` tail with `Bottom`. |
+| Pointwise `if c then t else f` | `ifthenelse(c, t, f)` | Same-clock, strictly scalar Python truthiness on `c` (use `np.where` / `srjax.jnp.where` / `srlax.select` for arrays). |
+| Same-clock multi-way mux | `switch(sel, t, f)` or `switch(sel, {tag: arm}, default=...)` | Pulls **all** arms on the same clock. |
+| Downsampling `x when c` / `x whenot c` | `when(c, x)` / `whennot(c, x)` | **Condition comes first** (inverted from Lustre `x when c`). |
+| Tagged sampling `x when C(s)` | `when(s, x, values=C, negated=False)` | `bool` and `int` tags never collide (`True ≠ 1`, `False ≠ 0`). |
+| Clock merge `merge c (true -> t) (false -> f)` | `merge(c, t, f)` / `merge(s, {C1: e1}, default=...)` | Pulls **only** the selected subclocked arm; raises Stage-2 `KeyError` on unhandled tag without `default=`. |
+| Upsampling latch `current x` | `current(b, x, default=None)` | **Ternary, not unary.** `b` is a latch-enable gate with `clk(b).is_prefix_of(clk(x))`; holds `default` until first truthy `b`. |
+| Bounded N-synchronous FIFO | `buffer(x, pull_p, push_p, size=1)` | **Data first, predicates second.** Strict `pull`-before-`push` (**instantaneous**; steady-state 1-slot simultaneous pull+push needs `size=2`). |
+| Modular reset `reset e every r` | `with reset(r): ...` | Resets stateful nodes and freshly constructed non-1-periodic `Stream`s inside the block (`with reset(False):` preserves static polymorphism). Ancestor resets auto-latch across subclocks. |
+| `match s with \| C1 -> ... \| _ -> ...` | `with match.match(s) as m:` + top-level `case`, `default` | Lowers to `when`/`merge`; checks exhaustiveness for single `Enum` or `bool`; `int`/`str` checked at runtime; no implicit `x = last x` hold. |
+| `automaton \| S1 -> ... unless c then S2 \| ... until d continue S1` | `with automaton.automaton(...) as a:` + top-level `state`, `unless`, `until` | `reset=True` (default) = `then`; `reset=False` = `continue`. Strong `unless(...)` passes to `state(tag, ...)` header (enclosing clock); weak `until(...)` runs inside `state(...)` body. |
+| Shared memory `last x` | `last(lambda: a.x, init=None, n=1, *, handle=None)` | Re-exported from `psyre`, `psyre.match`, and `psyre.automaton`. Pass `handle=outer` inside nested blocks to target an outer block's clock & reset scope. |
+| `not`, `and`, `or` | `~x`, `x & y`, `x \| y`, `x ^ y` | `Stream.__bool__` raises `TypeError`; `~bool` returns `not x` (never `-2`). Parenthesize comparisons: `(a == 1) & (b == 2)`. |
+| Built-in accumulators | `counter(start=0, max_val=None, tick=True, mod_val=UNSET)`<br>`prefix_sum(data, start=0)` / `scan(data, op=operator.add)` | `counter` is strict in `tick` (cannot break cycles); `prefix_sum` and `scan` are **inclusive** (`start + data[0]` at tick 0). |
+| Recursive equations `x = 0 fby (x + 1)` | `x = fby(0, lambda: x + 1)` (or `with psyre_equations():`) | Core `lambda:` thunks must return a `Stream`; `psyre.equations` auto-wraps resolved literal forward refs. |
+| `function` / `node` / hierarchy | `@psyre_comb(pure=True)` / `@psyre_sequ` / `@psyre_node` | `@psyre_comb` defaults to `pure=False`; `@psyre_node` (or `@psyre_node('name')`) is a naming-prefix decorator only (not a stateful Lustre `node`). |
+| Clocks `base`, `'a`, `ck on c` | `.` (`BASE_CLOCK`), `'a'`, `. on c`, `. on not c`, `. on (s == C)` | Checked via `check_clocks(graph)` (mandatory under `SYNC`). |
+| Absence / `nil` / EOF / `None` | `Absent` (`'□'`), `Bottom` (`'⊥'`), `None` (present value) | `Absent == Absent` is `False`; use `is` or `is_present`/`is_absent`/`is_bottom`/`present_values`. |
 
 ## Top-Level `psyre` Package Exports
 
-Importing `psyre` (`__version__ = '0.1.0'`) re-exports the core language facade:
+Importing `psyre` (`__version__` = `'0.1.0'`) re-exports the core language
+facade:
 
 - **Streams & static words**: `Stream`, `resolve_stream`, `StaticWord`,
-  `StaticSequence`, `EMPTY_WORD`, `repeat`, `concat`, `Absent`, `Bottom`,
-  `LazyThunk`, `is_thunk`, `force_thunk`
-- **Primitives & math**: `fby`, `pre`, `post`, `morph`, `when`, `whennot`,
-  `merge`, `switch`, `ifthenelse`, `current`, `buffer`, `counter`,
-  `prefix_sum`, `scan`, `reset`, `exp`, `tanh`, `random_stream`
-- **Control submodules & decorators**: `match`, `automaton`, `psyre_comb`,
-  `psyre_sequ`, `psyre_loop`, `psyre_node`, `is_pure_step_func`,
+  `StaticSequence`, `EMPTY_WORD`, `repeat`, `word_concat`, `Absent`, `Bottom`,
+  `LazyThunk`, `is_thunk`, `force_thunk`, `__version__`
+- **Primitives & math**: `fby`, `fby_pytree`, `pre`, `post`, `morph`, `when`,
+  `whennot`, `merge`, `switch`, `ifthenelse`, `mux_pytree`, `is_`, `is_not`,
+  `to_bool`, `to_float`, `to_int`, `pack_stream`, `unpack_stream`, `current`,
+  `buffer`, `counter`, `prefix_sum`, `scan`, `tree_reduce`, `reset`, `axpy`,
+  `exp`, `sumprod`, `tanh`, `random_stream`, `top2_softmax`, `grad_top2_softmax`
+- **Control submodules, helpers & decorators**: `match`, `automaton` (kept as
+  submodules), `case`, `default`, `last`, `state`, `unless`, `until`,
+  `psyre_comb`, `psyre_sequ`, `psyre_loop`, `psyre_node`, `is_pure_step_func`,
   `register_pytree_node`, `unregister_pytree_node`
 - **Stage-1 IR, analysis & optimization**: `Graph`, `Node`, `GraphBuilder`,
   `build_graph`, `lower_resets`, `is_building`, `Semantics`,
   `register_primitives`, `require_sync_semantics`, `CausalityError`,
   `check_causality`, `find_instantaneous_cycle`, `causal_node_order`,
+  `topological_sort`,
   `BASE_CLOCK`, `Clock`, `ClockStep`, `ClockAnalysis`, `ClockError`,
   `check_clocks`, `optimize_graph`, `eliminate_dead_code`, `find_live_nodes`,
   `find_dead_nodes`
 - **Stage-2 execution & trace inspection**: `Scheduler`, `is_present`,
-  `is_absent`, `is_bottom`, `present_values`, `logger`
+  `is_absent`, `is_bottom`, `present_values`, `format_cell`,
+  `format_chronogram`, `print_chronogram`, `slice_trace_at`, `logger`
 
 *(Visualization [`psyre.visualize`](visualize.md) / [`psyre.gui`](gui.md),
 experimental [`psyre.equations`](equations.md), and optional
@@ -93,10 +128,11 @@ their respective submodules.)*
 |---|---|---|
 | `psyre.payload` | [payload.md](payload.md) | Zero-dep payload validation, array inspection, PyTrees, `CombCallPlan`, and lifting factories |
 | `psyre.common` | [common.md](common.md) | Sentinels, `Semantics`, selectors, Stage-1 stacks, `RingBuffer`, decorators, `same_step_func`, primitive dispatchers |
+| `psyre.common_primitives` | [common_primitives.md](common_primitives.md) | Semantics-independent pure combinational & PyTree-packing primitives (`ifthenelse`, `is_`, `is_not`, casts, `pack_stream`/`unpack_stream`) |
 | `psyre.static_stream` | [static_stream.md](static_stream.md) | Symbolic `StaticWord` grammar, `StaticSequence`, `same_const_value`, resettable `static_stream` kernel |
-| `psyre.stream` | [stream.md](stream.md) | Unified `Stream` channel, operators, NEP-13/NEP-18 hooks, `StreamPort`, sliding-window eviction |
-| `psyre.math` | [math.md](math.md) | Scalar `exp`, `tanh`, and impure `random_stream` |
-| `psyre.trace` | [trace.md](trace.md) | Post-run `is_present`, `is_absent`, `is_bottom`, `present_values` |
+| `psyre.stream` | [stream.md](stream.md) | Unified `Stream` channel (`Stream.on_base`), operators, NEP-13/NEP-18 hooks, `StreamPort`, sliding-window eviction |
+| `psyre.math` | [math.md](math.md) | Scalar/tuple `axpy`, `exp`, `sumprod`, `tanh`, impure `random_stream`, sparse `top2_softmax`, and `grad_top2_softmax` |
+| `psyre.trace` | [trace.md](trace.md) | Post-run `is_present`, `is_absent`, `is_bottom`, `present_values`, `format_cell`, `format_chronogram`, `print_chronogram` |
 | `psyre.sync_primitives` | [sync_primitives.md](sync_primitives.md) | Synchronous `Absent`-propagating primitive kernels (`Semantics.SYNC`) |
 | `psyre.kahn_primitives` | [kahn_primitives.md](kahn_primitives.md) | Asynchronous KPN primitive kernels (`Semantics.KAHN`) |
 | `psyre.graph` | [graph.md](graph.md) | Pure Stage-1 `Graph` and `Node` IR, alias compression, selector canonicalization, cloning |
@@ -123,8 +159,8 @@ their respective submodules.)*
 | `psyre.numpy` | [numpy.md](numpy.md) | *(Optional)* NumPy stream-lifting proxy, multi-output unpacking, `batch_streams`, eager `vmap` |
 | `psyre.jax` & `psyre.jax.ops` | [jax.md](jax.md) | *(Optional)* JAX package entry point, `jnp`/`nn`/`random`/`scipy`, `lift`, `to_jax`/`to_numpy`, `register_jax_pytree` |
 | `psyre.jax.lax` | [jax_lax.md](jax_lax.md) | *(Optional)* Lifted `jax.lax` & `jax.lax.linalg` with canonical JAX `Primitive` metadata |
-| `psyre.jax.transforms` | [jax_transforms.md](jax_transforms.md) | *(Optional)* Lifting-time `vmap` (single op & composite subgraphs), `grad`, `value_and_grad`, `rewrite_dtype` |
-| `psyre.jax.jit` | [jax_jit.md](jax_jit.md) | *(Optional)* Lazy `jit`, convex same-clock `fuse_jit_islands`/`jit_graph`, opt-in `Jaxpr` expansion |
+| `psyre.jax.transforms` | [jax_transforms.md](jax_transforms.md) | *(Optional)* Pointwise `lift_transform`, `vmap`, `grad`, `value_and_grad`, `pack_stream`/`unpack_stream`, `batch_streams`, `rewrite_dtype` |
+| `psyre.jax.jit` | [jax_jit.md](jax_jit.md) | *(Optional)* Lazy `jit` and convex same-clock `fuse_jit_islands`/`jit_graph` |
 
 ## See Also
 

@@ -6,7 +6,7 @@ lookahead stream combinators.
 
 ## Overview & Role
 
-`psyre.sync_primitives` implements all 14 core reactive primitives under
+`psyre.sync_primitives` implements all 21 core reactive primitives under
 `Semantics.SYNC` and registers itself into `psyre.common.primitives_registry`
 at import time via `register_primitives(Semantics.SYNC, sys.modules[__name__])`.
 User code normally invokes primitives through top-level `psyre` (which
@@ -42,13 +42,13 @@ branches.
 - **`fby_step_1`**: Pushes its held state *before* awaiting `pull(j_stream)`,
   breaking instantaneous feedback cycles.
 - **`fby_step` (`n >= 2`)**: Replaces naive `O(n)`/tick stage shifting with an
-  **amortized `O(1)`/tick** interlock queue (`j_ticks: deque[bool]`,
-  `active_lag`, `init_held`, `state`, and reset fill counter `rem`). It defers
-  the first `n - 1` pulls of `j_stream` so multi-stage feedback stays causal,
-  and queues `False` entries on `Absent` ticks while `active_lag > 0` so
-  `skip_absent()` never overtakes buffered active slots. Its observable trace
-  matches `n` chained `fby_step_1` stages identically across `Absent` ticks,
-  `None` payloads, and repeated resets.
+  **amortized `O(1)`/tick** interlock queue using a run-length-encoded
+  `absent_after: deque[int]` (bounding memory to `O(n)` even across arbitrarily
+  long silent `Absent` runs), `init_held`, `state`, and reset fill counter
+  `rem`. It defers the first `n - 1` pulls of `j_stream` so multi-stage
+  feedback stays causal without letting `skip_absent()` overtake buffered
+  active slots. Its observable trace matches `n` chained `fby_step_1` stages
+  identically across `Absent` ticks, `None` payloads, and repeated resets.
 
 ### Sample-and-Hold Latch (`current`) Prefix Contract
 
@@ -73,14 +73,15 @@ branches.
 - Raises `BufferError` on overflow or underflow (including when buffering `None`
   payloads).
 
-### Lookahead (`post`) & Reset Rewind
+### Lookahead (`post`) & One-Time Priming
 
-- On `start is Absent`: pushes `Absent` without moving `i_stream`'s lookahead
-  cursor.
-- On truthy `start` (initial tick or reset): rewinds
-  `i_stream.index = o_stream.index` (protected against sliding-window eviction
-  by `Scheduler`'s `(in_port, o_port)` watermark), then skips `n` non-`Absent`
-  values from `i_stream`.
+- `post` stays registered as a stateful async generator so `Scheduler` delivers
+  `start is Absent` on inactive subclock ticks (pushing `Absent` without moving
+  `i_stream`'s lookahead cursor).
+- On the first active tick (`not primed`), skips `n` non-`Absent` values from
+  `i_stream` once and sets `primed = True`. Subsequent resets do not rewind
+  `i_stream` because `post` crosses reset boundaries monotonically (`x[t + n]`),
+  keeping `i_stream` eligible for fast single-reader sliding-window eviction.
 - On every active tick, pulls forward until the next non-`Absent` element and
   emits it.
 
@@ -101,39 +102,61 @@ branches.
 
 - Implemented via `@psyre_sequ` using out-of-place addition (`+`, never `+=`) so
   mutable payload references are never mutated in place.
-- `counter(start=0, max_val=None, tick=True)` accepts a polymorphic boolean
-  `tick` enable (holding when falsy, incrementing when truthy) and tracks
-  dynamic `max_val` cleanly across `None` ticks.
+- `counter(start=0, max_val=None, tick=True, mod_val=UNSET)` accepts a
+  polymorphic boolean `tick` enable (holding when falsy, incrementing when
+  truthy), tracks dynamic `max_val` cleanly across `None` ticks, or wraps modulo
+  `mod_val` (`cur % mod_val`, mutually exclusive with `max_val` and requiring
+  `start >= 0` and `mod_val > 0`).
 - `scan(data, op=operator.add)` unwraps `@psyre_comb` operators via
   `unwrap_inst_func` and passes the raw callable as static kwarg `bin_op`.
 
 ## Public API Reference
 
-- **Combinational (`@psyre_comb(pure=True)`)**:
+- **Re-exported from [`psyre.common_primitives`](common_primitives.md) (pure combinational & PyTree packing)**:
   - `ifthenelse(c, t, f)`: Strictly scalar pointwise conditional.
-- **Stateless loops (`@psyre_loop`)**:
-  - `when(o_stream, c_stream, i_stream, *, selector=None)`
-  - `whennot(o_stream, c_stream, i_stream)`
-  - `merge(o_stream, s_stream, *arm_streams, lookup)`
-  - `switch(o_stream, s_stream, *arm_streams, lookup)`
-- **Stateful loops (`@psyre_loop`)**:
-  - `buffer(o_stream, i_stream, i_p_stream, o_p_stream, *, size=1)`
-  - `fby(o_stream, i_stream, j_stream, *, n=1)` and `pre(o_stream, i_stream, *, n=1)`
-  - `morph(o_stream, i_stream, j_stream, *, n=1)`: Emits `i_stream` for `n` active
-    ticks after start/reset (skipping `j_stream`), then `j_stream` (skipping
-    `i_stream`).
-  - `current(o_stream, b_stream, i_stream, default_stream)`
-  - `post(o_stream, i_stream, *, n=1)`
+  - `is_(a, b)` / `is_not(a, b)`: Pointwise object-identity predicates (`a is b`,
+    `a is not b`; marked scalar via `mark_builtin_scalar_op`).
+  - `to_float(x)`, `to_int(x)`, `to_bool(x)`: Pointwise scalar conversions
+    (`float(x)`, `int(x)`, `bool(x)`; marked scalar via
+    `mark_builtin_scalar_op`).
+  - `pack_stream(tree)`: Packs a tuple or PyTree of `Stream`s (with
+    `static_literals=True`) into a single `Stream`.
+  - `unpack_stream(stream, spec, *, name='')`: Projects a `Stream` carrying a
+    tuple or PyTree into `Stream`s matching `spec` (positive `int` tuple arity,
+    `PyTreeSpec`, or example PyTree).
+- **Stateless loops (`@psyre_loop`, Stage-1 user signatures first)**:
+  - `when(c, i, *, values=UNSET, negated=False, name='')` *(Stage-2 kernel:
+    `(o_stream, c_stream, i_stream, *, selector=None)`)*
+  - `whennot(c, i, *, name='')` *(Stage-2 kernel: `(o_stream, c_stream,
+    i_stream)`)*
+  - `merge(s, *arms, default=UNSET, name='')` *(Stage-2 kernel: `(o_stream,
+    s_stream, *arm_streams, lookup)`)*
+  - `switch(s, *arms, default=UNSET, name='')` *(Stage-2 kernel: `(o_stream,
+    s_stream, *arm_streams, lookup)`)*
+- **Stateful loops (`@psyre_loop`, Stage-1 user signatures first)**:
+  - `buffer(i, pull_p, push_p, size=1, *, name='')` *(Stage-2 kernel:
+    `(o_stream, i_stream, i_p_stream, o_p_stream, *, size=1)`)*
+  - `fby(init, x, n=1, *, name='')` and `pre(x, n=1, *, name='')` *(Stage-2
+    kernels: `(o_stream, i_stream, j_stream, *, n=1)` and `(o_stream, i_stream,
+    *, n=1)`)*
+  - `morph(i, j, n=1, *, name='')`: Emits `i` for `n` active ticks after
+    start/reset (skipping `j`), then `j` (skipping `i`). *(Stage-2 kernel:
+    `(o_stream, i_stream, j_stream, *, n=1)`)*
+  - `current(b, i, default=None, *, name='')` *(Stage-2 kernel: `(o_stream,
+    b_stream, i_stream, default_stream)`)*
+  - `post(i, n=1, *, name='')` *(Stage-2 kernel: `(o_stream, i_stream, *,
+    n=1)`)*
 - **Delay step coroutines**:
   - `fby_step_1(o_stream, i_stream, j_stream) -> AsyncGenerator[None, Any]`
   - `fby_step(o_stream, i_stream, j_stream, *, n=1) -> AsyncGenerator[None, Any]`
-- **Sequential generators (`@psyre_sequ`)**:
-  - `counter(init_val, tick_val=True, max_val=UNSET)` (Stage-1 signature:
-    `counter(start=0, max_val=None, tick=True)`)
-  - `prefix_sum(data_val, init_val)` (Stage-1 signature:
-    `prefix_sum(data, start=0)`)
-  - `scan(data_val, *, bin_op)` (Stage-1 signature:
-    `scan(data, op=operator.add)`)
+- **Sequential generators (`@psyre_sequ`, Stage-1 user signatures first)**:
+  - `counter(start=0, max_val=None, tick=True, mod_val=UNSET, *, name='')`
+    *(Stage-2 kernel: `(init_val, tick_val=True, max_val=UNSET,
+    mod_val=UNSET)`)*
+  - `prefix_sum(data, start=UNSET, *, name='')` *(Stage-2 kernel: `(data_val,
+    init_val=UNSET)`)*
+  - `scan(data, op=operator.add, *, name='')` *(Stage-2 kernel: `(data_val, *,
+    bin_op)`)*
 
 ## See Also
 

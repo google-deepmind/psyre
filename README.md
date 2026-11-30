@@ -5,6 +5,41 @@ statically analyzing, optimizing, visualizing, and executing synchronous
 (Lustre / Lucid Synchrone style) and asynchronous (Kahn Process Network)
 reactive stream programs.
 
+## Quick Start
+
+```python
+from psyre import (
+    Scheduler, Stream, fby, merge, print_chronogram, when, whennot,
+)
+
+def alternating_counter():
+  gate = Stream([True, True, False, True, False, False], name='gate')
+  count = fby(0, lambda: step, name='count')
+  # Note: condition comes first in `when(cond, data)` (inverse of Lustre).
+  step = merge(
+      gate, when(gate, count) + 1, whennot(gate, count) + 10, name='step'
+  )
+  return {'gate': gate, 'count': count, 'step': step}
+
+traces = Scheduler.run(alternating_counter, horizon=6)
+print_chronogram('Alternating counter', traces)
+```
+
+Output (`Semantics.SYNC`, default):
+
+```text
+=== Alternating counter ===
+cycle |   0 |   1 |   2 |   3 |   4 |   5
+-----------------------------------------
+gate  |   T |   T |   F |   T |   F |   F
+count |   0 |   1 |   2 |  12 |  13 |  23
+step  |   1 |   2 |  12 |  13 |  23 |  33
+```
+
+Coming from **Lustre, Heptagon, Lucid Synchrone, or SCADE 6**? See the
+[Rosetta Stone for Synchronous Languages](docs/README.md#rosetta-stone-for-synchronous-languages)
+in [docs/README.md](docs/README.md).
+
 ## Key Features
 
 - **Unified Synchronous & Kahn Semantics**: Express stream equations once using
@@ -48,19 +83,22 @@ reactive stream programs.
   whole-program graph optimization, Stage-2 runtime scheduler, post-run trace
   inspection, and interactive SVG visualization.
 - **Examples** (`examples/src/`):
-  - *Recurrent Neural Network & Perceptron*: Variable-depth unrolled RNN and
-    perceptron with bidirectional reverse-mode automatic differentiation and
-    multi-mode training/inference control.
+  - *Systolic Array*: Decoupled hardware/software 4x4 weight- and
+    output-stationary tiled matrix multiplication in pure Psyre: a scalar
+    hardware array (`systolic_pe`, `systolic_array`) synchronized through static
+    subclocks with a software host controller (`fby`-based skew/deskew), matrix
+    drain, and bounded-`buffer` in-graph verifier.
   - *Sparsely-Gated Mixture of Experts*: Dynamic subclock dispatch of sparse
-    top-2 experts with reverse-mode AD and training—both standalone scalar
-    experts and a chained configuration running heterogeneously unrolled RNN
-    experts with inactive experts kept absent and frozen.
-  - *Systolic Array*: Weight-stationary and output-stationary tiled matrix
-    multiplication with distributed per-PE state machines and shared stream
-    skew/deskew control.
-- **Notebooks** (`notebooks/`): Interactive Colab/Jupyter walkthroughs covering
-  canonical reactive idioms, the RNN model, the sparsely-gated Mixture of
-  Experts, and the systolic array.
+    top-2 experts—the fixed-gate Fig. 12 demo and a trainable chained
+    configuration whose 3 experts each run a single self-referential `fby` RNN
+    and ReLU perceptron with strictly causal (`post`-free) forward-mode RTRL
+    gradients, delayed parameter updates, `SYNC`/`KAHN` parity, and hierarchical
+    `INFERENCE`/`TRAINING` mode automata where inactive experts stay absent and
+    frozen.
+- **Notebooks** (`notebooks/`): Interactive Colab/Jupyter walkthroughs.
+  Recommended reading order: `simple_colab.ipynb` (canonical Lustre/Heptagon
+  idioms, automata, clocks, `post`) → `systolic_colab.ipynb` (4x4 systolic
+  array) → `gmoe_colab.ipynb` (sparsely-gated Mixture of Experts).
 - **Tests** (`tests/` and `examples/tests/`): Unit test suites covering
   semantics, lowering, static analyses, optimization, visualization, and all
   examples.
@@ -77,15 +115,14 @@ reactive stream programs.
   stdlib).
 - **JAX & `lax` Lifting** (`psyre.jax` — *optional*):
   Optional subpackage lifting pure `jax.lax` (`psyre.jax.lax`), `jax.numpy`
-  (`pjax.jnp`), `jax.nn`, `jax.random`, and `jax.scipy` operations onto
+  (`srjax.jnp`), `jax.nn`, `jax.random`, and `jax.scipy` operations onto
   `Stream`s with canonical JAX `Primitive` metadata, lifting-time
-  transformations (`vmap` over both single lifted ops and composite stateful
-  Psyre subgraphs, instantaneous `grad` / `value_and_grad`, `stack_streams`,
+  transformations (pointwise `lift_transform`, `vmap`, `grad`,
+  `value_and_grad`, `pack_stream`, `unpack_stream`, `stack_streams`,
   `unstack_stream`, `batch_streams`, and `rewrite_dtype`), `psyre.jax.jit`
-  (lazy compilation, maximal same-clock convex island fusion via
-  `fuse_jit_islands`, and opt-in Stage-1 `Jaxpr` expansion gated behind
-  `trace_jaxpr=True` with explicit `ShapeDtypeStruct` hints), and an eager and
-  JIT-compiled MNIST CNN example under `psyre.jax.examples`.
+  (lazy `jit` compilation and maximal same-clock convex island fusion via
+  `fuse_jit_islands` / `jit_graph`), and an eager and JIT-compiled MNIST CNN
+  example under `psyre.jax.examples`.
 
 ## Installation
 

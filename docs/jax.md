@@ -23,13 +23,33 @@ from `psyre.jax`:
 - **[`psyre.jax.lax`](jax_lax.md)**: Lifted `jax.lax` and `jax.lax.linalg` with
   auto-discovered canonical JAX `Primitive` metadata, higher-order intra-tick
   control flow, and multi-output unpacking.
-- **[`psyre.jax.transforms`](jax_transforms.md)**: Lifting-time transformations
-  without Stage-1 `Jaxpr` tracing (`vmap` over single ops and composite stateful
-  Psyre subgraphs, `grad`, `value_and_grad`, `stack_streams`, `unstack_stream`,
-  `batch_streams`, and `rewrite_dtype`).
-- **[`psyre.jax.jit`](jax_jit.md)**: Lazy `jax.jit`, maximal same-clock convex
-  island fusion (`fuse_jit_islands`, `jit_graph`), and opt-in Stage-1 `Jaxpr`
-  expansion (`trace_jaxpr=True`, `expand_jaxpr`).
+- **[`psyre.jax.transforms`](jax_transforms.md)**: Pointwise lifting-time
+  transformations without Stage-1 `Jaxpr` tracing (`lift_transform`, `vmap`,
+  `grad`, `value_and_grad`, `pack_stream`, `unpack_stream`, `stack_streams`,
+  `unstack_stream`, `batch_streams`, and `rewrite_dtype`).
+- **[`psyre.jax.jit`](jax_jit.md)**: Lazy `jax.jit` lifting and maximal
+  same-clock convex island fusion (`fuse_jit_islands`, `jit_graph`).
+
+```python
+import jax.numpy as jnp
+from psyre import Scheduler, Stream, fby
+from psyre import jax as srjax
+
+def ema_step():
+  x = Stream([jnp.array([1.0, 2.0]), jnp.array([3.0, 4.0]), jnp.array([5.0, 6.0])])
+  avg = fby(srjax.jnp.zeros((2,)), lambda: 0.5 * avg + 0.5 * x)
+  return srjax.jnp.tanh(avg)
+
+traces = Scheduler.run(ema_step, horizon=3)
+```
+
+### Temporal (Psyre Clocks) vs. Spatial (JAX/NumPy Axes)
+
+| Dimension | Mechanism | Example |
+|---|---|---|
+| **Temporal (across ticks)** | Psyre `Stream`, clocks (`.` / `. on c`), `fby`, `when`, `merge`, `match`, `automaton`, `reset` | Sparse expert dispatch (`when(c_k, x)`), recurrent state (`fby(w0, lambda: w_next)`), mode switches |
+| **Spatial (within one tick)** | JAX / NumPy array axes, `srjax.vmap`, `srjax.jnp.*`, `srlax.*` | Batched matrix multiply, intra-tick `srlax.scan`, `srjax.value_and_grad` over parameters |
+| **Bridge (streams ↔ batch axis)** | `stack_streams`, `unstack_stream`, `batch_streams`, `pack_stream`, `unpack_stream` | Structural lane expansion across heterogeneous stateful/clocked subgraphs |
 
 ## Design & Key Invariants (`psyre.jax.ops`)
 
@@ -46,12 +66,15 @@ from `psyre.jax`:
 - `get_primitive(obj)` and `is_jax_step_func(obj)` work uniformly on `Node`s,
   lifted wrappers, and `step_func` closures.
 
-### Pure-by-Default Lifting & Metadata Inheritance
+### Purity Inference & Metadata Inheritance
 
-- `lift` defaults to `pure=True` (all supported JAX ops, including explicit-key
-  `jax.random`, are functionally pure).
+- `lift` defaults to `pure=None` (matching [`psyre.numpy.lift`](numpy.md#lift)):
+  re-lifting an already-lifted wrapper inherits its purity; deterministic
+  non-I/O `jax.*` functions (including explicit-key `jax.random`) default to
+  `pure=True`; arbitrary non-JAX user callables default to `pure=False` unless
+  the caller passes `pure=True`.
 - Zero dynamic inputs execute eagerly and return plain JAX arrays/scalars,
-  preserving clock polymorphism for constants (`pjax.jnp.zeros`, `plax.iota`)
+  preserving clock polymorphism for constants (`srjax.jnp.zeros`, `srlax.iota`)
   inside `match` and `automaton` arms.
 - Re-lifting an already-lifted wrapper inherits its `primitive`, `nout_spec`,
   and unions `_psyre_static_argnums` / `_psyre_static_argnames`.
@@ -78,7 +101,7 @@ functions (`maxsize=64`) for CSE, with one deliberate tagging difference:
 - **`to_jax`** uses `make_jax_step_func` (JAX-tagged), so it fuses cleanly into
   downstream [`jax.jit`](jax_jit.md) islands.
 - **`to_numpy`** uses plain `make_comb_step_func` (intentionally **not**
-  JAX-tagged), cleanly terminating [`fuse_jit_islands`](jax_jit.md#direction-a-lazy-jit--convex-same-clock-island-fusion)
+  JAX-tagged), cleanly terminating [`fuse_jit_islands`](jax_jit.md#convex-same-clock-island-fusion-fuse_jit_islands-jit_graph)
   at host NumPy boundaries.
 
 ### PyTree Bridging (`register_jax_pytree`)
@@ -100,11 +123,12 @@ bridge raises `TypeError` instead of recursing infinitely.
   `to_jax`, `to_numpy`.
 - **From `psyre.payload`**: `LiftedNamespace`.
 - **From [`psyre.jax.lax`](jax_lax.md)**: `lax` submodule.
-- **From [`psyre.jax.transforms`](jax_transforms.md)**: `BatchError`, `vmap`,
-  `grad`, `value_and_grad`, `stack_streams`, `unstack_stream`, `batch_streams`,
+- **From [`psyre.jax.transforms`](jax_transforms.md)**: `BatchError`,
+  `lift_transform`, `vmap`, `grad`, `value_and_grad`, `pack_stream`,
+  `unpack_stream`, `stack_streams`, `unstack_stream`, `batch_streams`,
   `rewrite_dtype`.
-- **From [`psyre.jax.jit`](jax_jit.md)**: `ImpureJaxprError`, `JitIslandInfo`,
-  `jit`, `expand_jaxpr`, `fuse_jit_islands`, `jit_graph`.
+- **From [`psyre.jax.jit`](jax_jit.md)**: `JitIslandInfo`, `jit`,
+  `fuse_jit_islands`, `jit_graph`.
 
 ### `psyre.jax.ops` Symbols
 
@@ -121,8 +145,11 @@ bridge raises `TypeError` instead of recursing infinitely.
   - `get_primitive(obj: Any) -> Any`: Returns attached JAX `Primitive` or `None`.
   - `is_jax_step_func(obj: Any) -> bool`: True if `obj` (a `Node`, wrapper, or
     `step_func`) is JAX-tagged.
-  - `lift(fn, *, pure=True, nout=None, static_argnums=(), static_argnames=(), static_literals=True, primitive=None, name='') -> Callable[..., Any]`:
-    Lifts a pure JAX/Python callable onto Psyre `Stream`s.
+  - `lift(fn, *, pure=None, nout=None, static_argnums=(), static_argnames=(),
+    static_literals=True, primitive=None, name='') -> Callable[..., Any]`:
+    Lifts a JAX/Python callable onto Psyre `Stream`s (`pure=None` inherits
+    wrapper purity, `True` for deterministic non-I/O `jax.*`, `False` for
+    unknown user callables).
   - `to_jax(value: Any, *, dtype: Any = None, name: str = '') -> Any`:
     Converts a `Stream` (or eager value) to a JAX array via `jnp.asarray`.
   - `to_numpy(value: Any, *, dtype: Any = None, name: str = '') -> Any`:
@@ -131,12 +158,13 @@ bridge raises `TypeError` instead of recursing infinitely.
     bridge registering a `jax.tree_util` PyTree class with `psyre.payload`.
   - Shared internal/extension helpers on `psyre.jax.ops`:
     `lift_with_nout_spec`, `make_jax_step_func`, `make_jax_namespace`,
-    `attach_wrapper_meta`, `read_wrapper_nout_spec`.
+    `attach_wrapper_meta`, `read_wrapper_nout_spec`, `is_impure_jax_op`,
+    `isolate_stage1`, `unwrap_jax_fn`.
 
 ## See Also
 
 - [`psyre.jax.lax`](jax_lax.md) — Lifted `jax.lax` & `jax.lax.linalg` primitives
 - [`psyre.jax.transforms`](jax_transforms.md) — `vmap`, `grad`, `value_and_grad`, `batch_streams`, `rewrite_dtype`
-- [`psyre.jax.jit`](jax_jit.md) — Lazy `jit`, convex island fusion, and `Jaxpr` expansion
+- [`psyre.jax.jit`](jax_jit.md) — Lazy `jit` and convex same-clock island fusion
 - [`psyre.numpy`](numpy.md) — Standalone NumPy lifting
 - `psyre.jax.examples.cnn_mnist_eager` and `psyre.jax.examples.cnn_mnist_jit` (sharing `psyre.jax.examples.cnn_mnist`) — Eager and XLA JIT-compiled MNIST CNN training examples using `value_and_grad`

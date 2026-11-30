@@ -41,9 +41,9 @@ overflow):
   words (never nested `ConcatWord`s), caching cumulative `offsets` for
   `O(log |parts|)` binary-search indexing via `bisect_right`.
 
-#### Normalization & Boundary Fusion (`concat`)
+#### Normalization & Boundary Fusion (`word_concat`)
 
-`concat(*parts)` flattens nested concatenations and fuses adjacent parts:
+`word_concat(*parts)` flattens nested concatenations and fuses adjacent parts:
 
 - Merges adjacent `LiteralWord + LiteralWord`.
 - Peels leading/trailing literal atoms matching an adjacent single-atom
@@ -80,7 +80,8 @@ overflow):
 `same_const_value(av, bv)` defines when two static values may be coalesced by
 normalization or compiler folding:
 
-- Rejects `NaN` (always `False`, even if `av is bv`).
+- Compares `NaN` scalars by exact IEEE-754 bit pattern (preserving sign and
+  payload bits) so structural `StaticWord` equality is an equivalence relation.
 - Requires exact Python type equality (`type(av) is type(bv)`), distinguishing
   `True` vs `1` vs `1.0`.
 - Compares `tuple` recursively, `frozenset` via [`payload.exact_value_key`](payload.md#exact-value-keys--signed-zero-safety),
@@ -104,7 +105,7 @@ canonicalizes three invariants on construction:
    via DAG-memoized `_trim_trailing` so `[v, v] + [v]^ω` normalizes to
    1-periodic `EMPTY_WORD + [v]^ω`.
 
-`StaticSequence.once(k)` builds `concat(repeat(False, k), True)` followed by
+`StaticSequence.once(k)` builds `word_concat(repeat(False, k), True)` followed by
 `LiteralWord((False,))` in **`O(1)`** time and space, even for `k = 10**9`.
 `StaticSequence.from_parts(prefix, period)` validates `period` before `prefix`
 so an unresolved `LazyThunk` in `period` reports before any `Stream` prefix
@@ -173,7 +174,7 @@ Re-exported from top-level `psyre`.
 - `same_const_value(av: Any, bv: Any) -> bool`
 - `repeat(value: Any, count: int, *, label: str = 'Static word') -> StaticWord`
   *(re-exported from `psyre`)*
-- `concat(*parts: Any, label: str = 'Static word') -> StaticWord`
+- `word_concat(*parts: Any, label: str = 'Static word') -> StaticWord`
   *(re-exported from `psyre`)*
 - `is_static_stream_step(step_func: Any) -> bool`
 - `async def static_stream(o_stream: Any, *, source: Any) -> AsyncGenerator[None, Any]`

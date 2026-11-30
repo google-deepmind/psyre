@@ -27,6 +27,7 @@ from absl.testing import absltest
 from psyre.analysis import CausalityError, check_causality
 from psyre.common import (
     Semantics,
+    UNSET,
     fby,
     ifthenelse,
     merge,
@@ -97,9 +98,11 @@ def counter_pervasive(
 
 
 def prefix_sum_pervasive(
-    data: Any, start: Any = 0, name: str = 'prefix_sum'
+    data: Any, start: Any = UNSET, name: str = 'prefix_sum'
 ) -> Stream:
-  """Derived resettable running sum of data starting from start."""
+  """Derived resettable running sum of data, optionally seeded by start."""
+  if start is UNSET:
+    return scan_pervasive(data, operator.add, name=name)
   with psyre_equations() as eq:
 
     class _(auto_name=False):

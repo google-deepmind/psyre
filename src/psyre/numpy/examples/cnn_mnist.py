@@ -322,6 +322,7 @@ class Cnn:
   num_epochs: int = 3
   mini_batches: int = 500
   seed: int = 0
+  record_params_history: bool = False
 
   params: CnnParams | None = dataclasses.field(
       default=None, init=False, repr=False
@@ -476,7 +477,9 @@ class Cnn:
     params_hist, next_params_hist, cce, ce = Scheduler.run_graph(
         graph, horizon=self.num_epochs * len(xs)
     )
-    self.params_history = list(params_hist)
+    self.params_history = (
+        list(params_hist) if self.record_params_history else []
+    )
     self.params = next_params_hist[-1]
     self.cce_history = [float(v) for v in cce]
     self.ce_history = [float(v) for v in ce]

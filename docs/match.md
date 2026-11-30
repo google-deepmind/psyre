@@ -11,15 +11,26 @@ conditional reactive branches without manually threading `when`, `whennot`, and
 `merge` across every signal:
 
 ```python
-from psyre import Stream, match as pmatch
+from psyre import Stream, case, default, match as pmatch
 
 with pmatch.match(mode) as m:
-  with pmatch.case('A'):
+  with case('A'):
     m.y = x + 1
-  with pmatch.default():
+  with default():
     m.y = x * 2
 out = m.y
 ```
+
+> **Static vs. Base-Clock Waveforms Inside Arms:** An unpinned static stream
+> `s = Stream([10, 20, 30])` is clock-polymorphic (`∀ 'a. 'a`): its cursor
+> advances **only** on ticks when the consuming arm is active. Anchor it with
+> `Stream.on_base([10, 20, 30])` to sample global base ticks instead:
+>
+> ```text
+> arm active?            | F  | T  | F  | T
+> Stream([10, 20, 30])   | □  | 10 | □  | 20   (pauses cursor when inactive)
+> Stream.on_base([...])  | □  | 20 | □  | 30   (samples global base ticks)
+> ```
 
 In addition to user-facing pattern matching, `psyre.match` supplies the shared
 arm-validation, `last()`, and output-merging machinery reused by
@@ -44,14 +55,17 @@ arm-validation, `last()`, and output-merging machinery reused by
   are all `bool`/NumPy `bool_`, missing members raise `ValueError` at Stage 1.
 - **Structured arm outputs (`finalize_named_outputs`)**: Every arm must assign
   the exact same set of attribute names on the yielded `BlockHandle`. Matching
-  nested `tuple` / `NamedTuple` structures merge recursively leaf-by-leaf;
-  mixed scalar/tuple shapes raise `ValueError`, and raw `Stream`/thunk leaves
-  inside non-tuple `list`/`set`/`frozenset`/`Mapping` outputs raise `TypeError`.
+  nested `tuple`, `NamedTuple`, and registered custom PyTree structures merge
+  recursively leaf-by-leaf; mixed scalar/container shapes raise `ValueError`
+  (naming arm 0's description), and raw `Stream`/thunk leaves inside non-tuple
+  `list`/`set`/`frozenset`/`Mapping` outputs raise `TypeError`.
 
 ### Inter-Arm Memory (`last`) & Arm Confinement
 
-- `last(source, init=None, n=1)` emits `fby(init, source, n=n)` in the
-  **enclosing** block's clock and reset environment (`ctx.enclosing_env`),
+- `last(source, init=None, n=1, *, handle=None, name='last')` emits
+  `fby(init, source, n=n)` in the target block's **enclosing** clock and reset
+  environment (`ctx.enclosing_env`), defaulting to the innermost open
+  `match`/`automaton` block (or `handle` when specified inside nested blocks),
   allowing arms or automaton states to read the previous enclosing-clock value
   of a shared merged output.
 - **Confinement checking (`_check_arm_confinement`)**: Runs inside
@@ -70,7 +84,7 @@ During `GraphBuilder.on_finalize`, `_lower_arms(graph)` compiles lexical
   nodes (up to `len + 2` passes) propagating symbolic clock-step tuples
   canonicalized via [`Graph.resolve_clock_selector_step`](graph.md#coinductive-boolean-classification--shared-selector-unwrapping)
   across `node.rate_inputs()` (including delayed `fby`/`pre` edges and
-  `inherits_reset_clock()` resets). This ensures forward-thunk subclocked state
+  stateful `resets`). This ensures forward-thunk subclocked state
   nodes constructed before their producers already know their exact subclock
   steps before Pass 1 begins.
 - **Pass 1 (Instantaneous DFS lowering)**: Visits instantaneous inputs before
@@ -91,7 +105,9 @@ During `GraphBuilder.on_finalize`, `_lower_arms(graph)` compiles lexical
 
 ## Public API Reference
 
-The `match` submodule is re-exported at top level (`from psyre import match`).
+The `match` submodule is kept as a submodule at top level (`from psyre import
+match`), while `case`, `default`, and `last` are re-exported at top-level
+`psyre` (and `last` is also re-exported from `psyre.automaton`).
 
 ### Context Managers
 
@@ -131,10 +147,11 @@ Trailing wildcard arm shorthand equivalent to `case()`.
 
 ### Shared Inter-Arm & Lowering Helpers
 
-- `last(source: Any, init: Any = None, n: int = 1, *, name: str = 'last') -> Stream`:
+- `last(source: Any, init: Any = None, n: int = 1, *, handle: BlockHandle | None
+  = None, name: str = 'last') -> Stream`:
   Returns the `n`-th previous enclosing-clock value of `source` (raises
-  `RuntimeError` outside `match()`/`automaton()`, `ValueError`/`TypeError` if
-  `n < 1`).
+  `RuntimeError` outside `match()`/`automaton()` or if `handle` is not an active
+  enclosing block, `ValueError` if `n` is not a positive plain `int`).
 - `validate_discrete_tag(tag: Any, caller: str) -> None`
 - `validate_exhaustiveness(arms: Sequence[MatchArm], *, construct: str) -> None`
 - `make_arm_selector(arm: MatchArm, excluded_for_wildcard: tuple[Any, ...] = ()) -> WhenSelector`

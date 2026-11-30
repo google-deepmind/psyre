@@ -111,6 +111,11 @@ class ClockStep:
 
   def __post_init__(self) -> None:
     object.__setattr__(self, 'selector_id', self.selector.id)
+    if self.is_boolean and self.negated and len(self.values) == 1:
+      ((is_b, truth),) = tuple(self.values)
+      if is_b and isinstance(truth, bool):
+        object.__setattr__(self, 'values', frozenset({(True, not truth)}))
+        object.__setattr__(self, 'negated', False)
 
   def __str__(self) -> str:
     sel = self.selector_label or f'S_{self.selector.id}'
@@ -264,6 +269,17 @@ class ClockAnalysis:
     """Finalized Graph analyzed by this ClockAnalysis."""
     return self._graph
 
+  def covers(self, graph: Graph) -> bool:
+    """Returns True if this analysis belongs to `graph` and covers all IR."""
+    return (
+        self._graph is graph
+        and all(n.id in self._node_clocks for n in graph.nodes)
+        and all(
+            graph.resolve_stream(s).id in self._stream_clocks
+            for s in graph.streams
+        )
+    )
+
   def stream_clock(self, stream: Stream) -> Clock:
     """Returns the inferred `Clock` of `stream`.
 
@@ -359,6 +375,42 @@ class ClockAnalysis:
     return tuple(
         Clock(steps=node_clk.steps[:i], var=node_clk.var)
         for i in range(len(node_clk.steps) + 1)
+    )
+
+  def stream_clocks(
+      self, streams: Mapping[str, Stream] | None = None
+  ) -> dict[str, Clock]:
+    """Maps names in `streams` (default `graph.output`) to `stream_clock`."""
+    self._graph.require_finalized()
+    target = self._graph.output if streams is None else streams
+    if not isinstance(target, Mapping):
+      raise TypeError(
+          'stream_clocks() requires a Mapping of streams, got '
+          f'{type(target).__name__}.'
+      )
+    result: dict[str, Clock] = {}
+    for name, stream_obj in target.items():
+      if not isinstance(stream_obj, Stream):
+        raise TypeError(
+            f'stream_clocks() entry {name!r} must be a Stream, got '
+            f'{type(stream_obj).__name__}.'
+        )
+      result[str(name)] = self.stream_clock(stream_obj)
+    return result
+
+  def format_clocks(
+      self,
+      streams: Mapping[str, Stream] | None = None,
+      *,
+      indent: str = '  ',
+  ) -> str:
+    """Formats aligned `name : clock` lines for `streams`."""
+    resolved = self.stream_clocks(streams)
+    if not resolved:
+      return ''
+    width = max(len(name) for name in resolved)
+    return '\n'.join(
+        f'{indent}{name:<{width}} : {clk}' for name, clk in resolved.items()
     )
 
 
@@ -536,7 +588,7 @@ class _ClockAnalyzer:
     if is_const_false:
       cur_label = self._label(sel_stream)
       if cur_label == f'S_{sel_stream.id}':
-        label = repr(self._graph.const_bool(sel_stream))
+        label = f'{self._graph.const_bool(sel_stream)!r} (S_{sel_stream.id})'
     is_bool, vals, neg = norm
     return ClockStep(
         sel_stream,
@@ -575,9 +627,23 @@ class _ClockAnalyzer:
       s2: tuple[ClockStep, ...],
       node: Node,
       mismatch: tuple[str, Stream] | None,
+      *,
+      r1: _ClockTerm | None = None,
+      r2: _ClockTerm | None = None,
   ) -> None:
     """Raises a descriptive `ClockError` for incompatible clock step chains."""
-    c1, c2 = Clock(steps=s1), Clock(steps=s2)
+    var_names: dict[int, str] = {}
+
+    def _root_var(root: _ClockTerm | None) -> str | None:
+      if not isinstance(root, _ClockVar):
+        return None
+      key = id(root)
+      if key not in var_names:
+        var_names[key] = Clock.polymorphic(len(var_names)).var or "'a"
+      return var_names[key]
+
+    c1 = Clock(steps=s1, var=_root_var(r1))
+    c2 = Clock(steps=s2, var=_root_var(r2))
     if mismatch is not None:
       desc, stream = mismatch
       raise ClockError(
@@ -608,7 +674,7 @@ class _ClockAnalyzer:
     m, n = len(s1), len(s2)
     while m > 0 and n > 0:
       if s1[m - 1] != s2[n - 1]:
-        self._raise_mismatch(s1, s2, node, mismatch)
+        self._raise_mismatch(s1, s2, node, mismatch, r1=r1, r2=r2)
       m -= 1
       n -= 1
     if m == 0 and n == 0:
@@ -622,14 +688,18 @@ class _ClockAnalyzer:
     root, target = (r1, p2[n]) if m == 0 else (r2, p1[m])
     if r1 is r2:
       if is_output or node.is_primitive('fby', 'pre'):
+        c_root = Clock(var="'a") if isinstance(r1, _ClockVar) else BASE_CLOCK
+        c_sub = Clock(steps=s2 if m == 0 else s1, var=c_root.var)
         raise ClockError(
-            'cyclic clock dependency did not converge.', node=node
+            f'cyclic clock dependency did not converge '
+            f'(cannot unify {c_root} with subclock {c_sub}).',
+            node=node,
         )
-      self._raise_mismatch(s1, s2, node, mismatch)
+      self._raise_mismatch(s1, s2, node, mismatch, r1=r1, r2=r2)
     if isinstance(root, _ClockVar):
       root.link = target
       return
-    self._raise_mismatch(s1, s2, node, mismatch)
+    self._raise_mismatch(s1, s2, node, mismatch, r1=r1, r2=r2)
 
   def _trace_arms_terms(
       self, arms: Sequence[ArmScope]
@@ -660,7 +730,7 @@ class _ClockAnalyzer:
         if self._has_arm_scope(node)
         else None
     )
-    if node.inherits_reset_clock() and node.resets:
+    if node.is_stateful and node.resets:
       reset_items: list[tuple[_ClockTerm, _Decomposed]] = []
       arms_dec = (
           self._decompose(arms_term) if arms_term is not None else None
@@ -687,7 +757,7 @@ class _ClockAnalyzer:
   def _has_free_scope_var(self, node: Node) -> bool:
     """True if `node`'s scope default depends on an unresolved `_ClockVar`."""
     streams: list[Stream] = []
-    if node.inherits_reset_clock():
+    if node.is_stateful:
       streams.extend(node.resets)
     if len(node.arms) > 1:
       streams.extend(
@@ -764,7 +834,7 @@ class _ClockAnalyzer:
       for s in dyn_ins:
         self._unify(node_term, self._stream_terms[s.id], node=node)
       if not dyn_ins:
-        has_dyn_resets = node.inherits_reset_clock() and any(
+        has_dyn_resets = node.is_stateful and any(
             not self._graph.is_polymorphic_static(r) for r in node.resets
         )
         if self._has_arm_scope(node) or has_dyn_resets:
@@ -835,9 +905,15 @@ class _ClockAnalyzer:
     scoped_nodes = [
         n
         for n in order
-        if self._has_arm_scope(n) or (n.inherits_reset_clock() and n.resets)
+        if self._has_arm_scope(n) or (n.is_stateful and n.resets)
     ]
-    scoped_nodes.sort(key=lambda n: (len(n.arms), causal_pos[n.id]))
+    scoped_nodes.sort(
+        key=lambda n: (
+            -len(self._decompose(self._default_node_term(n))[1]),
+            -len(n.arms),
+            causal_pos[n.id],
+        )
+    )
     for node in scoped_nodes:
       if isinstance(self._find(self._node_terms[node.id]), _ClockVar):
         default_term = self._default_node_term(node)
@@ -857,10 +933,18 @@ class _ClockAnalyzer:
     )
     for node in current_nodes:
       node_term = self._node_terms[node.id]
-      i_root = self._decompose(self._stream_terms[node.inputs[1].id])[0]
-      n_root = self._decompose(node_term)[0]
+      i_root, i_steps, _ = self._decompose(
+          self._stream_terms[node.inputs[1].id]
+      )
+      n_root, n_steps, n_prefixes = self._decompose(node_term)
       if isinstance(i_root, _ClockVar) and i_root is not n_root:
-        self._unify(i_root, node_term, node=node)
+        overlap = 0
+        max_k = min(len(n_steps), len(i_steps))
+        for k in range(max_k, 0, -1):
+          if i_steps[:k] == n_steps[len(n_steps) - k :]:
+            overlap = k
+            break
+        self._unify(i_root, n_prefixes[len(n_steps) - overlap], node=node)
     for var in self._all_vars:
       root = self._find(var)
       if isinstance(root, _ClockVar):
@@ -957,7 +1041,8 @@ class _ClockAnalyzer:
     if node.is_stateful and node_clk != BASE_CLOCK and not node.resets:
       raise ClockError(
           f'stateful node executes on subclock {node_clk} outside a matching '
-          f'activation scope (expected {BASE_CLOCK}).',
+          f'activation scope (expected {BASE_CLOCK}; wrap in '
+          '`with reset(False):`, `match()`, or `automaton()`).',
           node=node,
       )
 

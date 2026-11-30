@@ -187,5 +187,5 @@ Validates non-zero consistent batch sizes across mapped inputs (`ValueError` on
 
 - [`psyre.payload`](payload.md) — Shared zero-dependency lifting & PyTree foundation
 - [`psyre.stream`](stream.md#numpy-nep-13--nep-18-auto-lifting) — Built-in `Stream` NEP-13/NEP-18 hooks
-- [`psyre.jax`](jax.md) — Optional JAX & `lax` lifting, subgraph `vmap`, `grad`, and `jit`
+- [`psyre.jax`](jax.md) — Optional JAX & `lax` lifting, pointwise `vmap`, `grad`, and `jit`
 - `psyre.numpy.examples.cnn_mnist` — Stride-group MNIST CNN training example using `fby` parameter streams

@@ -78,6 +78,7 @@ class Cnn:
   num_epochs: int = 3
   mini_batches: int = 500
   seed: int = 0
+  record_params_history: bool = False
 
   params: CnnParams | None = dataclasses.field(
       default=None, init=False, repr=False
@@ -111,16 +112,18 @@ class Cnn:
     flat_dim = ph * pw * self.num_filters
     k1, k2, k3 = jax.random.split(jax.random.PRNGKey(self.seed), 3)
     fw = self.filter_width
+    def _he(key: jax.Array, shape: tuple[int, ...], fan_in: int) -> jax.Array:
+      return jax.random.normal(key, shape, dtype=jnp.float32) * jnp.float32(
+          math.sqrt(2.0 / fan_in)
+      )
+
     self.params = CnnParams(
-        conv_w=jax.random.normal(k1, (fw, fw, c_in, self.num_filters))
-        * math.sqrt(2.0 / (fw * fw * c_in)),
-        conv_b=jnp.zeros((1, 1, 1, self.num_filters)),
-        fc1_w=jax.random.normal(k2, (self.hidden_dim, flat_dim))
-        * math.sqrt(2.0 / flat_dim),
-        fc1_b=jnp.zeros((self.hidden_dim,)),
-        fc2_w=jax.random.normal(k3, (self.num_classes, self.hidden_dim))
-        * math.sqrt(2.0 / self.hidden_dim),
-        fc2_b=jnp.zeros((self.num_classes,)),
+        conv_w=_he(k1, (fw, fw, c_in, self.num_filters), fw * fw * c_in),
+        conv_b=jnp.zeros((1, 1, 1, self.num_filters), dtype=jnp.float32),
+        fc1_w=_he(k2, (self.hidden_dim, flat_dim), flat_dim),
+        fc1_b=jnp.zeros((self.hidden_dim,), dtype=jnp.float32),
+        fc2_w=_he(k3, (self.num_classes, self.hidden_dim), self.hidden_dim),
+        fc2_b=jnp.zeros((self.num_classes,), dtype=jnp.float32),
     )
     return self.params
 
@@ -178,16 +181,16 @@ class Cnn:
 
   def training_streams(
       self, x_batch: Stream, y_batch: Stream
-  ) -> tuple[Stream, Stream, Stream, Stream]:
-    """Builds `(params, next_params, cce, ce)` streams with `fby` feedback."""
+  ) -> tuple[Stream, Stream, Stream]:
+    """Builds `(params, next_params, metrics)` streams with `fby` feedback."""
     step = srjax.value_and_grad(
         self.loss_and_error, has_aux=True, name='cnn_value_and_grad'
     )
     sgd = srjax.lift(self._sgd_step, pure=True, name='sgd')
     params = fby(self._require_params(), lambda: next_params, name='params')
-    (cce, ce), grads = step(params, x_batch, y_batch)
+    metrics, grads = step(params, x_batch, y_batch)
     next_params = sgd(params, grads)
-    return params, next_params, cce, ce
+    return params, next_params, metrics
 
   def build_graph(
       self, x_batches: Sequence[Any], y_batches: Sequence[Any]
@@ -216,13 +219,15 @@ class Cnn:
       raise ValueError(f'num_epochs must be >= 1, got {self.num_epochs}.')
     xs, ys = make_minibatches(train_set, self.mini_batches)
     graph = self.build_graph(xs, ys)
-    params_hist, next_params_hist, cce, ce = Scheduler.run_graph(
+    params_hist, next_params_hist, metrics = Scheduler.run_graph(
         graph, horizon=self.num_epochs * len(xs)
     )
-    self.params_history = list(params_hist)
+    self.params_history = (
+        list(params_hist) if self.record_params_history else []
+    )
     self.params = next_params_hist[-1]
-    self.cce_history = [float(v) for v in cce]
-    self.ce_history = [float(v) for v in ce]
+    self.cce_history = [float(cce) for cce, _ in metrics]
+    self.ce_history = [float(ce) for _, ce in metrics]
     if test_set is not None:
       self.test_cce, self.test_ce = self.evaluate(*test_set)
 
@@ -263,7 +268,8 @@ def load_mnist_idx(
 
   def _images(name: str) -> jax.Array:
     dims, buf = _read_idx(os.path.join(root, name), 3)
-    return (jnp.frombuffer(buf, dtype=jnp.uint8) / 255.0).reshape((*dims, 1))
+    imgs = jnp.frombuffer(buf, dtype=jnp.uint8).astype(jnp.float32)
+    return (imgs / jnp.float32(255.0)).reshape((*dims, 1))
 
   def _labels(name: str) -> jax.Array:
     _, buf = _read_idx(os.path.join(root, name), 1)
@@ -273,5 +279,7 @@ def load_mnist_idx(
   te_x = _images('t10k-images-idx3-ubyte.gz')
   tr_y = _labels('train-labels-idx1-ubyte.gz')
   te_y = _labels('t10k-labels-idx1-ubyte.gz')
-  eye = jnp.eye(max(int(jnp.max(tr_y)), int(jnp.max(te_y))) + 1)
+  eye = jnp.eye(
+      max(int(jnp.max(tr_y)), int(jnp.max(te_y))) + 1, dtype=jnp.float32
+  )
   return (tr_x, eye[tr_y]), (te_x, eye[te_y])

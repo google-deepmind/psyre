@@ -55,9 +55,10 @@ from psyre.common import (
     tag_key,
     when,
 )
-from psyre.graph import Graph, Node
+from psyre.graph import Node
 from psyre.payload import (
     contains_stream_or_thunk,
+    decompose_registered_pytree,
     is_nan_scalar,
     is_numpy_bool,
     reject_callable,
@@ -65,6 +66,13 @@ from psyre.payload import (
 from psyre.stream import Stream, resolve_stream, same_stream_or_const
 
 # pylint: enable=g-importing-member,g-multiple-import
+
+__all__ = (
+    'case',
+    'default',
+    'last',
+    'match',
+)
 
 
 def _require_arm_scope(
@@ -134,8 +142,9 @@ def _streams_differ(
   return len(a) != len(b) or any(x is not y for x, y in zip(a, b))
 
 
-def _lower_arms(graph: Graph) -> None:
+def _lower_arms(builder: GraphBuilder) -> None:
   """Lowers enclosing-clock arm inputs and resets to `when` subclock nodes."""
+  graph = builder.graph
   # Three passes over the finalized (thunk-resolved) Stage-1 graph:
   #   1. Instantaneous DFS over initial nodes, sampling slower-clock inputs via
   #      `when`/`whennot` (`when_cache`) and anchoring each subclocked stateful
@@ -226,7 +235,7 @@ def _lower_arms(graph: Graph) -> None:
         h_steps = stream_steps.get(h.id, ())
         if len(h_steps) > len(base_steps):
           base_steps = h_steps
-    if not has_concrete_input and node.inherits_reset_clock() and resets:
+    if not has_concrete_input and node.is_stateful and resets:
       rst_steps = [
           r_steps
           for r in resets
@@ -300,7 +309,9 @@ def _lower_arms(graph: Graph) -> None:
         return c_out
     sel_obj = selector_from_norm(norm_sel, fallback=arm.selector)
     with CapturedEnv(arms=arm_prefix, prefixes=raw_pfxs).restore():
+      prev_len = len(graph.nodes)
       out_stream = emit_when_node(cond_s, val_stream, sel_obj)
+      builder.resolve_pending_nodes(prev_len, resolve_stream)
       stream_steps[out_stream.id] = scopes_to_steps((*arm_prefix, arm))
       bucket.append((norm_sel, val_stream, pfx_names, out_stream))
       return out_stream
@@ -469,7 +480,7 @@ def _lower_arms(graph: Graph) -> None:
 def _on_finalize(builder: GraphBuilder) -> None:
   """Validates arm confinement and lowers arm inputs/resets to `when`."""
   _check_arm_confinement(builder)
-  _lower_arms(builder.graph)
+  _lower_arms(builder)
 
 
 GraphBuilder.on_finalize = _on_finalize
@@ -498,13 +509,44 @@ def last(
     init: Any = None,
     n: int = 1,
     *,
+    handle: BlockHandle | None = None,
     name: str = 'last',
 ) -> Stream:
-  """Returns a Stream yielding the n-th previous defined value of `source`."""
+  """Returns a Stream yielding the n-th previous defined value of `source`.
+
+  Args:
+    source: Stream or Stage-1 thunk defining the signal fed into `fby`.
+    init: Initial value or Stream used on start and block reset.
+    n: Positive delay step count (`>= 1`).
+    handle: Optional `BlockHandle` of an enclosing `match()` or `automaton()`
+      whose clock and reset scope should host the `fby` state. Defaults to the
+      innermost active block.
+    name: Optional Stage-1 node name.
+
+  Returns:
+    Delayed `Stream` carrying the `n`-th previous value of `source`.
+
+  Raises:
+    TypeError: If `handle` is not `None` or a `BlockHandle`.
+    RuntimeError: If called outside `match()`/`automaton()` or if `handle`
+      refers to an already finalized block.
+  """
   prepare_iterated_n(n, 'last')
-  ctx = active_block.get()
-  if ctx is None:
-    raise RuntimeError('last() can only be used inside match() or automaton().')
+  if handle is not None:
+    if not isinstance(handle, BlockHandle):
+      raise TypeError(
+          'last(handle=...) expects a BlockHandle, got '
+          f'{type(handle).__name__}.'
+      )
+    ctx = handle._ctx  # pylint: disable=protected-access
+    if ctx.finalized:
+      raise RuntimeError('last(handle=...) target block is already finalized.')
+  else:
+    ctx = active_block.get()
+    if ctx is None:
+      raise RuntimeError(
+          'last() can only be used inside match() or automaton().'
+      )
   last_env = ctx.enclosing_env
   caller_arms = arm_stack.get()
   with last_env.restore():
@@ -650,7 +692,40 @@ def _merge_arm_values(
         for sfx, col in zip(suffixes, zip(*arm_values))
     )
     return cls(*merged) if is_nt else tuple(merged)
-  if any(isinstance(val, tuple) for val in arm_values):
+  reg_first = decompose_registered_pytree(first)
+  if reg_first is not None:
+    cls, first_children, aux, unflatten_fn = reg_first
+    decomposed = [decompose_registered_pytree(val) for val in arm_values]
+    if any(
+        d is None
+        or d[0] is not cls
+        or d[2] != aux
+        or len(d[1]) != len(first_children)
+        for d in decomposed
+    ):
+      raise ValueError(
+          f'All {construct}() arms must assign matching {cls.__name__} PyTree '
+          f'structures to {out_name!r}.'
+      )
+    merged = tuple(
+        _merge_arm_values(
+            f'{out_name}_{i}',
+            selector_stream,
+            arms,
+            col,
+            construct=construct,
+            arm_scopes=arm_scopes,
+            arm_envs=arm_envs,
+        )
+        for i, col in enumerate(
+            zip(*(d[1] for d in decomposed if d is not None))
+        )
+    )
+    return unflatten_fn(aux, merged)
+  if any(
+      isinstance(val, tuple) or decompose_registered_pytree(val) is not None
+      for val in arm_values
+  ):
     raise ValueError(
         f'Inconsistent {construct}() arms for {out_name!r}: mixing scalar '
         'Stream and structured values.'
@@ -687,15 +762,18 @@ def finalize_named_outputs(
     if actual_set != expected_set:
       missing = [key for key in expected_keys if key not in actual_set]
       extra = [key for key in rec.outputs if key not in expected_set]
-      arm_desc = (
-          'default()'
-          if rec.arm.is_wildcard
-          else ', '.join(repr(val) for val in rec.arm.values)
-      )
+      def _arm_desc(arm: MatchArm) -> str:
+        return (
+            'default()'
+            if arm.is_wildcard
+            else ', '.join(repr(val) for val in arm.values)
+        )
+
       raise ValueError(
           f'Inconsistent {ctx.kind}() outputs across arms: arm '
-          f'{arm_desc} missing {missing!r}, unexpected {extra!r} '
-          f'(expected {expected_keys!r}).'
+          f'{_arm_desc(rec.arm)} missing {missing!r}, unexpected {extra!r} '
+          f'(expected {expected_keys!r} from arm '
+          f'{_arm_desc(ctx.arm_records[0].arm)}).'
       )
   arm_scopes = [rec.arm_scope for rec in ctx.arm_records]
   for out_name in expected_keys:

@@ -758,6 +758,40 @@ class EquationsTest(absltest.TestCase):
       with psyre_equations(optimize='yes'):  # type: ignore[arg-type]
         pass
 
+  def test_forward_ref_literal_and_delete_guard(self):
+    with psyre_equations() as prog:
+
+      class _:
+        y = x + k
+        z = fby(start, x)
+        x = Stream([1, 2, 3])
+        k = 5
+        start = 0
+        __output__ = (y, z)
+
+    self.assertEqual(
+        Scheduler.run_graph(prog.graph, horizon=3),
+        ([6, 7, 8], [0, 1, 2]),
+    )
+
+    with self.assertRaisesRegex(RuntimeError, 'cannot be deleted'):
+      with psyre_equations():
+
+        class _:
+          y = x + 1
+          x = Stream([1, 2])
+          del locals()['x']
+          __output__ = y
+
+    with self.assertRaises((RuntimeError, NameError)):
+      with psyre_equations():
+
+        class _:
+          y = x + 1
+          x = Stream([1, 2])
+          del x
+          __output__ = y
+
 
 if __name__ == '__main__':
   absltest.main()

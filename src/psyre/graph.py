@@ -28,6 +28,7 @@ from collections.abc import (
     Sequence,
     Set as AbstractSet,
 )
+import functools
 from typing import Any
 
 # pylint: disable=g-importing-member,g-multiple-import
@@ -42,13 +43,19 @@ from psyre.common import (
     is_builtin_primitive_step,
     is_builtin_scalar_step_func,
     is_namedtuple,
+    is_stateful_step_func,
     is_step_of,
     is_tautological_selector,
     normalize_when_selector,
     remap_arm_scopes,
     when_selector_matches_const,
 )
-from psyre.payload import is_builtin_scalar_value
+from psyre.payload import (
+    BUILTIN_SCALAR_TYPES,
+    CALL_PLAN_KWARG,
+    decompose_registered_pytree,
+    is_builtin_scalar_value,
+)
 from psyre.static_stream import is_static_stream_step
 from psyre.stream import Stream
 
@@ -73,6 +80,7 @@ _SCALAR_STREAM_OPS = (
 # (`is_bool_stream`, `_is_builtin_scalar_stream`, and optimization tag-domain
 # propagation share this table).
 _VALUE_FORWARD_PORTS: dict[str, tuple[slice, int]] = {
+    'buffer': (slice(0, 1), 1),
     'when': (slice(1, 2), 2),
     'whennot': (slice(1, 2), 2),
     'post': (slice(0, 1), 1),
@@ -84,8 +92,35 @@ _VALUE_FORWARD_PORTS: dict[str, tuple[slice, int]] = {
     'switch': (slice(1, None), 2),
 }
 
+# Non-forwarding builtin primitives whose data inputs share output domain.
+_EXTRA_DATA_PORTS: dict[str, slice] = {
+    'pre': slice(0, 1),
+    'scan': slice(0, 1),
+    'prefix_sum': slice(0, 2),
+}
+
+# Fixed boolean control input slices `(port_slice, min_len)` for builtins.
+_BOOL_CTRL_PORTS: dict[str, tuple[slice, int]] = {
+    'whennot': (slice(0, 1), 1),
+    'ifthenelse': (slice(0, 1), 3),
+    'current': (slice(0, 1), 3),
+    'counter': (slice(1, 2), 2),
+    'buffer': (slice(1, 3), 3),
+}
+
 
 _UNRESOLVED_INDICATOR = object()
+
+
+def logical_positional_args(
+    prod: 'Node', args: Sequence[Any] | None = None
+) -> Sequence[Any] | None:
+  """Returns positional operands (with `CombCallPlan` literals), or None."""
+  seq = prod.inputs if args is None else args
+  plan = prod.kwargs.get(CALL_PLAN_KWARG)
+  if plan is not None:
+    return None if plan.kwargs_template else plan.materialize(seq)[0]
+  return None if prod.kwargs else seq
 
 
 def _unique_streams(streams: Iterable[Stream]) -> tuple[Stream, ...]:
@@ -94,40 +129,69 @@ def _unique_streams(streams: Iterable[Stream]) -> tuple[Stream, ...]:
 
 
 def map_output_leaves(
-    fn: Callable[[Stream], Any], value: Any
+    fn: Callable[[Stream], Any], value: Any, seen: set[int] | None = None
 ) -> Any:
   """Recursively applies fn to Stream leaves in a Psyre output PyTree."""
   if value is None:
     return None
   if isinstance(value, Stream):
     return fn(value)
-  if isinstance(value, tuple):
-    mapped = (map_output_leaves(fn, item) for item in value)
-    if is_namedtuple(value):
-      return type(value)(*mapped)
-    return tuple(mapped)
-  if isinstance(value, list):
-    return [map_output_leaves(fn, item) for item in value]
-  if isinstance(value, Mapping):
-    return {k: map_output_leaves(fn, v) for k, v in value.items()}
-  raise TypeError(
-      'Psyre output must be None, a Stream, or a '
-      f'tuple/list/dict of them, got {type(value).__name__}.'
-  )
+  reg = decompose_registered_pytree(value)
+  if reg is None and not isinstance(value, (tuple, list, Mapping)):
+    raise TypeError(
+        'Psyre output must be None, a Stream, or a tuple/list/dict/'
+        f'registered PyTree of them, got {type(value).__name__}.'
+    )
+  active = set() if seen is None else seen
+  obj_id = id(value)
+  if obj_id in active:
+    raise ValueError('Cyclic container detected in Psyre output.')
+  active.add(obj_id)
+  try:
+    if reg is not None:
+      _, children, aux, unflatten_fn = reg
+      return unflatten_fn(
+          aux, tuple(map_output_leaves(fn, item, active) for item in children)
+      )
+    if isinstance(value, tuple):
+      mapped = (map_output_leaves(fn, item, active) for item in value)
+      if is_namedtuple(value):
+        return type(value)(*mapped)
+      return tuple(mapped)
+    if isinstance(value, list):
+      return [map_output_leaves(fn, item, active) for item in value]
+    return {k: map_output_leaves(fn, v, active) for k, v in value.items()}
+  finally:
+    active.discard(obj_id)
 
 
-def iter_output_leaves(value: Any) -> Iterator[Stream]:
+def iter_output_leaves(
+    value: Any, seen: set[int] | None = None
+) -> Iterator[Stream]:
   """Yields all Stream leaves in an already validated Psyre output PyTree."""
   if value is None:
     return
   if isinstance(value, Stream):
     yield value
-  elif isinstance(value, (tuple, list)):
-    for item in value:
-      yield from iter_output_leaves(item)
-  elif isinstance(value, Mapping):
-    for item in value.values():
-      yield from iter_output_leaves(item)
+    return
+  reg = decompose_registered_pytree(value)
+  if reg is None and not isinstance(value, (tuple, list, Mapping)):
+    return
+  active = set() if seen is None else seen
+  obj_id = id(value)
+  if obj_id in active:
+    raise ValueError('Cyclic container detected in Psyre output.')
+  active.add(obj_id)
+  try:
+    children = (
+        reg[1]
+        if reg is not None
+        else (value.values() if isinstance(value, Mapping) else value)
+    )
+    for item in children:
+      yield from iter_output_leaves(item, active)
+  finally:
+    active.discard(obj_id)
 
 
 class Node:
@@ -248,16 +312,24 @@ class Node:
     """Returns True when this node is a builtin `static_stream` emitter."""
     return self.is_stateful and is_static_stream_step(self.step_func)
 
-  def inherits_reset_clock(self) -> bool:
-    """Returns True for stateful nodes whose fallback clock follows resets."""
-    # Restricted to `pre`, `fby`, and `static_stream`: allows manual subclock
-    # resets (`with reset(when(c, r)): s = Stream.periodic(...)`) and synthetic
-    # reset-latch registers (`lower_resets`) to inherit the reset scope clock,
-    # while keeping `counter`/`morph`/`prefix_sum`/`scan` rejecting bare
-    # subclock resets outside a matching `match`/`automaton` arm.
-    return self.is_stateful and (
-        self.is_primitive('pre', 'fby') or self.is_static_stream()
+  def builtin_op(self) -> str | None:
+    """Returns canonical builtin op name (`'static_stream'` or primitive)."""
+    if self.is_static_stream():
+      return 'static_stream'
+    if is_builtin_primitive_step(self.op, self.step_func):
+      return self.op
+    return None
+
+  def comb_func(self) -> Callable[..., Any] | None:
+    """Returns the Python callable wrapped by a stateless `@psyre_comb` node."""
+    raw = (
+        self.step_func.func
+        if isinstance(self.step_func, functools.partial)
+        else self.step_func
     )
+    if is_stateful_step_func(raw):
+      return None
+    return getattr(raw, '_psyre_inst_func', None)
 
   def arms_at_reset(self, reset_index: int) -> tuple[ArmScope, ...]:
     """Returns `self.arms` entries opened at or before `resets[reset_index]`."""
@@ -274,11 +346,44 @@ class Node:
   ) -> Sequence[Any] | None:
     """Returns input args flowing directly to `output`, or `None` if opaque."""
     spec = _VALUE_FORWARD_PORTS.get(self.op)
-    if spec is None or not is_builtin_primitive_step(self.op, self.step_func):
+    if spec is None or self.builtin_op() != self.op:
       return None
     port_slice, min_len = spec
     seq = self.inputs if args is None else args
     return seq[port_slice] if len(seq) >= min_len else ()
+
+  def data_input_args(
+      self, args: Sequence[Any] | None = None
+  ) -> tuple[Any, ...] | None:
+    """Returns same-domain data input args for builtin ops, or `None`."""
+    fwd = self.value_forward_args(args)
+    if fwd is not None:
+      return tuple(fwd)
+    op = self.builtin_op()
+    if op is None:
+      return None
+    seq = self.inputs if args is None else args
+    if (port_slice := _EXTRA_DATA_PORTS.get(op)) is not None:
+      return tuple(seq[port_slice])
+    if op == 'counter':
+      return (seq[0], *seq[2:4]) if seq else ()
+    return None
+
+  def bool_control_args(
+      self, args: Sequence[Any] | None = None
+  ) -> tuple[Any, ...]:
+    """Returns boolean control input args for builtin primitives."""
+    op = self.builtin_op()
+    seq = self.inputs if args is None else args
+    if op is None or not seq:
+      return ()
+    if (spec := _BOOL_CTRL_PORTS.get(op)) is not None:
+      port_slice, min_len = spec
+      return tuple(seq[port_slice]) if len(seq) >= min_len else ()
+    if op in ('when', 'merge', 'switch'):
+      meta = self.kwargs.get('selector' if op == 'when' else 'lookup')
+      return (seq[0],) if meta is None or meta.is_boolean else ()
+    return ()
 
   def instantaneous_input_streams(self) -> tuple[Stream, ...]:
     """Returns unique Streams needed instantaneously at the current step.
@@ -592,6 +697,9 @@ class Graph:
         return None
       if can_unwrap_poly is not None and not can_unwrap_poly(sel_stream, prod):
         return _UNRESOLVED_INDICATOR
+      if norm[0] and len(norm[1]) == 1:
+        ((_, raw_truth),) = tuple(norm[1])
+        return _refine_bool(sel_stream, raw_truth != norm[2], seen)
       return (sel_stream, norm, False)
 
     def _refine_bool(
@@ -887,7 +995,10 @@ class Graph:
     """Appends a new primitive Node and registers its output stream."""
     if self._finalized:
       raise RuntimeError('Cannot add nodes to an already finalized Graph.')
-    self.add_stream(output)
+    if not isinstance(output, Stream):
+      raise TypeError(
+          f'Node output must be a Stream, got {type(output).__name__}.'
+      )
     if output.static:
       raise TypeError(
           f'Node output stream {output} cannot be a static Stream.'
@@ -896,6 +1007,7 @@ class Graph:
       raise ValueError(
           f'Stream {output} already has producer {self._producer[output.id]}.'
       )
+    self.add_stream(output)
     node = Node(
         node_id=len(self._nodes),
         op=op,
@@ -920,6 +1032,11 @@ class Graph:
       resets: tuple[Stream, ...] = (),
   ) -> None:
     """Updates resolved input and reset streams of node and refreshes edges."""
+    for stream in (*inputs, *resets):
+      if not isinstance(stream, Stream):
+        raise TypeError(
+            f'Expected Stream in rewire_node, got {type(stream).__name__}.'
+        )
     if node.is_resolved:
       for stream in node.input_streams():
         cons = self._consumers.get(stream.id)
@@ -1008,11 +1125,19 @@ class Graph:
       arg: Any,
       seen: set[int],
       args_fn: Callable[[Node], Sequence[Any]] | None,
+      *,
+      strict_builtin: bool = False,
   ) -> bool:
     """Returns True if `arg` is a built-in scalar literal or scalar `Stream`."""
     if isinstance(arg, Stream):
-      return self._is_builtin_scalar_stream(arg, seen, args_fn=args_fn)
-    return is_builtin_scalar_value(arg)
+      return self._is_builtin_scalar_stream(
+          arg, seen, args_fn=args_fn, strict_builtin=strict_builtin
+      )
+    return (
+        type(arg) in BUILTIN_SCALAR_TYPES
+        if strict_builtin
+        else is_builtin_scalar_value(arg)
+    )
 
   def _is_builtin_scalar_stream(
       self,
@@ -1020,6 +1145,7 @@ class Graph:
       seen: set[int],
       *,
       args_fn: Callable[[Node], Sequence[Any]] | None = None,
+      strict_builtin: bool = False,
   ) -> bool:
     """Returns True if `stream` only emits built-in Python scalars."""
     s = self.resolve_stream(stream)
@@ -1032,24 +1158,35 @@ class Graph:
     src = self.static_source(s)
     if src is not None and src.static_sequence is not None:
       return all(
-          is_builtin_scalar_value(v) for v in src.static_sequence.iter_atoms()
+          type(v) in BUILTIN_SCALAR_TYPES
+          if strict_builtin
+          else is_builtin_scalar_value(v)
+          for v in src.static_sequence.iter_atoms()
       )
     prod = self._producer.get(s.id)
     if prod is None:
       return False
     if is_builtin_scalar_step_func(prod.step_func):
       return True
-    args: Sequence[Any] = prod.inputs if args_fn is None else args_fn(prod)
+    raw_args = prod.inputs if args_fn is None else args_fn(prod)
+    pos_args = logical_positional_args(prod, raw_args)
+    args: Sequence[Any] = raw_args if pos_args is None else pos_args
+    child_strict = strict_builtin
     if prod.is_primitive('counter', 'prefix_sum', 'pre'):
-      check_args: Sequence[Any] | None = args
+      check_args: Sequence[Any] | None = prod.data_input_args(args)
     elif prod.op in _SCALAR_STREAM_OPS and prod.is_stream_op():
       check_args = args
+      if prod.op not in BOOL_PRODUCER_OPS:
+        child_strict = True
     else:
       check_args = prod.value_forward_args(args)
     if not check_args:
       return False
+    child_seen = set() if child_strict and not strict_builtin else seen
     return all(
-        self._is_builtin_scalar_arg(arg, seen, args_fn)
+        self._is_builtin_scalar_arg(
+            arg, child_seen, args_fn, strict_builtin=child_strict
+        )
         for arg in check_args
     )
 
@@ -1094,7 +1231,11 @@ class Graph:
     prod = self._producer.get(s.id)
     if prod is None:
       return False
-    args: Sequence[Any] = prod.inputs if args_fn is None else args_fn(prod)
+    if prod.is_primitive('is_', 'is_not', 'to_bool'):
+      return True
+    raw_args = prod.inputs if args_fn is None else args_fn(prod)
+    pos_args = logical_positional_args(prod, raw_args)
+    args: Sequence[Any] = raw_args if pos_args is None else pos_args
     if prod.op in BOOL_PRODUCER_OPS and prod.is_stream_op():
       return len(args) == 2 and all(
           self._is_builtin_scalar_arg(arg, set(), args_fn) for arg in args
@@ -1114,6 +1255,16 @@ class Graph:
             and self.is_bool_stream(arg, active_seen, args_fn=args_fn)
         )
         for arg in check_args
+    )
+
+  def input_streams(self) -> tuple[Stream, ...]:
+    """Returns unique external dynamic input Streams in first-seen order."""
+    return tuple(
+        s
+        for s in self._streams.values()
+        if not s.static
+        and s.id not in self._producer
+        and s.id not in self._stream_aliases
     )
 
   def output_streams(self) -> tuple[Stream, ...]:

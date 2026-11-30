@@ -249,9 +249,9 @@ class KahnTest(absltest.TestCase):
 
   def test_ifthenelse(self):
     def inner():
-      cond = [True, False, True, False]
-      true_branch = [1, 2, 3, 4]
-      false_branch = [10, 20, 30, 40]
+      cond = Stream([True, False, True, False])
+      true_branch = Stream([1, 2, 3, 4])
+      false_branch = Stream([10, 20, 30, 40])
       return ifthenelse(cond, true_branch, false_branch)
 
     self.assertEqual(
@@ -565,7 +565,7 @@ class KahnTest(absltest.TestCase):
 
       with match(outer_gate):
         with case(True):
-          when_in_case = downsampled + [100, 200, 300, 400]
+          when_in_case = downsampled + Stream([100, 200, 300, 400])
           when_in_case.name = 'when_in_case'
           with reset(outer_reset):
             counter(start=10, name='gated_counter')

@@ -38,6 +38,7 @@ from psyre.clock import (
 )
 from psyre.common import (
     Semantics,
+    UNSET,
     buffer,
     counter,
     current,
@@ -163,9 +164,11 @@ def counter_pervasive(
 
 
 def prefix_sum_pervasive(
-    data: Any, start: Any = 0, name: str = 'prefix_sum'
+    data: Any, start: Any = UNSET, name: str = 'prefix_sum'
 ) -> Stream:
-  """Derived resettable running sum of data starting from start."""
+  """Derived resettable running sum of data, optionally seeded by start."""
+  if start is UNSET:
+    return scan_pervasive(data, operator.add, name=name)
   acc = fby(start, lambda: tmp, name=f'{name}_acc' if name else 'fby')
   tmp = acc + data
   tmp.name = name

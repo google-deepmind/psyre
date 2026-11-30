@@ -215,6 +215,7 @@ class Thunk(LazyThunk):
   __slots__ = ('_fn', '_desc', '_env', '_cache', '_resolving')
   __hash__ = None  # type: ignore[assignment]
   __array_priority__ = 1001
+  _psyre_allow_literal_stream: bool = True
 
   def __init__(
       self,
@@ -570,6 +571,13 @@ class EquationScope(dict):
       elif self._auto_name and isinstance(value, Stream):
         self.name_stream(key, value)
     super().__setitem__(key, value)
+
+  def __delitem__(self, key: str) -> None:
+    if key in self._forward_refs:
+      raise RuntimeError(
+          f'Forward-referenced equation {key!r} cannot be deleted.'
+      )
+    super().__delitem__(key)
 
 
 @dataclasses.dataclass

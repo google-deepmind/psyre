@@ -37,11 +37,14 @@ objects created only at execution time.
   distinct `name` as an alias in the active `Graph`.
 - **Lexical reset lowering**: When a **non-1-periodic** static `Stream` is
   freshly instantiated inside an active `with reset(r):` or `automaton`
-  `state(...)` scope (`reset_stack` non-empty), Stage 1 automatically converts
-  it into a dynamic stream driven by a stateful, resettable `static_stream` node
-  backed by a detached static source. 1-periodic constants remain node-free and
-  reset-invariant, and aliasing an existing outer stream via `Stream(outer)`
-  inside `reset(...)` does not reset it.
+  `state(...)` scope where at least one enclosing reset is not statically
+  constant `False`, Stage 1 automatically converts it into a dynamic stream
+  driven by a stateful, resettable `static_stream` node backed by a detached
+  static source. When every reset in `reset_stack` is constant `False` (e.g.,
+  `with reset(False):`), static polymorphism is preserved (`reset e every false
+  == e`). 1-periodic constants remain node-free and reset-invariant, and
+  aliasing an existing outer stream via `Stream(outer)` inside `reset(...)`
+  does not reset it.
 
 ### Pointwise Operators, Indexing & Safety Guards
 
@@ -56,7 +59,9 @@ objects created only at execution time.
 - Arithmetic (`+`, `-`, `*`, `@`, `/`, `//`, `%`, `**`, `<<`, `>>` and reflected
   variants), bitwise (`&`, `|`, `^` and reflected), comparisons (`<`, `<=`,
   `==`, `!=`, `>`, `>=`), unary (`+`, `-`, `abs`, `~`), and `max`, `min`, `sum`
-  are all `@psyre_comb(pure=True)` operators:
+  are all `@psyre_comb(pure=True)` operators (with `static_literals=True` by
+  default, matching NEP-13/18, `psyre.numpy.lift`, and `psyre.jax.lift`; wrap
+  sequences explicitly with `Stream([...])` to build a temporal waveform):
   - `__invert__` (`~x`) evaluates `not x` on Python `bool` payloads (avoiding
     Python's `~True == -2` integer quirk) and bitwise `~x` otherwise.
   - `Stream.sum(self, *rest)` folds left with `operator.add` starting from
@@ -105,10 +110,10 @@ _seq_base + len(seq)`):
     immediately without appending to `seq`.
   - *Single monotonic `StreamPort` reader*: `StreamPort.try_pull_ready()`,
     `pull()`, and `skip()` evict inline on every read.
-  - *Multi-reader or `post` readers*: `post` registers `(in_port, out_port)`
-    tuples whose watermark `min(in_port.index, out_port.index)` protects reset
-    rewinds (`i_stream.index = o_stream.index`); `push()` runs strided sweeps
-    every `min(max(8, 2 * num_readers), 64)` ticks.
+  - *Multi-reader streams*: `push()` runs strided watermark sweeps every
+    `min(max(8, 2 * num_readers), 64)` ticks across registered `StreamPort`
+    readers (all readers—including `post`, which primes once monotonically—only
+    advance forward).
 - **Cursor discipline (`StreamPort`)**:
   - `skip()` advances `index` unconditionally (used for discarded active ticks).
   - `skip_absent()` advances `index` **only on dynamic streams**, leaving static
@@ -147,6 +152,10 @@ class Stream:
   - `Stream.once(k: int, *, name: str = '') -> Stream`: `O(1)` symbolic boolean
     impulse stream (`True` at active tick `k >= 0`, `False` elsewhere; becomes a
     resettable `static_stream` node inside `with reset(...)`).
+  - `Stream.on_base(value: Any, *, name: str = '') -> Stream`: Anchors a static
+    sequence or literal onto `BASE_CLOCK` (`.`) via `when(Stream(True), ...)`
+    so `match` and `automaton` arms sample global base ticks instead of pausing
+    the static cursor on inactive ticks.
   - `Stream.random(**kwargs: Any) -> Stream`: Delegates to
     [`psyre.math.random_stream`](math.md#random_stream).
 - **Properties**: `prefix`, `period`, `pushed_count`, `is_one_periodic`,

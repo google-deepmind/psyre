@@ -58,14 +58,20 @@ class Cnn(cnn_mnist.Cnn):
   islands: tuple[srjax.JitIslandInfo, ...] = dataclasses.field(
       default=(), init=False, repr=False
   )
+  _predict_jit: Any = dataclasses.field(default=None, init=False, repr=False)
+  _eval_jit: Any = dataclasses.field(default=None, init=False, repr=False)
 
   def predict(self, x: Any) -> Any:
     """Returns XLA-compiled softmax probabilities (array or `Stream`)."""
-    return srjax.jit(self._probs, name='cnn_predict')(self._require_params(), x)
+    if self._predict_jit is None:
+      self._predict_jit = srjax.jit(self._probs, name='cnn_predict')
+    return self._predict_jit(self._require_params(), x)
 
   def evaluate(self, x: Any, y: Any) -> tuple[float, float]:
     """Evaluates `(cce, ce)` through `jax.jit` using `self.params`."""
-    cce, ce = srjax.jit(self.loss_and_error, name='cnn_eval')(
+    if self._eval_jit is None:
+      self._eval_jit = srjax.jit(self.loss_and_error, name='cnn_eval')
+    cce, ce = self._eval_jit(
         self._require_params(), jnp.asarray(x), jnp.asarray(y)
     )
     return float(cce), float(ce)

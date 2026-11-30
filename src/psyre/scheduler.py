@@ -74,7 +74,6 @@ def _is_standard_reader(node: Node) -> bool:
   return (
       is_builtin_primitive_step(node.op, step_func)
       or hasattr(step_func, '_psyre_inst_func')
-      or bool(getattr(step_func, '_psyre_is_sequ', False))
   )
 
 
@@ -326,7 +325,8 @@ class Scheduler:
         raise ClockError(
             'KAHN execution with subclocked resets, static streams, or '
             'current() inputs requires clock analysis '
-            '(pass clock_calculus=True or clocks=...).'
+            '(pass clock_calculus=True to Scheduler.run() or clocks=... to '
+            'Scheduler.run_graph()).'
         )
       exec_graph = self._graph
 
@@ -355,22 +355,16 @@ class Scheduler:
       in_ports = tuple(StreamPort(s) for s in node.inputs)
       rst_ports = tuple(StreamPort(s) for s in node.resets)
       is_std = _is_standard_reader(node)
-      is_post = node.is_primitive('post')
       cleanups: list[tuple[Stream, Any]] = []
-      for p_idx, in_port in enumerate(in_ports):
+      for in_port in in_ports:
         s = in_port.stream
         if s.static:
           continue
         if not is_std:
           retained_ids.add(s.id)
           continue
-        entry: Any = (
-            (in_port, o_port)
-            if (is_post and p_idx == 0 and rst_ports)
-            else in_port
-        )
-        readers_by_stream.setdefault(s.id, []).append(entry)
-        cleanups.append((s, entry))
+        readers_by_stream.setdefault(s.id, []).append(in_port)
+        cleanups.append((s, in_port))
       for r_port in rst_ports:
         rs = r_port.stream
         if rs.static:

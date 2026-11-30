@@ -23,7 +23,7 @@ under Kahn Process Network semantics (`Halbwachs et al.`, *Proc. IEEE* 1991;
 2023, arXiv:2311.16977).
 """
 
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 import contextlib
 import dataclasses
 from typing import Any
@@ -52,6 +52,7 @@ from psyre.common import (
     fby,
     ifthenelse,
     is_stateful_step_func,
+    is_thunk,
     merge,
     prefix_stack,
     push_reset,
@@ -61,8 +62,8 @@ from psyre.common import (
 )
 from psyre.graph import Graph, Node
 from psyre.optimization import optimize_graph
-from psyre.payload import is_array_object
-from psyre.static_stream import static_stream
+from psyre.payload import BUILTIN_SCALAR_TYPES, is_array_object
+from psyre.static_stream import StaticSequence, StaticWord, static_stream
 from psyre.stream import Stream, resolve_stream
 
 # pylint: enable=g-importing-member,g-multiple-import
@@ -107,10 +108,52 @@ def _dedup_mux_arms(
   return (inputs[0], *(arm for _, arm in unique_arms.values()))
 
 
+def _is_non_one_periodic_literal(val: Any) -> bool:
+  """Returns True when wrapping `val` via `Stream(val)` emits a stateful node."""
+  if isinstance(val, StaticSequence):
+    return not val.is_one_periodic
+  if isinstance(val, StaticWord):
+    return val.length > 1 and not val.uniform_value()[0]
+  if isinstance(val, list) and val:
+    try:
+      return not StaticSequence.from_value(val).is_one_periodic
+    except (TypeError, ValueError):
+      return True
+  return False
+
+
+def _may_materialize_state(val: Any, seen: set[int] | None = None) -> bool:
+  """Returns True when `val` embeds a deferred thunk or non-1-periodic literal."""
+  if is_thunk(val):
+    return True
+  if isinstance(val, Stream) or type(val) in BUILTIN_SCALAR_TYPES:
+    return False
+  if _is_non_one_periodic_literal(val):
+    return True
+  if isinstance(val, slice):
+    items: Iterable[Any] = (val.start, val.stop, val.step)
+  elif isinstance(val, (tuple, list)):
+    items = val
+  elif isinstance(val, Mapping):
+    items = val.values()
+  else:
+    return False
+  active = set() if seen is None else seen
+  obj_id = id(val)
+  if obj_id in active:
+    return False
+  active.add(obj_id)
+  try:
+    return any(_may_materialize_state(item, active) for item in items)
+  finally:
+    active.discard(obj_id)
+
+
 class GraphBuilder:
   """Stage-1 builder constructing and finalizing a Psyre dataflow Graph."""
 
   on_finalize: Callable[['GraphBuilder'], None] | None = None
+  resolve_stream = staticmethod(resolve_stream)
 
   def __init__(
       self,
@@ -222,6 +265,28 @@ class GraphBuilder:
     """Returns True when stream is statically guaranteed to emit booleans."""
     return self._graph.is_bool_stream(stream, args_fn=self._node_args)
 
+  def arm_is_stateless(
+      self,
+      arm_scope: ArmScope,
+      *,
+      extra_values: Iterable[Any] = (),
+  ) -> bool:
+    """Returns True when `arm_scope` has no stateful nodes, thunks, or sequences."""
+    if any(_may_materialize_state(val) for val in extra_values):
+      return False
+    for node in self._graph.nodes:
+      if arm_scope not in node.arms:
+        continue
+      if node.is_stateful:
+        return False
+      pending = self._pending.get(node.id)
+      if pending is None:
+        continue
+      raw_args, _ = pending
+      if any(_may_materialize_state(arg) for arg in raw_args):
+        return False
+    return True
+
   @contextlib.contextmanager
   def _enter_thunk(
       self,
@@ -319,14 +384,52 @@ def requires_clock_analysis(graph: Graph) -> bool:
   if graph.is_resets_lowered_for(Semantics.KAHN):
     return False
   has_subclocks = any(
-      n.is_primitive('when', 'whennot', 'buffer') or n.arms
+      n.is_primitive('when', 'whennot', 'buffer', 'merge') or n.arms
       for n in graph.nodes
   )
   if not has_subclocks:
     return False
 
-  subclocked_streams: set[int] = set()
-  subclocked_nodes: set[int] = set()
+  backward_subclocked: set[int] = set()
+  for node in graph.nodes:
+    if node.is_primitive('merge') and len(node.inputs) >= 2:
+      lookup = node.kwargs.get('lookup')
+      for idx, arm_s in enumerate(node.inputs[1:]):
+        if graph.is_polymorphic_static(arm_s):
+          continue
+        arm_sel = lookup.arm_selector(idx) if lookup is not None else None
+        if not graph.is_always_active_when(node.inputs[0], arm_sel):
+          backward_subclocked.add(arm_s.id)
+    elif node.is_primitive('buffer') and len(node.inputs) >= 2:
+      in_s = node.inputs[0]
+      if not graph.is_polymorphic_static(in_s) and not graph.const_bool(
+          node.inputs[1]
+      ):
+        backward_subclocked.add(in_s.id)
+
+  bwd_changed = bool(backward_subclocked)
+  while bwd_changed:
+    bwd_changed = False
+    for node in graph.nodes:
+      if (
+          node.output.id in backward_subclocked
+          and not node.is_primitive('when', 'whennot', 'buffer')
+      ):
+        for s in node.rate_inputs():
+          if (
+              not graph.is_polymorphic_static(s)
+              and s.id not in backward_subclocked
+          ):
+            backward_subclocked.add(s.id)
+            bwd_changed = True
+
+  subclocked_streams: set[int] = set(backward_subclocked)
+  subclocked_nodes: set[int] = {
+      n.id
+      for n in graph.nodes
+      if n.output.id in backward_subclocked
+      and not n.is_primitive('when', 'whennot', 'buffer')
+  }
   changed = True
   while changed:
     changed = False

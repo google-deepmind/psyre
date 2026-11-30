@@ -34,8 +34,13 @@ except ImportError as err:  # pragma: no cover
 
 # pylint: disable=g-importing-member,g-multiple-import
 from psyre.common import (
+    active_builder,
+    callable_name,
     emit_comb_node,
+    is_pure_step_func,
+    is_stateful_step_func,
     make_comb_step_func,
+    resolve_wrapper_purity,
     unwrap_inst_func,
     validate_positive_int,
 )
@@ -64,6 +69,7 @@ PRIMITIVE_ATTR = '_psyre_jax_primitive'
 PRIMITIVE_TYPE: type[Any] = type(_jax_lax.add_p)
 
 _COERCION_NAMES = ('array', 'asarray', 'asanyarray')
+NON_TRACED_STREAM_OPS = frozenset({'__getitem__', 'max', 'min'})
 _REJECTED_IMPURE_NAMES = frozenset({
     'breakpoint',
     'callback',
@@ -96,6 +102,71 @@ _JAX_IMPURE_IDS = _collect_ids((
     (getattr(jax, 'experimental', None), ('io_callback',)),
     (_jax_lax, ('infeed', 'infeed_p', 'outfeed', 'outfeed_p')),
 ))
+
+
+def is_impure_jax_op(raw_fn: Callable[..., Any]) -> bool:
+  """Returns True when `raw_fn` is a known impure/IO JAX operation."""
+  return id(raw_fn) in _JAX_IMPURE_IDS or (
+      is_from_package(raw_fn, 'jax')
+      and getattr(raw_fn, '__name__', '') in _REJECTED_IMPURE_NAMES
+  )
+
+
+def isolate_stage1(fn: Callable[..., Any]) -> Callable[..., Any]:
+  """Prevents a pure JAX callable from emitting into an active Stage-1 graph."""
+
+  @functools.wraps(fn)
+  def _guarded(*args: Any, **kwargs: Any) -> Any:
+    if active_builder.get() is None:
+      return fn(*args, **kwargs)
+    tok = active_builder.set(None)
+    try:
+      return fn(*args, **kwargs)
+    finally:
+      active_builder.reset(tok)
+
+  return _guarded
+
+
+def unwrap_jax_fn(
+    fn: Callable[..., Any], *, label: str, require_pure: bool
+) -> tuple[Callable[..., Any], bool]:
+  """Validates `fn` is stateless (and pure if required) and unwraps it."""
+  if not is_callable_target(fn):
+    raise TypeError(f'psyre.jax.{label} expects a callable, got {type(fn)}.')
+  step_fn = getattr(fn, '_psyre_step_func', None)
+  if is_stateful_step_func(fn) or (
+      step_fn is not None and is_stateful_step_func(step_fn)
+  ):
+    raise TypeError(
+        f'psyre.jax.{label} only transforms instantaneous pure JAX functions, '
+        'not stateful Psyre nodes.'
+    )
+  is_pure = not (
+      (step_fn is not None and not is_pure_step_func(step_fn))
+      or (hasattr(fn, '_psyre_pure') and not is_pure_step_func(fn))
+  )
+  raw_fn = unwrap_inst_func(fn)
+  if (
+      getattr(fn, '_psyre_host_numpy', False)
+      or is_from_package(raw_fn, 'numpy')
+      or getattr(raw_fn, '_psyre_host_numpy', False)
+  ):
+    raise TypeError(
+        f'psyre.jax.{label} only transforms pure JAX functions, not host NumPy '
+        'callables.'
+    )
+  if require_pure and not is_pure:
+    raise TypeError(
+        f'psyre.jax.{label} requires a pure instantaneous JAX function.'
+    )
+  if is_impure_jax_op(raw_fn):
+    op_name = callable_name(raw_fn, 'jax_op')
+    raise TypeError(
+        f'Impure/IO JAX operation {op_name!r} is not supported on pure '
+        'Psyre streams.'
+    )
+  return raw_fn, is_pure
 
 
 def read_wrapper_nout_spec(fn: Any) -> NoutSpec | None:
@@ -222,7 +293,7 @@ def emit_jax_comb_node(
 def lift(
     fn: Callable[..., Any],
     *,
-    pure: bool = True,
+    pure: bool | None = None,
     nout: int | None = None,
     static_argnums: int | Iterable[int] = (),
     static_argnames: str | Iterable[str] = (),
@@ -230,15 +301,18 @@ def lift(
     primitive: Any = None,
     name: str = '',
 ) -> Callable[..., Any]:
-  """Lifts a pure JAX/Python callable onto Psyre `Stream`s.
+  """Lifts a JAX/Python callable onto Psyre `Stream`s.
 
   When invoked with *no* dynamic `Stream` or Stage-1 thunk arguments, executes
   `fn` eagerly and returns the raw JAX value/array so constants stay
   clock-polymorphic across `match`/`automaton` scopes.
 
   Args:
-    fn: Pure JAX/lax callable or `@psyre_comb` wrapper.
-    pure: Purity flag for `optimize_graph` CSE (default `True`).
+    fn: JAX/lax callable, `@psyre_comb` wrapper, or user callable.
+    pure: Optional purity flag for `optimize_graph` CSE. Defaults to `None`,
+      which inherits purity from already-lifted wrappers, returns `True` for
+      non-IO `jax.*` callables, and returns `False` for unknown user callables
+      (matching `psyre.numpy.lift`).
     nout: Optional positive output arity unpacking a tuple output stream into
       an `nout`-tuple of projected `Stream`s.
     static_argnums: Zero-based positional indices kept verbatim as static args.
@@ -273,7 +347,7 @@ def lift(
 def lift_with_nout_spec(
     fn: Callable[..., Any],
     *,
-    pure: bool = True,
+    pure: bool | None = None,
     nout_spec: NoutSpec | None = None,
     static_argnums: int | Iterable[int] = (),
     static_argnames: str | Iterable[str] = (),
@@ -303,11 +377,12 @@ def lift_with_nout_spec(
   op_name = name or getattr(raw_fn, '__name__', 'jax_op')
   is_coercion = id(raw_fn) in _JNP_COERCION_IDS
   is_jax_fn = is_from_package(raw_fn, 'jax')
-  is_impure_op = id(raw_fn) in _JAX_IMPURE_IDS or (
-      is_jax_fn and getattr(raw_fn, '__name__', '') in _REJECTED_IMPURE_NAMES
+  is_impure_op = is_impure_jax_op(raw_fn)
+  is_pure = resolve_wrapper_purity(
+      fn, pure, default=is_jax_fn and not is_impure_op
   )
   step_func = make_jax_step_func(
-      raw_fn, name=op_name, pure=bool(pure), primitive=primitive
+      raw_fn, name=op_name, pure=is_pure, primitive=primitive
   )
 
   @functools.wraps(raw_fn)
@@ -345,7 +420,7 @@ def lift_with_nout_spec(
       wrapper,
       inst_func=raw_fn,
       step_func=step_func,
-      pure=bool(pure),
+      pure=is_pure,
       primitive=primitive,
       static_argnums=argnums,
       static_argnames=argnames,
@@ -437,6 +512,7 @@ to_jax = _make_converter(
     make_jax_step_func,
     'Explicitly converts a `Stream` (or eager value) to `jax.Array`.',
 )
+setattr(to_jax, BACKEND_ATTR, True)
 
 # Intentionally emits plain (non-JAX-tagged) `make_comb_step_func` so host
 # NumPy outputs terminate `jax.jit` compilation islands cleanly.
@@ -447,6 +523,7 @@ to_numpy = _make_converter(
     'Explicitly converts a `Stream` (or eager `jax.Array`) to host '
     '`np.ndarray`.',
 )
+setattr(to_numpy, '_psyre_host_numpy', True)
 
 
 def register_jax_pytree(node_type: type[Any]) -> type[Any]:

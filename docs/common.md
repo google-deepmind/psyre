@@ -2,7 +2,7 @@
 
 Shared runtime infrastructure bridging Stage-1 graph elaboration and Stage-2
 execution: sentinels, semantics enum, tag/selector algebra, Stage-1 scope
-stacks, node decorators, `RingBuffer`, structural step equivalence, and the 14
+stacks, node decorators, `RingBuffer`, structural step equivalence, and the 21
 core primitive dispatchers.
 
 ## Overview & Role
@@ -42,10 +42,11 @@ them with identity (`is Absent` / `is Bottom`).
 - Using `Bottom` for empty/drained slots allows `None` to be buffered safely and
   distinguishes full (`slots[pull_idx] is not Bottom`) from empty
   (`slots[push_idx] is Bottom`) in `O(1)` time without a length counter.
-- `pull(val)` rejects `Absent`/`Bottom` (`TypeError`) and raises `BufferError`
-  on overflow without mutating indices or slots.
-- `push()` raises `BufferError` on underflow without advancing `push_idx`, and
-  resets each popped slot back to `Bottom`.
+- `enqueue(val)` (aliased as `pull(val)`) rejects `Absent`/`Bottom`
+  (`TypeError`) and raises `BufferError` on overflow without mutating indices
+  or slots.
+- `dequeue()` (aliased as `push()`) raises `BufferError` on underflow without
+  advancing `push_idx`, and resets each popped slot back to `Bottom`.
 
 ### Type-Disambiguated Tag & Selector Algebra
 
@@ -95,7 +96,7 @@ enforcing first-order streams and preventing double-thunk escape bugs.
   low-level coroutine or async-generator primitive. Explicit `stateful=True` is
   used for factories like `fby`/`pre` that return an async generator without
   being `async def` generator functions themselves.
-- `@psyre_comb(..., pure=False, nout=None, static_argnums=(), static_argnames=(), static_literals=False)`:
+- `@psyre_comb(..., pure=False, nout=None, static_argnums=(), static_argnames=(), static_literals=True)`:
   lifts a stateless Python function into a Stage-1 node. Defaults to
   `pure=False` (safe for impure functions like `random_stream`); pure operators
   opt into CSE with `pure=True`. Arities 0, 1, and 2 on flat inputs take an
@@ -111,7 +112,7 @@ enforcing first-order streams and preventing double-thunk escape bugs.
   leaves inside `kwargs` (`TypeError`, since `send()` only carries positional
   values).
 - **Step-function identity (`same_step_func`)**: Rather than matching nodes by
-  string `node.op` names (which fails when user functions collide with builtin
+  string `node.op` names (which fails when user functions collide with built-in
   names) or caching closure factories with `lru_cache`, `same_step_func(a, b)`
   compares `make_comb_step_func` closures structurally: identical code object,
   equivalent `_psyre_inst_func` (including bound Python methods and bound C
@@ -175,14 +176,16 @@ enforcing first-order streams and preventing double-thunk escape bugs.
 
 ### Runtime Execution & Decorators
 
-- `class RingBuffer(size: int = 1)` with `pull(val)` and `push() -> Any`.
+- `class RingBuffer(size: int = 1)` with `enqueue(val)` and `dequeue() -> Any`
+  (plus backwards-compatible aliases `pull = enqueue` and `push = dequeue`).
 - `async def pull(stream: StreamPort) -> Any`,
   `async def pull_all(*args: StreamPort) -> tuple[Any, ...]`.
 - Decorators *(re-exported from `psyre`)*:
   - `psyre_loop(step_func=None, *, prepare=None, stateful=False)`
-  - `psyre_comb(func=None, *, prepare=None, pure=False, nout=None, static_argnums=(), static_argnames=(), static_literals=False)`
-  - `psyre_sequ(inst_func=None, *, prepare=None, nout=None, static_argnums=(), static_argnames=(), static_literals=False)`
-  - `psyre_node(name: str)`
+  - `psyre_comb(func=None, *, prepare=None, pure=False, nout=None, static_argnums=(), static_argnames=(), static_literals=True)`
+  - `psyre_sequ(inst_func=None, *, prepare=None, nout=None, static_argnums=(), static_argnames=(), static_literals=True)`
+  - `psyre_node(name: str | None = None)` (also usable bare as `@psyre_node`,
+    defaulting the prefix to `fn.__name__`)
 - Step-function helpers & predicates: `make_comb_step_func`, `same_step_func`,
   `emit_comb_node`, `is_pure_step_func` *(re-exported)*,
   `is_builtin_scalar_step_func`, `mark_builtin_scalar_op`,
@@ -191,12 +194,14 @@ enforcing first-order streams and preventing double-thunk escape bugs.
 
 ### Primitive Dispatchers (Re-Exported from `psyre`)
 
-All 14 built-in stream combinators dispatch dynamically to the active
-`GraphBuilder`'s registered `Semantics` implementation (`sync_primitives` or
-`kahn_primitives`):
+All 21 built-in stream combinators expose attached `inspect.Signature` objects
+matching their Stage-1 keyword parameter names and dispatch dynamically to the
+active `GraphBuilder`'s registered `Semantics` implementation (`sync_primitives`
+or `kahn_primitives`):
 
-`buffer`, `counter`, `current`, `fby`, `ifthenelse`, `merge`, `morph`, `post`,
-`pre`, `prefix_sum`, `scan`, `switch`, `when`, `whennot`.
+`buffer`, `counter`, `current`, `fby`, `ifthenelse`, `is_`, `is_not`, `merge`,
+`morph`, `pack_stream`, `post`, `pre`, `prefix_sum`, `scan`, `switch`,
+`to_bool`, `to_float`, `to_int`, `unpack_stream`, `when`, `whennot`.
 
 ## See Also
 

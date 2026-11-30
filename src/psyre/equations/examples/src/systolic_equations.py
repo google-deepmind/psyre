@@ -15,20 +15,13 @@
 
 Note: Everything under `psyre/equations/` is experimental; APIs and internals
 may change without notice. Replicates `examples/src/systolic.py` without
-explicit `lambda:` thunks in `systolic_pe`, relying on `with psyre_equations`
-and automatic stream naming while reusing the thunk-free array helpers from
-`examples/src/systolic.py` (see Kung & Leiserson, 1979; Kung, 1982; Colaço,
-Pagano & Pouzet, EMSOFT '05).
+explicit `lambda:` thunks in `systolic_pe`, reusing the decoupled hardware
+wrapper and clock-synchronized software layer from `examples/src/systolic.py`.
 """
 
 from collections.abc import Sequence
 
 # pylint: disable=g-import-not-at-top,g-importing-member,g-multiple-import
-from psyre.automaton import (
-    automaton,
-    state,
-    until,
-)
 from psyre.common import (
     fby,
     ifthenelse,
@@ -43,27 +36,26 @@ try:
   from examples.src.systolic import (
       ARRAY_SIZE,
       DRAIN_CYCLES,
-      GlobalControl,
+      DrainOutputs,
+      HardwareControl,
+      JobSourceOutputs,
+      MatmulJob,
       Matrix,
+      MatrixTuple,
       PEOutputs,
-      PEState,
-      StreamGrid,
+      SoftwareFeedOutputs,
       StreamRow,
+      SystemOutputs,
       SystolicMode,
       SystolicOutputs,
-      build_os_schedule,
-      build_ws_schedule,
       delay_padded,
-      deskew_streams,
-      extract_matrices,
-      extract_os_pe_matrices,
-      fp32_add,
-      fp32_mul,
-      reference_matmul_bf16_fp32,
-      skew_streams,
-      systolic_control,
-      to_bf16,
-      to_fp32,
+      deskew,
+      reference_matmul,
+      skew,
+      software_controller,
+      software_drain_and_verify,
+      software_job_source,
+      workload_horizon,
   )
 except ModuleNotFoundError as _err:
   if _err.name and (
@@ -77,33 +69,32 @@ except ModuleNotFoundError as _err:
 
 # pylint: enable=g-import-not-at-top,g-importing-member,g-multiple-import
 
-# Re-export shared constants, types, schedules, helpers, and trace extractors.
 __all__ = (
     'ARRAY_SIZE',
     'DRAIN_CYCLES',
-    'GlobalControl',
+    'DrainOutputs',
+    'HardwareControl',
+    'JobSourceOutputs',
+    'MatmulJob',
     'Matrix',
+    'MatrixTuple',
     'PEOutputs',
-    'PEState',
-    'StreamGrid',
+    'SoftwareFeedOutputs',
     'StreamRow',
+    'SystemOutputs',
     'SystolicMode',
     'SystolicOutputs',
-    'build_os_schedule',
-    'build_ws_schedule',
     'delay_padded',
-    'deskew_streams',
-    'extract_matrices',
-    'extract_os_pe_matrices',
-    'fp32_add',
-    'fp32_mul',
-    'reference_matmul_bf16_fp32',
-    'skew_streams',
+    'deskew',
+    'reference_matmul',
+    'skew',
+    'software_controller',
+    'software_drain_and_verify',
+    'software_job_source',
     'systolic_array',
-    'systolic_control',
     'systolic_pe',
-    'to_bf16',
-    'to_fp32',
+    'systolic_system',
+    'workload_horizon',
 )
 
 
@@ -115,86 +106,76 @@ def systolic_pe(
     mode: Stream | None = None,
     load_weights: Stream | None = None,
     datapath_reset: Stream | None = None,
-    accumulate: Stream | None = None,
     wave_west: Stream | None = None,
     wave_north: Stream | None = None,
+    ps_in: Stream | None = None,
+    valid_in: Stream | None = None,
     is_top_row: bool = False,
 ) -> PEOutputs:
-  """Instantiates one Processing Element (PE) with a 1-register local FSM."""
+  """Instantiates one 4-register PE (`row_reg`, `col_reg`, `acc_reg`, `phase_reg`)."""
   mode_s = Stream(SystolicMode.WEIGHT_STATIONARY) if mode is None else mode
   load_s = Stream(False) if load_weights is None else load_weights
   dp_rst_s = Stream(False) if datapath_reset is None else datapath_reset
-  acc_s = Stream(True) if accumulate is None else accumulate
   ww_s = Stream(True) if wave_west is None else wave_west
   wn_s = Stream(True) if wave_north is None else wave_north
   with psyre_equations() as eq:
 
     class _:
-      """PE local FSM and MAC datapath equations."""
+      """PE local phase counter and MAC datapath equations."""
+
       is_ws = mode_s == SystolicMode.WEIGHT_STATIONARY
-      is_os = ~is_ws
-      is_ws_compute = is_ws & ~load_s
       wave_in = ww_s & wn_s
-      ws_active = wave_in & is_ws_compute
-      os_start = wave_in & is_os
+      ws_active = ifthenelse(load_s, False, wave_in)
 
       with reset(dp_rst_s):
-        with automaton(init=PEState.IDLE, name='pe_ctrl') as ctrl:
-          with state(PEState.IDLE) as s:
-            until(ws_active, PEState.WS_ACTIVE, reset=False)
-            until(os_start, PEState.OS_ACC1, reset=False)
-            ctrl.state = s
-            ctrl.os_acc = False
-          with state(PEState.WS_ACTIVE) as s:
-            ctrl.state = s
-            ctrl.os_acc = False
-          with state(PEState.OS_INIT) as s:
-            until(True, PEState.OS_ACC1, reset=False)
-            ctrl.state = s
-            ctrl.os_acc = False
-          with state(PEState.OS_ACC1) as s:
-            until(True, PEState.OS_ACC2, reset=False)
-            ctrl.state = s
-            ctrl.os_acc = True
-          with state(PEState.OS_ACC2) as s:
-            until(True, PEState.OS_ACC3, reset=False)
-            ctrl.state = s
-            ctrl.os_acc = True
-          with state(PEState.OS_ACC3) as s:
-            until(True, PEState.OS_INIT, reset=False)
-            ctrl.state = s
-            ctrl.os_acc = True
-
-      wave_out = ctrl.state != PEState.IDLE
-      can_accumulate = ifthenelse(is_ws, Stream(not is_top_row), ctrl.os_acc)
-      pe_accumulate = can_accumulate & acc_s
-      pe_valid = ifthenelse(is_ws, ws_active, ctrl.state == PEState.OS_ACC3)
-
-      with reset(dp_rst_s & is_os):
         # pylint: disable-next=undefined-variable,used-before-assignment
-        acc_reg = fby(0.0, acc_curr)  # pyrefly: ignore[unknown-name]
+        phase_reg = fby(0, next_phase)  # pyrefly: ignore[unknown-name]
+        wave_out = phase_reg != 0
+        os_start_next = ifthenelse(wave_in, ARRAY_SIZE - 1, 0)
+        os_next = ifthenelse(wave_out, phase_reg - 1, os_start_next)
+        ws_next = ifthenelse(ws_active, 1, 0)
+        next_phase = ifthenelse(is_ws, ws_next, os_next)
+
+      pe_valid = ifthenelse(is_ws, ws_active, phase_reg == 1)
+
+      # pylint: disable-next=undefined-variable,used-before-assignment
+      acc_reg = fby(0.0, acc_curr)  # pyrefly: ignore[unknown-name]
 
       with reset(dp_rst_s):
         row_reg = fby(0.0, row_in)
-        rhs_mux = ifthenelse(is_ws, acc_reg, col_in)
-        # True IEEE-754 fp32 MAC rounding matching `reference_matmul_bf16_fp32`.
-        prod = fp32_mul(row_in, rhs_mux)
-        base_mux = ifthenelse(is_ws, col_in, acc_reg)
-        acc_sum = fp32_add(base_mux, prod)
-        acc_mux = ifthenelse(pe_accumulate, acc_sum, prod)
-        ws_acc_mux = ifthenelse(load_s, col_in, acc_reg)
-        ws_col_mux = ifthenelse(load_s, col_in, acc_mux)
-        acc_curr = ifthenelse(is_ws, ws_acc_mux, acc_mux, name='mode_acc_mux')
-        mode_col_mux = ifthenelse(is_ws, ws_col_mux, col_in)
-        col_reg = fby(0.0, mode_col_mux)
+        prod = row_in * ifthenelse(is_ws, acc_reg, col_in)
+        os_base = ifthenelse(wave_out, acc_reg, 0.0)
+        base = ifthenelse(is_ws, 0.0 if is_top_row else col_in, os_base)
+        mac_out = base + prod
+        acc_curr = ifthenelse(
+            is_ws,
+            ifthenelse(load_s, col_in, acc_reg),
+            mac_out,
+            name='mode_acc_mux',
+        )
+        col_reg = fby(
+            0.0,
+            ifthenelse(is_ws, ifthenelse(load_s, col_in, mac_out), col_in),
+        )
+
+      ps_out = (
+          mac_out
+          if ps_in is None
+          else ifthenelse(pe_valid, mac_out, ps_in, name='ps_mux')
+      )
+      out_valid = (
+          pe_valid
+          if valid_in is None
+          else ifthenelse(is_ws, pe_valid, pe_valid | valid_in)
+      )
 
       __output__ = PEOutputs(
           row_out=row_reg,
           col_out=col_reg,
-          ps_out=acc_mux,
+          ps_out=ps_out,
           acc=acc_curr,
-          state=ctrl.state,
-          valid=pe_valid,
+          phase=phase_reg,
+          valid=out_valid,
           wave_out=wave_out,
       )
 
@@ -205,20 +186,33 @@ def systolic_array(
     row_inputs: Sequence[Stream],
     col_inputs: Sequence[Stream],
     *,
-    initial_mode: SystolicMode = SystolicMode.WEIGHT_STATIONARY,
-    switch_mode: Stream | None = None,
-    reload_weights: Stream | None = None,
-    accumulate: Stream | None = None,
+    mode: Stream | None = None,
+    load_weights: Stream | None = None,
+    datapath_reset: Stream | None = None,
+    valid_inputs: Sequence[Stream] | Stream | None = None,
     reset_stream: Stream | None = None,
 ) -> SystolicOutputs:
-  """Builds the 4x4 systolic array using the `psyre_equations` `systolic_pe`."""
+  """Builds the 4x4 hardware systolic array using `psyre_equations` PEs."""
   return _systolic.systolic_array(
       row_inputs,
       col_inputs,
-      initial_mode=initial_mode,
-      switch_mode=switch_mode,
-      reload_weights=reload_weights,
-      accumulate=accumulate,
+      mode=mode,
+      load_weights=load_weights,
+      datapath_reset=datapath_reset,
+      valid_inputs=valid_inputs,
+      reset_stream=reset_stream,
+      pe_fn=systolic_pe,
+  )
+
+
+def systolic_system(
+    jobs: Sequence[MatmulJob],
+    *,
+    reset_stream: Stream | None = None,
+) -> SystemOutputs:
+  """Builds the clock-synchronized SW + HW system with `psyre_equations` PEs."""
+  return _systolic.systolic_system(
+      jobs,
       reset_stream=reset_stream,
       pe_fn=systolic_pe,
   )

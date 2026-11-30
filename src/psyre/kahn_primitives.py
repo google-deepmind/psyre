@@ -34,18 +34,27 @@ from psyre.common import (
     pull_all,
     register_primitives,
 )
-# Re-export primitives shared with synchronous semantics: `KAHN` streams never
-# emit `Absent`, so every `is Absent` check in these `sync_primitives` kernels
-# is a never-taken pointer-identity compare. Under `KAHN`, `lower_resets` lifts
-# any strictly slower `current` data input via nested `merge` + presence gating
-# before Stage-2 execution.
+from psyre.common_primitives import (
+    ifthenelse,
+    is_,
+    is_not,
+    pack_stream,
+    to_bool,
+    to_float,
+    to_int,
+    unpack_stream,
+)
+# Re-export stateful/switch kernels shared with synchronous semantics: `KAHN`
+# streams never emit `Absent`, so every `is Absent` check in these
+# `sync_primitives` kernels is a never-taken pointer-identity compare. Under
+# `KAHN`, `lower_resets` lifts any strictly slower `current` data input via
+# nested `merge` + presence gating before Stage-2 execution.
 from psyre.sync_primitives import (
     counter,
     current,
     fby,
     fby_step,
     fby_step_1,
-    ifthenelse,
     morph,
     post,
     pre,
@@ -64,13 +73,20 @@ __all__ = (
     'fby_step',
     'fby_step_1',
     'ifthenelse',
+    'is_',
+    'is_not',
     'merge',
     'morph',
+    'pack_stream',
     'post',
     'pre',
     'prefix_sum',
     'scan',
     'switch',
+    'to_bool',
+    'to_float',
+    'to_int',
+    'unpack_stream',
     'when',
     'whennot',
 )
@@ -112,9 +128,9 @@ async def buffer(o_stream, i_stream, i_p_stream, o_p_stream, *, size=1):
       buf = RingBuffer(size)
     pull_p, push_p = await pull_all(i_p_stream, o_p_stream)
     if pull_p:
-      buf.pull(await pull(i_stream))
+      buf.enqueue(await pull(i_stream))
     if push_p:
-      o_stream.push(buf.push())
+      o_stream.push(buf.dequeue())
 
 
 register_primitives(Semantics.KAHN, sys.modules[__name__])

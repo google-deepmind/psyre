@@ -31,6 +31,7 @@ from collections.abc import (
     Iterable,
     Iterator,
     Mapping,
+    Sequence,
 )
 import contextlib
 import contextvars
@@ -48,12 +49,14 @@ from typing import Any, Protocol
 from psyre.payload import (
     CALL_PLAN_KWARG,
     PlanNode,
+    compile_pytree_spec,
     is_array_object,
     is_callable_target,
     is_int_ge,
     is_lazy_thunk_obj,
     is_numpy_bool,
     is_numpy_bool_array_scalar,
+    is_stream_obj,
     is_zero_arg_function,
     normalize_static_argnames,
     normalize_static_argnums,
@@ -96,6 +99,16 @@ class _Sentinel:
     # Always False (even for self): enforce `is Absent` / `is Bottom`.
     return False
 
+  def __copy__(self) -> '_Sentinel':
+    return self
+
+  def __deepcopy__(self, memo: dict[int, Any]) -> '_Sentinel':
+    del memo
+    return self
+
+  def __reduce__(self) -> str:
+    return self._name
+
   def __repr__(self) -> str:
     return self._name
 
@@ -122,6 +135,15 @@ def reject_sentinel(value: Any, *, label: str = 'Stream value') -> None:
     raise TypeError(f'{label} cannot contain Absent.')
   if value is Bottom:
     raise TypeError(f'{label} cannot contain Bottom.')
+
+
+def _reject_step_sentinel(
+    value: Any, kind: str, inst_func: Callable[..., Any]
+) -> None:
+  label = f'{kind} {callable_name(inst_func, "<callable>")}'
+  if value is Bottom:
+    raise TypeError(f'{label}: Bottom cannot be pushed onto a Stream.')
+  reject_sentinel(value, label=label)
 
 
 logger = logging.getLogger('psyre')
@@ -387,14 +409,14 @@ def when_selector_matches_const(
 
 
 def prepare_when(
-    c_stream: Any,
-    i_stream: Any,
+    c: Any,
+    i: Any,
     *,
     values: Any = UNSET,
     negated: bool = False,
     selector: WhenSelector | None = None,
 ) -> tuple[tuple[Any, ...], dict[str, Any]]:
-  """Validates when arguments and returns ((c_stream, i_stream), kwargs)."""
+  """Validates when arguments and returns ((c, i), kwargs)."""
   if selector is not None:
     if values is not UNSET or negated:
       raise ValueError(
@@ -406,14 +428,14 @@ def prepare_when(
           f'{type(selector).__name__}.'
       )
     if selector.is_boolean and not selector.negated:
-      return (c_stream, i_stream), {}
-    return (c_stream, i_stream), {'selector': selector}
+      return (c, i), {}
+    return (c, i), {'selector': selector}
   if values is UNSET:
     if negated:
-      return (c_stream, i_stream), {
+      return (c, i), {
           'selector': WhenSelector(is_boolean=True, negated=True)
       }
-    return (c_stream, i_stream), {}
+    return (c, i), {}
   if isinstance(values, (str, bytes, bytearray)) or not isinstance(
       values, Iterable
   ):
@@ -424,7 +446,7 @@ def prepare_when(
     reject_sentinel(tag, label='when selector value')
     reject_callable(tag, label='when selector value')
   tag_keys = frozenset(tag_key(v) for v in raw_tags)
-  return (c_stream, i_stream), {
+  return (c, i), {
       'selector': WhenSelector(
           is_boolean=False, values=tag_keys, negated=bool(negated)
       )
@@ -441,11 +463,17 @@ class MergeSelector:
   is_boolean: bool
   arms: Mapping[TagKey, int] = _EMPTY_TAG_MAP
   default_index: int | None = None
+  op_name: str = dataclasses.field(default='merge', compare=False)
 
   def __post_init__(self) -> None:
     if not isinstance(self.arms, types.MappingProxyType):
       frozen = types.MappingProxyType(dict(self.arms))
       object.__setattr__(self, 'arms', frozen)
+
+  def __hash__(self) -> int:
+    return hash(
+        (self.is_boolean, frozenset(self.arms.items()), self.default_index)
+    )
 
   def __call__(self, tag: Any) -> int:
     """Returns the zero-based arm stream index selected by tag."""
@@ -453,7 +481,9 @@ class MergeSelector:
       return 0 if tag else 1
     idx = self.arms.get(tag_key(tag), self.default_index)
     if idx is None:
-      raise KeyError(f'Unhandled merge selector value: {format_tag(tag)}')
+      raise KeyError(
+          f'Unhandled {self.op_name} selector value: {format_tag(tag)}'
+      )
     return idx
 
   def arm_selector(self, arm_index: int) -> WhenSelector:
@@ -514,7 +544,9 @@ def _prepare_mux(
           f'Boolean {op_name}(c_stream, t_stream, f_stream) does not accept '
           'default=.'
       )
-    return (selector, *branches), {'lookup': MergeSelector(is_boolean=True)}
+    return (selector, *branches), {
+        'lookup': MergeSelector(is_boolean=True, op_name=op_name)
+    }
   if len(branches) != 1 or not isinstance(branches[0], Mapping):
     raise TypeError(
         f'{op_name} expects either (c_stream, t_stream, f_stream) or '
@@ -535,7 +567,7 @@ def _prepare_mux(
   if not arm_streams:
     raise ValueError(f'{op_name} requires at least one branch stream.')
   resolved_lookup = MergeSelector(
-      is_boolean=False, arms=arms, default_index=default_idx
+      is_boolean=False, arms=arms, default_index=default_idx, op_name=op_name
   )
   return (selector, *arm_streams), {'lookup': resolved_lookup}
 
@@ -544,72 +576,101 @@ prepare_merge = functools.partial(_prepare_mux, 'merge')
 prepare_switch = functools.partial(_prepare_mux, 'switch')
 
 
-def _make_iterated_prepare(
-    op_name: str, arity: int
-) -> Callable[..., tuple[tuple[Any, ...], dict[str, Any]]]:
-  """Builds a `prepare` helper validating positional args and iteration `n`."""
-  if arity == 1:
-
-    def prepare_unary(
-        i_stream: Any, n: int = 1
-    ) -> tuple[tuple[Any, ...], dict[str, Any]]:
-      return (i_stream,), {'n': prepare_iterated_n(n, op_name)}
-
-    return prepare_unary
-
-  def prepare_binary(
-      i_stream: Any, j_stream: Any, n: int = 1
-  ) -> tuple[tuple[Any, ...], dict[str, Any]]:
-    return (i_stream, j_stream), {'n': prepare_iterated_n(n, op_name)}
-
-  return prepare_binary
+def prepare_fby(
+    init: Any, x: Any, n: int = 1
+) -> tuple[tuple[Any, ...], dict[str, Any]]:
+  """Validates `fby` arguments and returns positional stream ports."""
+  return (init, x), {'n': prepare_iterated_n(n, 'fby')}
 
 
-prepare_fby = _make_iterated_prepare('fby', 2)
-prepare_pre = _make_iterated_prepare('pre', 1)
-prepare_morph = _make_iterated_prepare('morph', 2)
-prepare_post = _make_iterated_prepare('post', 1)
+def prepare_pre(
+    x: Any, n: int = 1
+) -> tuple[tuple[Any, ...], dict[str, Any]]:
+  """Validates `pre` arguments and returns positional stream ports."""
+  return (x,), {'n': prepare_iterated_n(n, 'pre')}
+
+
+def prepare_morph(
+    i: Any, j: Any, n: int = 1
+) -> tuple[tuple[Any, ...], dict[str, Any]]:
+  """Validates `morph` arguments and returns positional stream ports."""
+  return (i, j), {'n': prepare_iterated_n(n, 'morph')}
+
+
+def prepare_post(
+    i: Any, n: int = 1
+) -> tuple[tuple[Any, ...], dict[str, Any]]:
+  """Validates `post` arguments and returns positional stream ports."""
+  return (i,), {'n': prepare_iterated_n(n, 'post')}
 
 
 def prepare_buffer(
-    i_stream: Any,
-    i_p_stream: Any,
-    o_p_stream: Any,
+    i: Any,
+    pull_p: Any,
+    push_p: Any,
     size: int = 1,
 ) -> tuple[tuple[Any, ...], dict[str, Any]]:
   """Validates `buffer` arguments and returns positional stream ports."""
   if not is_int_ge(size, 1):
     raise ValueError(f'buffer size must be >= 1, got {size!r}.')
-  return (i_stream, i_p_stream, o_p_stream), {'size': size}
+  return (i, pull_p, push_p), {'size': size}
 
 
 def prepare_whennot(
-    c_stream: Any, i_stream: Any
+    c: Any, i: Any
 ) -> tuple[tuple[Any, ...], dict[str, Any]]:
   """Validates `whennot` arguments and returns positional stream ports."""
-  return (c_stream, i_stream), {}
+  return (c, i), {}
 
 
 def prepare_current(
-    b_stream: Any, i_stream: Any, default: Any = None
+    b: Any, i: Any, default: Any = None
 ) -> tuple[tuple[Any, ...], dict[str, Any]]:
-  """Normalizes current arguments into ((b_stream, i_stream, default), {})."""
-  return (b_stream, i_stream, default), {}
+  """Normalizes current arguments into ((b, i, default), {})."""
+  return (b, i, default), {}
 
 
 def prepare_counter(
-    start: Any = 0, max_val: Any = None, tick: Any = True
+    start: Any = 0,
+    max_val: Any = None,
+    tick: Any = True,
+    mod_val: Any = UNSET,
 ) -> tuple[tuple[Any, ...], dict[str, Any]]:
-  """Normalizes counter arguments, omitting max_val when None."""
-  if max_val is None:
-    return (start, tick), {}
-  return (start, tick, max_val), {}
+  """Normalizes counter arguments, omitting unset/None bounds."""
+  has_max = max_val is not None and max_val is not UNSET
+  has_mod = mod_val is not UNSET and mod_val is not None
+  if has_mod and has_max:
+    raise ValueError('counter cannot specify both max_val and mod_val.')
+  if has_mod:
+    if isinstance(mod_val, bool):
+      raise ValueError(f'counter mod_val must be positive, got {mod_val!r}.')
+    if (
+        isinstance(start, (int, float))
+        and not isinstance(start, bool)
+        and start < 0
+    ):
+      raise ValueError(
+          f'counter start must be non-negative when mod_val is set, '
+          f'got {start!r}.'
+      )
+    if (
+        isinstance(mod_val, (int, float))
+        and not isinstance(mod_val, bool)
+        and mod_val <= 0
+    ):
+      raise ValueError(f'counter mod_val must be positive, got {mod_val!r}.')
+    return (start, tick, None, mod_val), {}
+  if has_max:
+    return (start, tick, max_val), {}
+  return (start, tick), {}
 
 
 def prepare_prefix_sum(
-    data: Any, start: Any = 0
+    data: Any, start: Any = UNSET
 ) -> tuple[tuple[Any, ...], dict[str, Any]]:
-  """Normalizes prefix_sum arguments into ((data, start), {})."""
+  """Normalizes prefix_sum arguments, omitting `start` when unset."""
+  if start is UNSET:
+    return (data,), {}
   return (data, start), {}
 
 
@@ -617,6 +678,19 @@ def unwrap_inst_func(fn: Callable[..., Any]) -> Callable[..., Any]:
   """Returns the underlying Python function for a `@psyre_comb` wrapper."""
   if is_lazy_thunk_obj(fn):
     return fn
+  prim_name = getattr(fn, '_psyre_primitive_name', None)
+  if prim_name is not None:
+    builder = active_builder.get()
+    sem = (
+        builder.semantics
+        if builder is not None and builder.semantics is not None
+        else Semantics.SYNC
+    )
+    prim = primitives_registry.get(sem, {}).get(prim_name)
+    if prim is not None:
+      inst = getattr(prim, '_psyre_inst_func', None)
+      if inst is not None:
+        return inst
   return getattr(fn, '_psyre_inst_func', fn)
 
 
@@ -658,28 +732,31 @@ class RingBuffer:
     self.pull_idx: int = 0
     self.push_idx: int = 0
 
-  def pull(self, val: Any) -> None:
+  def enqueue(self, val: Any) -> None:
     """Writes `val` at `pull_idx` and advances `pull_idx`."""
     reject_sentinel(val, label='RingBuffer value')
     if self.slots[self.pull_idx] is not Bottom:
       raise BufferError(
-          f'RingBuffer overflow: pull into occupied slot {self.pull_idx} '
+          f'RingBuffer overflow: enqueue into occupied slot {self.pull_idx} '
           f'(size={self.size}).'
       )
     self.slots[self.pull_idx] = val
     self.pull_idx = (self.pull_idx + 1) % self.size
 
-  def push(self) -> Any:
+  def dequeue(self) -> Any:
     """Reads `push_idx`, resets it to `Bottom`, and advances `push_idx`."""
     val = self.slots[self.push_idx]
     if val is Bottom:
       raise BufferError(
-          f'RingBuffer underflow: push from empty slot {self.push_idx} '
-          'before matching pull.'
+          f'RingBuffer underflow: dequeue from empty slot {self.push_idx} '
+          'before matching enqueue.'
       )
     self.slots[self.push_idx] = Bottom
     self.push_idx = (self.push_idx + 1) % self.size
     return val
+
+  pull = enqueue
+  push = dequeue
 
 
 active_builder: contextvars.ContextVar[Any] = contextvars.ContextVar(
@@ -849,6 +926,7 @@ class ArmRecord:
   weak_transitions: list[Any] = dataclasses.field(default_factory=list)
   outputs: dict[str, Any] = dataclasses.field(default_factory=dict)
   output_envs: dict[str, CapturedEnv] = dataclasses.field(default_factory=dict)
+  reset_thunk: Any = None
 
 
 @dataclasses.dataclass
@@ -883,6 +961,7 @@ _BLOCK_HANDLE_RESERVED_ATTRS = frozenset({'keys', 'items', 'values', 'get'})
 class BlockHandle(Mapping[str, Any]):
   """Namespace binding per-arm outputs and exposing merged output Streams."""
 
+  _psyre_is_block_handle: bool = True
   _ctx: BlockContext
 
   def __init__(self, ctx: BlockContext):
@@ -941,6 +1020,17 @@ class BlockHandle(Mapping[str, Any]):
     return len(self._finalized_outputs())
 
 
+def block_active_arm_outputs(handle: BlockHandle) -> Mapping[str, Any] | None:
+  """Returns a read-only view of the currently open arm's outputs, or None."""
+  arm = handle._ctx.active_arm  # pylint: disable=protected-access
+  return None if arm is None else types.MappingProxyType(arm.outputs)
+
+
+def block_merged_outputs(handle: BlockHandle) -> Mapping[str, Any]:
+  """Returns a read-only view of `handle`'s merged outputs without raising."""
+  return types.MappingProxyType(handle._ctx.merged_outputs)  # pylint: disable=protected-access
+
+
 @contextlib.contextmanager
 def activate_block_context(ctx: BlockContext) -> Iterator[BlockHandle]:
   """Activates `ctx` on `active_block` and yields its `BlockHandle`."""
@@ -984,14 +1074,39 @@ def is_pure_step_func(step_func: Callable[..., Any]) -> bool:
   return bool(getattr(step_func, '_psyre_pure', False))
 
 
+def resolve_wrapper_purity(
+    fn: Any,
+    pure: bool | None,
+    *,
+    default: bool,
+    force_inherit: bool = False,
+) -> bool:
+  """Resolves CSE purity: explicit `pure`, wrapped metadata, or `default`."""
+  if pure is not None:
+    return bool(pure)
+  if (
+      force_inherit
+      or hasattr(fn, '_psyre_pure')
+      or hasattr(fn, '_psyre_step_func')
+  ):
+    step = getattr(fn, '_psyre_step_func', None)
+    return is_pure_step_func(step if step is not None else fn)
+  return default
+
+
 def is_builtin_scalar_step_func(step_func: Callable[..., Any]) -> bool:
   """Returns True if `step_func` is guaranteed to return a scalar."""
   return bool(getattr(step_func, '_psyre_returns_scalar', False))
 
 
+def get_step_func(wrapper: Any) -> Callable[..., Any] | None:
+  """Returns the Stage-2 step function registered on a node wrapper, or None."""
+  return getattr(wrapper, '_psyre_step_func', None)
+
+
 def mark_builtin_scalar_op(wrapper: Any) -> None:
   """Marks a `@psyre_comb` wrapper's `step_func` as scalar-returning."""
-  step_func = getattr(wrapper, '_psyre_step_func', None)
+  step_func = get_step_func(wrapper)
   if step_func is not None:
     setattr(step_func, '_psyre_returns_scalar', True)
 
@@ -1006,9 +1121,7 @@ def is_stateful_step_func(step_func: Callable[..., Any]) -> bool:
 
 def is_step_of(owner: Any, op: str, step_func: Callable[..., Any]) -> bool:
   """Returns True if `step_func` matches the `@psyre_loop` wrapper `owner.<op>`."""
-  return step_func is getattr(
-      getattr(owner, op, None), '_psyre_step_func', None
-  )
+  return step_func is get_step_func(getattr(owner, op, None))
 
 
 def is_builtin_primitive_step(
@@ -1016,14 +1129,20 @@ def is_builtin_primitive_step(
 ) -> bool:
   """Returns True if `step_func` matches a registered builtin primitive `op`."""
   return any(
-      step_func is getattr(mod.get(op), '_psyre_step_func', None)
+      step_func is get_step_func(mod.get(op))
       for mod in primitives_registry.values()
   )
 
 
 def register_primitives(semantics: Semantics, module: Any) -> None:
   """Registers a primitives module for the given semantics."""
-  primitives_registry[semantics] = vars(module)
+  exported = getattr(module, '__all__', None)
+  if exported is not None:
+    primitives_registry[semantics] = {
+        k: getattr(module, k) for k in exported if hasattr(module, k)
+    }
+  else:
+    primitives_registry[semantics] = vars(module)
 
 
 def is_building() -> bool:
@@ -1058,58 +1177,59 @@ async def _comb(
         len(args),
         tuple(kwargs),
     )
-  # Materialized-template slow path (nested PyTrees / dynamic kwargs /
-  # static_argnums / static_literals): handled once up front before the
-  # arity-specialized flat fast path.
-  if kwargs and (plan := kwargs.get(CALL_PLAN_KWARG)) is not None:
-    i_vals = await pull_all(*args) if args else ()
+  plan = kwargs.get(CALL_PLAN_KWARG) if kwargs else None
+  n = len(args)
+  # Inline arities 0, 1, and 2 avoid per-tick `pull_all` coroutine/list/tuple
+  # and `any(...)` allocations on hot operators (including `CombCallPlan` nodes
+  # such as `stream[k]`, `relu`, `axpy`, and `pack_stream`). Under
+  # `Semantics.SYNC`, every port is pulled before checking `Absent` so port
+  # cursors and EOF barriers stay aligned.
+  i_vals: tuple[Any, ...] = ()
+  if n == 0:
+    if plan is None:
+      o_val = inst_func(**kwargs) if kwargs else inst_func()
+  elif n == 1:
+    v0 = args[0].try_pull_ready()
+    if v0 is UNREADY:
+      v0 = await _require_scheduler('_comb()').pull(args[0])
+    if v0 is Absent:
+      o_stream.push(Absent)
+      return
+    if plan is None:
+      o_val = inst_func(v0, **kwargs) if kwargs else inst_func(v0)
+    else:
+      i_vals = (v0,)
+  elif n == 2:
+    p0, p1 = args
+    v0 = p0.try_pull_ready()
+    if v0 is UNREADY:
+      v0 = await _require_scheduler('_comb()').pull(p0)
+    v1 = p1.try_pull_ready()
+    if v1 is UNREADY:
+      v1 = await _require_scheduler('_comb()').pull(p1)
+    if v0 is Absent or v1 is Absent:
+      o_stream.push(Absent)
+      return
+    if plan is None:
+      o_val = inst_func(v0, v1, **kwargs) if kwargs else inst_func(v0, v1)
+    else:
+      i_vals = (v0, v1)
+  else:
+    i_vals = await pull_all(*args)
     if any(val is Absent for val in i_vals):
       o_stream.push(Absent)
       return
-    call_args, call_kwargs = plan.materialize(i_vals)
+  if plan is not None or n > 2:
+    call_args, call_kwargs = (
+        plan.materialize(i_vals) if plan is not None else (i_vals, kwargs)
+    )
     o_val = (
         inst_func(*call_args, **call_kwargs)
         if call_kwargs
         else inst_func(*call_args)
     )
-  else:
-    # Fast flat-positional path: arities 0, 1, and 2 are unrolled inline to
-    # avoid per-tick coroutine/list/tuple allocation from `pull_all` on hot
-    # scalar/array operators. Under `Semantics.SYNC`, every port is still
-    # pulled before checking `Absent` so port cursors and EOF barriers align.
-    n = len(args)
-    if n == 0:
-      o_val = inst_func(**kwargs) if kwargs else inst_func()
-    elif n == 1:
-      v0 = args[0].try_pull_ready()
-      if v0 is UNREADY:
-        v0 = await _require_scheduler('_comb()').pull(args[0])
-      if v0 is Absent:
-        o_stream.push(Absent)
-        return
-      o_val = inst_func(v0, **kwargs) if kwargs else inst_func(v0)
-    elif n == 2:
-      p0, p1 = args
-      v0 = p0.try_pull_ready()
-      if v0 is UNREADY:
-        v0 = await _require_scheduler('_comb()').pull(p0)
-      v1 = p1.try_pull_ready()
-      if v1 is UNREADY:
-        v1 = await _require_scheduler('_comb()').pull(p1)
-      if v0 is Absent or v1 is Absent:
-        o_stream.push(Absent)
-        return
-      o_val = inst_func(v0, v1, **kwargs) if kwargs else inst_func(v0, v1)
-    else:
-      i_vals = await pull_all(*args)
-      if any(val is Absent for val in i_vals):
-        o_stream.push(Absent)
-        return
-      o_val = inst_func(*i_vals, **kwargs) if kwargs else inst_func(*i_vals)
-  if o_val is Absent:
-    reject_sentinel(
-        o_val, label=f'@psyre_comb {callable_name(inst_func, "<callable>")}'
-    )
+  if o_val is Absent or o_val is Bottom:
+    _reject_step_sentinel(o_val, '@psyre_comb', inst_func)
   o_stream.push(o_val)
 
 
@@ -1120,16 +1240,10 @@ async def _sequ(
     **kwargs: Any,
 ) -> AsyncGenerator[None, Any]:
   """Executes a sequential (stateful) generator function across ticks."""
-  # Generator protocol:
-  # - Initial/reset ticks construct `inst_func(*call_args, **call_kwargs)` and
-  #   call `next(gen)`; later ticks call `gen.send(call_args[0])` for 1
-  #   positional arg, `gen.send(call_args)` for 2+ args, or `gen.send(())` for
-  #   0 args (with nested PyTree args reconstructed via `CombCallPlan` when
-  #   active). Static kwargs stay unchanged in the generator frame across ticks.
-  # - Under mandatory `SYNC` clock analysis (`lower_resets`), every subclocked
-  #   inactive tick delivers `start is Absent`, skipping inputs via
-  #   `skip_absent()` and keeping the generator paused (`Scheduler` latches any
-  #   pending reset). On active ticks all inputs are present (`not Absent`).
+  # On start/reset ticks instantiate `inst_func(*call_args, **call_kwargs)` and
+  # prime with `gen.send(None)` (equivalent to `next(gen)`); later ticks send
+  # `call_args[0]` for 1 positional arg or `call_args` otherwise. Inactive
+  # `SYNC` ticks deliver `start is Absent`, skipping inputs and pausing `gen`.
   plan = kwargs.get(CALL_PLAN_KWARG) if kwargs else None
   gen = None
   try:
@@ -1148,25 +1262,32 @@ async def _sequ(
         o_stream.push(Absent)
         continue
       i_vals = await pull_all(*args) if args else ()
-      if plan is not None:
-        call_args, call_kwargs = plan.materialize(i_vals)
-      else:
-        call_args, call_kwargs = i_vals, kwargs
+      call_args, call_kwargs = (
+          plan.materialize(i_vals) if plan is not None else (i_vals, kwargs)
+      )
       if start or gen is None:
         if gen is not None:
           gen.close()
-        gen = (
-            inst_func(*call_args, **call_kwargs)
-            if call_kwargs
-            else inst_func(*call_args)
-        )
-        o_val = next(gen)
+          gen = None
+        cand = inst_func(*call_args, **call_kwargs)
+        if not (hasattr(cand, 'send') and hasattr(cand, 'close')):
+          raise TypeError(
+              f'@psyre_sequ {callable_name(inst_func, "<callable>")} must '
+              f'return a generator, got {type(cand).__name__}.'
+          )
+        gen = cand
+        send_val = None
       else:
-        o_val = gen.send(call_args[0] if len(call_args) == 1 else call_args)
-      if o_val is Absent:
-        reject_sentinel(
-            o_val, label=f'@psyre_sequ {callable_name(inst_func, "<callable>")}'
-        )
+        send_val = call_args[0] if len(call_args) == 1 else call_args
+      try:
+        o_val = gen.send(send_val)
+      except StopIteration as err:
+        raise RuntimeError(
+            f'@psyre_sequ {callable_name(inst_func, "<callable>")} '
+            'generator stopped unexpectedly.'
+        ) from err
+      if o_val is Absent or o_val is Bottom:
+        _reject_step_sentinel(o_val, '@psyre_sequ', inst_func)
       o_stream.push(o_val)
   finally:
     if gen is not None:
@@ -1190,13 +1311,42 @@ def _require_callable_target(target: Any, decorator_name: str) -> None:
     )
 
 
+_WRAPPER_ASSIGNMENTS = ('__module__', '__name__', '__qualname__', '__doc__')
+
+
+def _copy_wrapper_meta(
+    wrapper: Callable[..., Any], fn: Callable[..., Any]
+) -> Callable[..., Any]:
+  """Copies standard identity/doc attributes from `fn` without `__dict__`."""
+  return functools.update_wrapper(
+      wrapper, fn, assigned=_WRAPPER_ASSIGNMENTS, updated=()
+  )
+
+
 def psyre_loop(
     step_func: Callable[..., Any] | None = None,
     *,
     prepare: PrepareFn | None = None,
     stateful: bool = False,
 ) -> Any:
-  """@psyre_loop decorator for nodes."""
+  """Low-level decorator registering a coroutine or async-generator primitive.
+
+  Supports both bare `@psyre_loop` and parameterized
+  `@psyre_loop(prepare=..., stateful=...)` forms. Coroutine functions are
+  invoked once per tick `(o_stream, *in_streams, **kwargs)`; async generators
+  (or factories returning one with `stateful=True`) receive the start/reset
+  signal via `start = yield` on every tick and participate in `reset(...)` and
+  `lower_resets()`.
+
+  Args:
+    step_func: Stage-2 coroutine function or async-generator factory.
+    prepare: Optional Stage-1 normalizer returning `(input_args, node_kwargs)`.
+    stateful: Explicit stateful flag required for factories that return an
+      async generator without being `async def` generator functions themselves.
+
+  Returns:
+    A Stage-1 node constructor (or decorator when `step_func is None`).
+  """
 
   def decorate(fn: Callable[..., Any]) -> Callable[..., Any]:
     _require_callable_target(fn, 'psyre_loop')
@@ -1209,13 +1359,7 @@ def psyre_loop(
       )
 
     setattr(wrapper, '_psyre_step_func', fn)
-    functools.update_wrapper(
-        wrapper,
-        fn,
-        assigned=('__module__', '__name__', '__qualname__', '__doc__'),
-        updated=(),
-    )
-    return wrapper
+    return _copy_wrapper_meta(wrapper, fn)
 
   return decorate if step_func is None else decorate(step_func)
 
@@ -1304,18 +1448,23 @@ def emit_comb_node(
   return raw_out
 
 
-def _wrap_partitioned_step(
-    step_func: Callable[..., Any],
+def _make_partitioned_decorator(
+    target: Callable[..., Any] | None,
     *,
-    prepare: PrepareFn | None,
-    argnums: frozenset[int],
-    argnames: frozenset[str],
-    static_literals: bool,
-    nout: int | None,
     decorator_name: str,
-    reject_dynamic_kwargs: bool = False,
-) -> Callable[..., Any]:
-  """Wraps `step_func` with `CombCallPlan` arg partitioning and `nout` unpack."""
+    prepare: PrepareFn | None,
+    pure: bool | None,
+    nout: int | None,
+    static_argnums: int | Iterable[int],
+    static_argnames: str | Iterable[str],
+    static_literals: bool,
+) -> Any:
+  """Shared factory for `@psyre_comb` (`pure != None`) and `@psyre_sequ`."""
+  if nout is not None:
+    validate_positive_int(nout, f'{decorator_name} nout')
+  argnums = normalize_static_argnums(static_argnums)
+  argnames = normalize_static_argnames(static_argnames)
+  is_sequ = pure is None
 
   def partitioned_prepare(
       *args: Any, **kwargs: Any
@@ -1329,9 +1478,7 @@ def _wrap_partitioned_step(
         static_argnames=argnames,
         static_literals=static_literals,
     )
-    if reject_dynamic_kwargs and (
-        (plan := node_kwargs.get(CALL_PLAN_KWARG)) is not None
-    ):
+    if is_sequ and (plan := node_kwargs.get(CALL_PLAN_KWARG)) is not None:
       for key, tmpl in plan.kwargs_template:
         if isinstance(tmpl, PlanNode):
           raise TypeError(
@@ -1342,21 +1489,50 @@ def _wrap_partitioned_step(
           )
     return dyn_inputs, node_kwargs
 
-  base = psyre_loop(step_func, prepare=partitioned_prepare)
-  if nout is None:
-    return base
+  def decorate(fn: Callable[..., Any]) -> Callable[..., Any]:
+    _require_callable_target(fn, decorator_name)
+    if is_sequ:
 
-  def wrapper(*args: Any, **kwargs: Any) -> tuple[Any, ...]:
-    if 'o_stream' in kwargs and kwargs['o_stream'] is not None:
-      raise ValueError(
-          f'o_stream= is not supported on multi-output '
-          f'@{decorator_name}(nout=...).'
-      )
-    raw_out = base(*args, **kwargs)
-    return tuple(raw_out[i] for i in range(nout))
+      def step_func(
+          o_stream: _StreamPort, *args: _StreamPort, **kwargs: Any
+      ) -> Any:
+        return _sequ(fn, o_stream, *args, **kwargs)
 
-  setattr(wrapper, '_psyre_step_func', step_func)
-  return wrapper
+      step_func.__name__ = callable_name(fn)
+      setattr(step_func, '_psyre_stateful', True)
+      setattr(step_func, '_psyre_inst_func', fn)
+    else:
+      step_func = make_comb_step_func(fn, pure=pure)
+
+    base = psyre_loop(step_func, prepare=partitioned_prepare)
+    if nout is None:
+      wrapper = base
+    else:
+
+      def wrapper(*args: Any, **kwargs: Any) -> tuple[Any, ...]:
+        if 'o_stream' in kwargs and kwargs['o_stream'] is not None:
+          raise ValueError(
+              f'o_stream= is not supported on multi-output '
+              f'@{decorator_name}(nout=...).'
+          )
+        raw_out = base(*args, **kwargs)
+        return tuple(raw_out[i] for i in range(nout))
+
+      setattr(wrapper, '_psyre_step_func', step_func)
+
+    _copy_wrapper_meta(wrapper, fn)
+    if not is_sequ:
+      setattr(wrapper, '_psyre_pure', bool(pure))
+      setattr(wrapper, '_psyre_inst_func', fn)
+      if argnums:
+        setattr(wrapper, '_psyre_static_argnums', argnums)
+      if argnames:
+        setattr(wrapper, '_psyre_static_argnames', argnames)
+      if nout is not None:
+        setattr(wrapper, '_psyre_nout', nout)
+    return wrapper
+
+  return decorate if target is None else decorate(target)
 
 
 def psyre_comb(
@@ -1367,7 +1543,7 @@ def psyre_comb(
     nout: int | None = None,
     static_argnums: int | Iterable[int] = (),
     static_argnames: str | Iterable[str] = (),
-    static_literals: bool = False,
+    static_literals: bool = True,
 ) -> Any:
   """`@psyre_comb` decorator defining a stateless node from a pure function.
 
@@ -1395,48 +1571,25 @@ def psyre_comb(
       `Stream`s or rejected for being callable).
     static_argnames: Keyword argument name or iterable of names kept verbatim
       as static per-tick arguments.
-    static_literals: When True, positional arguments containing no `Stream` or
-      Stage-1 thunk stay verbatim inside the static call template instead of
-      being promoted to constant/periodic `Stream`s via `resolve_stream`.
+    static_literals: When True (default), positional arguments containing no
+      `Stream` or Stage-1 thunk stay verbatim inside the static call template
+      instead of being promoted to constant/periodic `Stream`s via
+      `resolve_stream`.
 
   Returns:
     A wrapped callable (or decorator) that emits a Stage-1 `Node` and returns a
     `Stream` (or an `nout`-tuple of `Stream`s when `nout` is specified).
   """
-  if nout is not None:
-    validate_positive_int(nout, 'psyre_comb nout')
-  argnums = normalize_static_argnums(static_argnums)
-  argnames = normalize_static_argnames(static_argnames)
-
-  def decorate(inst_func: Callable[..., Any]) -> Callable[..., Any]:
-    _require_callable_target(inst_func, 'psyre_comb')
-    step_func = make_comb_step_func(inst_func, pure=pure)
-    wrapper = _wrap_partitioned_step(
-        step_func,
-        prepare=prepare,
-        argnums=argnums,
-        argnames=argnames,
-        static_literals=static_literals,
-        nout=nout,
-        decorator_name='psyre_comb',
-    )
-    functools.update_wrapper(
-        wrapper,
-        inst_func,
-        assigned=('__module__', '__name__', '__qualname__', '__doc__'),
-        updated=(),
-    )
-    setattr(wrapper, '_psyre_pure', bool(pure))
-    setattr(wrapper, '_psyre_inst_func', inst_func)
-    if argnums:
-      setattr(wrapper, '_psyre_static_argnums', argnums)
-    if argnames:
-      setattr(wrapper, '_psyre_static_argnames', argnames)
-    if nout is not None:
-      setattr(wrapper, '_psyre_nout', nout)
-    return wrapper
-
-  return decorate if func is None else decorate(func)
+  return _make_partitioned_decorator(
+      func,
+      decorator_name='psyre_comb',
+      prepare=prepare,
+      pure=bool(pure),
+      nout=nout,
+      static_argnums=static_argnums,
+      static_argnames=static_argnames,
+      static_literals=static_literals,
+  )
 
 
 def psyre_sequ(
@@ -1446,7 +1599,7 @@ def psyre_sequ(
     nout: int | None = None,
     static_argnums: int | Iterable[int] = (),
     static_argnames: str | Iterable[str] = (),
-    static_literals: bool = False,
+    static_literals: bool = True,
 ) -> Any:
   """`@psyre_sequ` decorator defining a stateful node from a generator function.
 
@@ -1474,53 +1627,52 @@ def psyre_sequ(
       indices kept verbatim as static per-tick arguments.
     static_argnames: Keyword argument name or iterable of names kept verbatim
       as static per-tick arguments (passed when instantiating the generator).
-    static_literals: When True, positional arguments containing no `Stream` or
-      Stage-1 thunk stay verbatim inside the static call template instead of
-      being promoted to constant/periodic `Stream`s via `resolve_stream`.
+    static_literals: When True (default), positional arguments containing no
+      `Stream` or Stage-1 thunk stay verbatim inside the static call template
+      instead of being promoted to constant/periodic `Stream`s via
+      `resolve_stream`.
 
   Returns:
     A wrapped callable (or decorator) emitting a stateful Stage-1 `Node` and
     returning a `Stream` (or an `nout`-tuple of `Stream`s when `nout` is set).
   """
-  if nout is not None:
-    validate_positive_int(nout, 'psyre_sequ nout')
-  argnums = normalize_static_argnums(static_argnums)
-  argnames = normalize_static_argnames(static_argnames)
-
-  def decorate(fn: Callable[..., Any]) -> Callable[..., Any]:
-    _require_callable_target(fn, 'psyre_sequ')
-
-    def step_func(
-        o_stream: _StreamPort, *args: _StreamPort, **kwargs: Any
-    ) -> Any:
-      return _sequ(fn, o_stream, *args, **kwargs)
-
-    step_func.__name__ = callable_name(fn)
-    setattr(step_func, '_psyre_stateful', True)
-    setattr(step_func, '_psyre_is_sequ', True)
-    wrapper = _wrap_partitioned_step(
-        step_func,
-        prepare=prepare,
-        argnums=argnums,
-        argnames=argnames,
-        static_literals=static_literals,
-        nout=nout,
-        decorator_name='psyre_sequ',
-        reject_dynamic_kwargs=True,
-    )
-    functools.update_wrapper(
-        wrapper,
-        fn,
-        assigned=('__module__', '__name__', '__qualname__', '__doc__'),
-        updated=(),
-    )
-    return wrapper
-
-  return decorate if inst_func is None else decorate(inst_func)
+  return _make_partitioned_decorator(
+      inst_func,
+      decorator_name='psyre_sequ',
+      prepare=prepare,
+      pure=None,
+      nout=nout,
+      static_argnums=static_argnums,
+      static_argnames=static_argnames,
+      static_literals=static_literals,
+  )
 
 
-def psyre_node(name: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-  """@psyre_node(name) decorator wrapping a Stage-1 function in a hierarchy."""
+def psyre_node(
+    name: str | Callable[..., Any] = '',
+) -> Any:
+  """`@psyre_node` / `@psyre_node('scope')` hierarchical naming decorator.
+
+  Supports both bare `@psyre_node` (defaulting the hierarchy prefix to
+  `fn.__name__`) and parameterized `@psyre_node('prefix')`. Callers may override
+  the scope label per call via `name='...'`. Note that `@psyre_node` only groups
+  node names for traces and visualization; it does not introduce state or a
+  clock boundary (unlike a Lustre `node`).
+
+  Args:
+    name: Non-empty prefix `str`, or the decorated callable when used bare.
+
+  Returns:
+    Decorated callable (bare form) or decorator (parameterized form).
+
+  Raises:
+    TypeError: If `name` is neither a callable nor a non-empty `str`.
+  """
+  if is_callable_target(name):
+    default_scope = callable_name(name)
+    if not default_scope:
+      raise TypeError('psyre_node requires a named callable or non-empty str.')
+    return psyre_node(default_scope)(name)
   if not isinstance(name, str) or not name:
     raise TypeError('psyre_node(name) requires a non-empty str argument.')
 
@@ -1539,7 +1691,47 @@ def psyre_node(name: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
   return decorator
 
 
-def make_primitive(name: str, *, doc: str = '') -> Callable[..., Any]:
+_NAME_PARAM = inspect.Parameter(
+    'name', inspect.Parameter.KEYWORD_ONLY, default='', annotation=str
+)
+
+
+def _sig_from(fn: Callable[..., Any]) -> inspect.Signature:
+  """Builds a Stage-1 dispatcher signature from `fn` plus keyword `name=''`."""
+  sig = inspect.signature(fn)
+  params = list(sig.parameters.values())
+  if 'name' not in sig.parameters:
+    params.append(_NAME_PARAM)
+  return sig.replace(parameters=params, return_annotation=Any)
+
+
+def _mux_template(
+    selector: Any,
+    *branches: Any,
+    default: Any = UNSET,
+    lookup: MergeSelector | None = None,
+    name: str = '',
+) -> Any:
+  del selector, branches, default, lookup, name
+
+
+def _sig_params(*names: str) -> inspect.Signature:
+  params = [
+      inspect.Parameter(
+          p, inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=Any
+      )
+      for p in names
+  ]
+  params.append(_NAME_PARAM)
+  return inspect.Signature(params, return_annotation=Any)
+
+
+def make_primitive(
+    name: str,
+    *,
+    doc: str = '',
+    signature: inspect.Signature | None = None,
+) -> Callable[..., Any]:
   """Creates a Stage-1 primitive dispatcher for `name`."""
 
   def dispatch(*args, **kwargs) -> Any:
@@ -1552,8 +1744,11 @@ def make_primitive(name: str, *, doc: str = '') -> Callable[..., Any]:
     return prim(*args, **kwargs)
 
   dispatch.__name__ = name
+  setattr(dispatch, '_psyre_primitive_name', name)
   if doc:
     dispatch.__doc__ = doc
+  if signature is not None:
+    setattr(dispatch, '__signature__', signature)
   return dispatch
 
 
@@ -1564,13 +1759,17 @@ buffer = make_primitive(
         'pull-before-push ordering; raises `BufferError` on '
         'overflow/underflow.'
     ),
+    signature=_sig_from(prepare_buffer),
 )
 counter = make_primitive(
     'counter',
     doc=(
-        'Resettable integer counter `counter(start=0, max_val=None, '
-        'tick=True)` incrementing on ticks where `tick` is truthy.'
+        'Resettable integer counter `counter(start=0, max_val=None, tick=True, '
+        'mod_val=UNSET)` incrementing on ticks where `tick` is truthy; wraps '
+        'modulo `mod_val` when set (mutually exclusive with `max_val`, '
+        'requiring `start >= 0`).'
     ),
+    signature=_sig_from(prepare_counter),
 )
 current = make_primitive(
     'current',
@@ -1578,6 +1777,7 @@ current = make_primitive(
         'Sample-and-hold latch `current(b, i, default=None)` projecting a '
         "subclocked or equal-clock stream `i` onto `b`'s clock."
     ),
+    signature=_sig_from(prepare_current),
 )
 fby = make_primitive(
     'fby',
@@ -1585,6 +1785,7 @@ fby = make_primitive(
         'Followed-by delay `fby(init, x, n=1)`: emits `init` for `n` active '
         'ticks after start/reset, then `x` delayed by `n` ticks.'
     ),
+    signature=_sig_from(prepare_fby),
 )
 ifthenelse = make_primitive(
     'ifthenelse',
@@ -1592,6 +1793,20 @@ ifthenelse = make_primitive(
         'Pointwise strictly scalar multiplexer `ifthenelse(c, t, f)` '
         'evaluating `t if c else f` (use `np.where`/`jnp.where` for arrays).'
     ),
+    signature=_sig_params('c', 't', 'f'),
+)
+is_ = make_primitive(
+    'is_',
+    doc='Pointwise object-identity test `is_(a, b)` evaluating `a is b`.',
+    signature=_sig_params('a', 'b'),
+)
+is_not = make_primitive(
+    'is_not',
+    doc=(
+        'Pointwise negated object-identity test `is_not(a, b)` evaluating '
+        '`a is not b`.'
+    ),
+    signature=_sig_params('a', 'b'),
 )
 merge = make_primitive(
     'merge',
@@ -1599,6 +1814,7 @@ merge = make_primitive(
         'Combines complementary subclocked streams `merge(c, t, f)` or '
         '`merge(sel, {tag: arm, ...}, default=...)` without dropping tokens.'
     ),
+    signature=inspect.signature(_mux_template),
 )
 morph = make_primitive(
     'morph',
@@ -1606,6 +1822,15 @@ morph = make_primitive(
         'Initialization operator `morph(i, j, n=1)` (Lustre `->`): emits the '
         'first `n` active ticks of `i` after start/reset, then `j`.'
     ),
+    signature=_sig_from(prepare_morph),
+)
+pack_stream = make_primitive(
+    'pack_stream',
+    doc=(
+        'Packs a tuple or PyTree of `Stream`s `pack_stream(tree)` into a '
+        'single `Stream` carrying that container at each tick.'
+    ),
+    signature=_sig_params('tree'),
 )
 post = make_primitive(
     'post',
@@ -1613,6 +1838,7 @@ post = make_primitive(
         'Lookahead operator `post(i, n=1)`: drops `n` active ticks and emits '
         'future values `i[t + n]` (Potop-Butucaru et al., arXiv:2311.16977).'
     ),
+    signature=_sig_from(prepare_post),
 )
 pre = make_primitive(
     'pre',
@@ -1620,13 +1846,16 @@ pre = make_primitive(
         'Unit delay `pre(x, n=1)` initialized to `None` for the first `n` '
         'active ticks after start/reset.'
     ),
+    signature=_sig_from(prepare_pre),
 )
 prefix_sum = make_primitive(
     'prefix_sum',
     doc=(
-        'Resettable cumulative sum `prefix_sum(data, start=0)` accumulating '
-        'elements of `data` starting from `start`.'
+        'Resettable cumulative sum `prefix_sum(data, start=...)` accumulating '
+        'elements of `data`, initialized from the first tick when `start` is '
+        'omitted.'
     ),
+    signature=_sig_from(prepare_prefix_sum),
 )
 scan = make_primitive(
     'scan',
@@ -1634,6 +1863,7 @@ scan = make_primitive(
         'Cumulative binary fold `scan(data, op=operator.add)` initialized '
         'with the first element of `data`.'
     ),
+    signature=_sig_from(prepare_scan),
 )
 switch = make_primitive(
     'switch',
@@ -1641,6 +1871,30 @@ switch = make_primitive(
         'Same-clock selector `switch(c, t, f)` or '
         '`switch(sel, {tag: arm, ...}, default=...)` pulling all arms.'
     ),
+    signature=inspect.signature(_mux_template),
+)
+to_bool = make_primitive(
+    'to_bool',
+    doc='Pointwise scalar conversion `to_bool(x)` evaluating `bool(x)`.',
+    signature=_sig_params('x'),
+)
+to_float = make_primitive(
+    'to_float',
+    doc='Pointwise scalar conversion `to_float(x)` evaluating `float(x)`.',
+    signature=_sig_params('x'),
+)
+to_int = make_primitive(
+    'to_int',
+    doc='Pointwise scalar conversion `to_int(x)` evaluating `int(x)`.',
+    signature=_sig_params('x'),
+)
+unpack_stream = make_primitive(
+    'unpack_stream',
+    doc=(
+        'Unpacks a `Stream` carrying a tuple or PyTree `unpack_stream(stream, '
+        'spec)` into projected `Stream`s matching `spec`.'
+    ),
+    signature=_sig_params('stream', 'spec'),
 )
 when = make_primitive(
     'when',
@@ -1648,10 +1902,12 @@ when = make_primitive(
         'Downsamples `when(c, i, *, values=..., negated=False)` keeping '
         'active ticks where `c` is truthy (or matches `values`).'
     ),
+    signature=_sig_from(prepare_when),
 )
 whennot = make_primitive(
     'whennot',
     doc='Downsamples `whennot(c, i)` keeping active ticks where `c` is falsy.',
+    signature=_sig_from(prepare_whennot),
 )
 
 
@@ -1671,3 +1927,156 @@ def emit_when(
       return whennot(sel, val, **kwargs)
     return when(sel, val, **kwargs)
   return when(sel, val, selector=selector, **kwargs)
+
+
+def _flatten_matching_pytree(
+    spec: Any, value: Any, mismatch_prefix: str
+) -> list[Any]:
+  """Flattens `value` to `spec`, matching `Mapping` keys order-independently."""
+  try:
+    return spec.flatten_up_to(value, exact=True)
+  except ValueError as err:
+    raise ValueError(
+        f'{mismatch_prefix}: {spec!r} vs {compile_pytree_spec(value)!r}.'
+    ) from err
+
+
+def _literal_thunk(fn: Callable[[], Any]) -> Callable[[], Any]:
+  """Marks a zero-arg thunk so `resolve_stream` accepts literal values."""
+  setattr(fn, '_psyre_allow_literal_stream', True)
+  return fn
+
+
+def _as_literal_stream_arg(value: Any, *, allow_thunk: bool = True) -> Any:
+  """Routes non-Stream values through `resolve_stream` via a literal thunk."""
+  if is_stream_obj(value) or (allow_thunk and is_thunk(value)):
+    return value
+  return _literal_thunk(lambda: value)
+
+
+def _shared_stream_arg(builder: Any, value: Any) -> Any:
+  """Resolves `value` once so multi-leaf PyTree ops share one `Stream`."""
+  if is_stream_obj(value):
+    return value
+  if not is_thunk(value):
+    return builder.resolve_stream(value)
+  cache: list[Any] = []
+
+  def _cached() -> Any:
+    if not cache:
+      cache.append(builder.resolve_stream(value))
+    return cache[0]
+
+  return _cached
+
+
+def fby_pytree(
+    init: Any,
+    next_val: Any,
+    *,
+    enable: Any = None,
+    n: int = 1,
+    name: str = 'fby',
+) -> Any:
+  """Applies `fby` leaf-wise across a PyTree (container or registered type)."""
+  builder = require_builder()
+  n = prepare_iterated_n(n, 'fby')
+  if enable is not None and n != 1:
+    raise ValueError(
+        f'fby_pytree does not support combining enable with n={n} '
+        '(expected n=1).'
+    )
+  spec = compile_pytree_spec(init)
+  init_leaves = spec.flatten_up_to(init)
+  is_deferred = is_thunk(next_val)
+  cache: list[list[Any] | None] = [None]
+
+  def _resolve_next() -> list[Any]:
+    if cache[0] is None:
+      raw = force_thunk(next_val) if is_deferred else next_val
+      cache[0] = _flatten_matching_pytree(
+          spec, raw, 'fby_pytree init and next_val structures do not match'
+      )
+    return cache[0]
+
+  if not init_leaves:
+    if is_deferred:
+      raise ValueError(
+          'fby_pytree does not support deferred next_val on empty PyTrees.'
+      )
+    _resolve_next()
+    return spec.unflatten([])
+
+  get_leaf = (
+      (lambda i: _resolve_next()[i])
+      if is_deferred
+      else _resolve_next().__getitem__
+  )
+  cur_leaves: list[Any] = []
+  multi = spec.num_leaves > 1
+  en_arg = None if enable is None else _shared_stream_arg(builder, enable)
+
+  def _next_arg(index: int) -> Any:
+    if en_arg is None:
+      return (
+          _literal_thunk(lambda: get_leaf(index))
+          if is_deferred
+          else get_leaf(index)
+      )
+    return lambda: ifthenelse(
+        en_arg,
+        _as_literal_stream_arg(get_leaf(index), allow_thunk=not is_deferred),
+        cur_leaves[index],
+    )
+
+  for idx, init_leaf in enumerate(init_leaves):
+    leaf_name = f'{name}_{idx}' if name and multi else name
+    cur_leaves.append(fby(init_leaf, _next_arg(idx), n=n, name=leaf_name))
+  return spec.unflatten(cur_leaves)
+
+
+def mux_pytree(
+    cond: Any,
+    on_true: Any,
+    on_false: Any,
+    *,
+    name: str = 'ifthenelse',
+) -> Any:
+  """Applies `ifthenelse(cond, ...)` leaf-wise across matching PyTrees."""
+  builder = require_builder()
+  t_spec = compile_pytree_spec(on_true)
+  t_leaves = t_spec.flatten_up_to(on_true)
+  f_leaves = _flatten_matching_pytree(
+      t_spec, on_false, 'mux_pytree branch structures do not match'
+  )
+  multi = t_spec.num_leaves > 1
+  cond_arg = _shared_stream_arg(builder, cond) if t_leaves else cond
+  return t_spec.unflatten([
+      ifthenelse(
+          cond_arg,
+          tl,
+          fl,
+          name=f'{name}_{idx}' if name and multi else name,
+      )
+      for idx, (tl, fl) in enumerate(zip(t_leaves, f_leaves, strict=True))
+  ])
+
+
+def tree_reduce(
+    items: Sequence[Any], op: Callable[[Any, Any], Any]
+) -> Any:
+  """Balanced binary tree reduction over a non-empty sequence of streams."""
+  if isinstance(items, (str, bytes, bytearray, Mapping)):
+    raise TypeError(
+        'tree_reduce expects a sequence of streams, got '
+        f'{type(items).__name__}.'
+    )
+  cur = list(items)
+  if not cur:
+    raise ValueError('tree_reduce requires a non-empty sequence.')
+  while len(cur) > 1:
+    nxt = [op(cur[i], cur[i + 1]) for i in range(0, len(cur) - 1, 2)]
+    if len(cur) % 2:
+      nxt.append(cur[-1])
+    cur = nxt
+  return cur[0]

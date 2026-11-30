@@ -16,10 +16,15 @@ eagerly—keeping core execution pure Python stdlib.
 The visualization pipeline is cleanly split across two modules:
 
 1. **`psyre.visualize`** validates the finalized `Graph`, runs clock and
-   causality analysis once, computes hierarchical cluster trees and collapsible
-   expansion states, builds `pydot.Dot` graphs, invokes `dot -Tsvg` in parallel
-   across expansion views, and packages results into `SchematicView` /
-   `SchematicBundle` payloads.
+   causality analysis once into a shared `_GraphVizContext` (with lazy cached
+   clock strings, downstream reachability bitsets, and collapsed-box port
+   tables), computes hierarchical cluster trees and collapsible expansion
+   states, tracks constrained-edge reachability via an incremental bitset DAG
+   (`_ReachDAG`), emits DOT directly (bypassing `pydot` serialization overhead
+   for `render_svg`/`render_html`/`visualize_graph`, while keeping `build_pydot`
+   returning a `pydot.Dot`), invokes `dot -Tsvg` in parallel across expansion
+   views, and packages results into `SchematicView` / `SchematicBundle` payloads
+   (retaining `dot_src` only on the initial view).
 2. **[`psyre.gui`](gui.md)** performs pure-stdlib SVG post-processing (custom
    schematic glyphs, inline arrow shortening, cluster border widening, viewBox
    normalization) and wraps views in a self-contained interactive HTML/JS
@@ -45,13 +50,16 @@ shares it immutably across all rendered expansion states:
   distinct explicit stream alias recorded via `Graph.stream_names()`, exposing
   both in tooltips.
 - **`node.prefixes`-driven hierarchy**: Automaton and `@psyre_node` hierarchy
-  prefixes are read directly from `node.prefixes` (joining segment names with
-  `'/'`) rather than splitting `node.name` by `'/'`. This avoids misclassifying
-  top-level streams containing slashes or unnamed nodes nested inside automata.
-- **Base activity clock per hierarchy**: Each prefix's base subclock is the
-  longest common `ClockStep` prefix across its clocked member nodes (nodes with
-  at least one input or reset), preventing source-less constant nodes from
-  collapsing an entire subclocked automaton back to the base clock `.`.
+  prefixes are read directly from `node.prefixes` (percent-escaping `%` and `/`
+  inside each segment before joining with `'/'`, and decoding back to readable
+  labels in titles and `scope=` tooltips). This prevents collisions and
+  leading-slash recursion errors when prefix segments themselves contain `'/'`.
+- **Base activity clock per hierarchy**: Subclock activity clusters are keyed on
+  exact `tuple[ClockStep, ...]` objects (not formatted strings). Each prefix's
+  base subclock is the longest common `ClockStep` prefix across its clocked
+  member nodes (nodes with at least one input or reset), preventing source-less
+  constant nodes from collapsing an entire subclocked automaton back to the
+  base clock `.`.
 
 ### Strict Tree-Nested Dual Clustering
 
@@ -94,22 +102,30 @@ without a live Python kernel:
 - **Collapsed boxes**: A collapsed hierarchy renders as a double-bordered
   `⊞ <prefix> (N nodes)` box whose external input and reset ports deduplicate
   member boundary wires while omitting intra-box wires and unnamed scalar
-  constants.
+  constants. Multiple direct incoming streams sharing the same producer,
+  reset flag, and feedback direction are bundled into a single thicker bus edge
+  labeled `×N` (or `rst ×N`) listing all constituent stream names in its hover
+  tooltip.
 
 ### Schematic Styling, Vertical Ports & Inline Static Sources
 
 - **Operator glyphs & shapes**: Built-in `Stream` dunder operators map to math
-  symbols (`×`, `∧`, `∨`, `⊕`, `¬`, `|·|`, `≤`, `=`, `≠`, `≥`, etc.). Primitive
+  symbols (`×`, `∧`, `∨`, `⊕`, `¬`, `|·|`, `≤`, `=`, `≠`, `≥`, etc.). Counted
+  `fby`/`pre`/`post`/`morph` nodes with `n > 1` append ` (n=k)` to the
+  right-hand side of their label (and `n=k` to tooltips). Primitive
   operators emit `gui.NodeShapeSpec` metadata for custom SVG shapes (`fby`/
-  `pre`, `post`, `when`, `whennot`, `merge`/`switch`, `ifthenelse`,
-  `prefix_sum`, `buffer`, `counter`). Primitive identity is checked via
+  `pre`, `post`, `when`, `whennot`, `merge`/`switch`, double-bordered `current`,
+  `ifthenelse`, `prefix_sum`, `buffer`, `counter`, boxless inline
+  `static_stream`, and single-bordered white `static_stream_node` with upper-
+  right `u(v)ω`). Aggregate hierarchies use light pink (`STYLE_AGGREGATE` /
+  `STYLE_AGGREGATE_CLUSTER`). Primitive identity is checked via
   `node.is_primitive(...)` rather than `node.op` string comparison so user
-  functions sharing builtin names are not misstyled.
+  functions sharing built-in names are not misstyled.
 - **LR vertical input ports**: In left-to-right layout (`rankdir='LR'`), nodes
   with 2 or more non-selector left inputs (excluding `ifthenelse`, which uses
   `:nw`/`:sw` compass ports) render as HTML-like `<TABLE>` labels with stacked
   `<TD PORT="in{idx}">` cells so incoming wires stay visually separated.
-  Selector ports (`port 0` on `when`, `whennot`, `merge`, `switch`,
+  Selector ports (`port 0` on `when`, `whennot`, `merge`, `switch`, `current`,
   `ifthenelse`) enter from the top (`:n` in LR, `:w` in TB).
 - **Inline static sources**: Static constant/periodic streams without a producer
   node are duplicated per consumer as boxless `plaintext` nodes inside the
@@ -120,33 +136,90 @@ without a live Python kernel:
   custom non-default local name are linked with high-weight invisible DOT edges
   (`group="same_name_..."`, `weight=20`) to align successive stages of the same
   signal horizontally.
+- **2D `<stem>_<row>_<col>` grid alignment**: Collapsed hierarchy boxes and
+  visible primitive nodes in the same container whose local names match
+  `<stem>_<row>_<col>` across ≥ 2 distinct rows and ≥ 2 distinct columns (with
+  unique `(row, col)` coordinates, e.g., `pe_0_0 .. pe_3_3`) are locked onto a
+  rectangular grid using `rank=same` subgraphs per column (`LR`) or row (`TB`),
+  invisible HTML `<TABLE>` head/tail port anchors with strictly monotonic ports
+  and tapering parallel `weight=50` invisible lane chains along the orthogonal
+  axis (so single-rank `mincross` sweeps unwind arbitrary external fan-in and
+  interior-column ties without triggering `dot`'s `CL_CROSS` `group` local
+  minimum). Same-rank grid edges route vertically via `:s -> :n` (or `:n -> :s`) in
+  `LR` and horizontally via `:e -> :w` (or `:w -> :e`) in `TB` with
+  `constraint="false"`. Inline static sources and net-reference stubs targeting
+  2D-grid cells omit their DOT node and emit a `constraint="false"` self-loop on
+  the destination port (so they neither wedge between grid ranks during
+  `mincross` nor inflate vertical spline channels);
+  [`gui.render_view_svg`](gui.md) materializes each stub's `<g class="node">`
+  label in `_shorten_static_stream_edges` at Graphviz's exact port coordinates
+  (stacking shared `TB` `:n` tips vertically and widening `LR` `ranksep` when
+  needed so stub labels clear the preceding column).
 
-### Constrained `dir="back"` Feedback Routing
+### Constrained `dir="back"` Feedback & Chord-Aligned Routing
 
 Rather than marking all delayed feedback wires `constraint="false"` (which
 excludes them from Graphviz crossing minimization and causes long spline
-detours), `psyre.visualize` tracks a constrained-edge DAG during emission:
+detours) or forcing horizontal `:e`/`:w` compass tangents that create double
+180° hairpin U-turns and S-curve inflections, `psyre.visualize` uses
+chord-aligned routing and tracks a constrained-edge DAG during emission:
 
+- **Graph layering & nested clusters**: Sets `outputorder="edgesfirst"` so
+  wires draw above cluster backgrounds and behind filled custom node polygons
+  (`when`/`merge` trapezoids, `fby`/`post` squares), and omits Graphviz's
+  `newrank="true"` attribute to avoid `dot` `init_rank` failures on deeply
+  nested automaton/subclock cluster trees.
+- **Chord-aligned outgoing edges**: Producer endpoints omit forced `:e`/`:s`
+  tail compass points so Graphviz clips each wire naturally along the chord
+  direction while keeping left-side input ports (`:w` / `:in{idx}:w`) and top
+  selector ports (`:n` in LR, `:w` in TB) on forward consumers.
 - Each visible `fby`/`pre` node designates its lowest-ID forward same-cluster
   consumer as its primary immediate successor (`weight=10`, always kept direct).
 - Direct delayed feedback edges (`fby` port `>= 1` and `pre`, excluding
   self-loops and primary forward edges) that would close a cycle in the
-  constrained DAG are emitted **reversed** in DOT with `dir="back"`,
-  `constraint="true"`, `weight="2"`, and dashed purple styling (`#7C3AED`).
+  constrained DAG—and semantic feedback edges entering collapsed scope boxes
+  from downstream producers (`is_box_back_edge`, keeping forward instantaneous
+  exits solid while reversing delayed or disjoint feedback paths when acyclic)—
+  are emitted **reversed** in DOT with `dir="back"`,
+  `constraint="true"`, `weight="2"`, dashed purple styling (`#7C3AED`), and
+  **plain node endpoints** (no `:w`/`:e` compass constraints) to avoid hairpin
+  U-turns around either endpoint.
 - Reversed edge DOM IDs are recorded in `SchematicView.reversed_edge_ids` so
   [`gui.render_view_svg`](gui.md) restores the true producer-to-consumer
   `data-psyre-src` / `data-psyre-dst` attributes for interactive highlighting.
-- Direct self-loops remain `constraint="false"`.
+- Direct self-loops (`constraint="false"`), cyclic non-inline reset wires, and
+  backward cycle / reverse-time `post` closing edges also omit forced
+  destination compass ports so wires do not lasso around target boxes. Non-local
+  reset wires are emitted with low priority (`constraint="false"`, letting them
+  cross primary data wires freely without perturbing ranks or crossings while
+  still routing around node glyphs), use `xlabel` instead of `label` on
+  unconstrained non-stub edges (avoiding Graphviz virtual label nodes that can
+  trigger `init_rank` failures on clustered graphs), keep left-side `:in{idx}:w`
+  destination ports when forward and acyclic, and are deferred to the end of DOT
+  emission
+  (and reordered to the end of SVG `<g class="edge">` groups via
+  `SchematicView.reset_edge_ids`, still behind all `<g class="node">` glyphs).
+- **Configurable spline modes (`splines: SplineMode = 'spline'`)**: Supports
+  `'spline'` (default smooth Graphviz splines), `'rounded'` (`splines=polyline`
+  post-processed in [`psyre.gui`](gui.md) into degree-≤-2 quadratic Bézier `Q`
+  corner fillets), `'polyline'`, `'curved'`, `'ortho'`, and `'line'`.
 
-### Large-Graph Net-Reference Stubs
+### Large-Graph & Broadcast Net-Reference Stubs
 
-When a view has more than 80 visible elements (`visible_nodes +
-collapsed_boxes > 80`), long, cross-cluster, high-fanout, backward, or
-non-inline reset wires are replaced by compact local `↪` net-reference stubs
-(while keeping causality-cycle edges, inline static sources, and primary `fby`
-edges direct). Producers whose outgoing wires are all replaced receive a
-`↪ <name> (×N)` fanout badge sharing the same `net_by_dom_id` identifier, so
-clicking any stub or producer highlights the full logical net in the viewer.
+Collapsed-box broadcast streams fanning out to more than 8 collapsed boxes
+(such as control/reset pins driving all 16 cells of a 4×4 systolic array) are
+always converted to compact `↪` net-reference stubs so high-fanout control
+bundles do not distort adjacent sibling blocks vertically. In addition, when a
+view has more than 80 visible elements (`visible_nodes + collapsed_boxes > 80`),
+long, cross-cluster (including cross-cluster collapsed-box inputs),
+high-fanout, backward, or non-inline reset wires are replaced by compact local
+`↪` net-reference stubs (while keeping causality-cycle edges, inline static
+sources, and primary `fby` edges direct). Producers whose outgoing wires are
+all replaced receive a `↪ <name> (×N)` fanout badge sharing the same
+`net_by_dom_id` identifier, so clicking any stub or regular producer highlights
+the full logical net in the viewer (clicking a collapsed hierarchy box itself
+expands that box first, per
+[`gui.py` click precedence](gui.md#interactive-html-viewer-architecture)).
 
 ### Graphviz Subprocess & Parallel Rendering
 
@@ -168,6 +241,9 @@ clicking any stub or producer highlights the full logical net in the viewer.
 
 - `RankDir`: Type alias `Literal['LR', 'TB']` re-exported from
   [`psyre.gui`](gui.md).
+- `SplineMode`: Type alias
+  `Literal['spline', 'rounded', 'polyline', 'curved', 'ortho', 'line']`
+  re-exported from [`psyre.gui`](gui.md).
 - `GraphVisualization`: Frozen dataclass bundling `.svg`, `.html`, and `.dot`
   re-exported from [`psyre.gui`](gui.md).
 
@@ -180,6 +256,7 @@ def build_pydot(
     target_graph: Graph,
     *,
     rankdir: RankDir = 'LR',
+    splines: SplineMode = 'spline',
     show_constants: bool = True,
     group_by_activity: bool = True,
     show_reset_edges: bool = True,
@@ -193,6 +270,8 @@ Builds the single-view `pydot.Dot` representation of a finalized `Graph`.
 - **Parameters**:
   - `target_graph`: Finalized Stage-1 `Graph`.
   - `rankdir`: Graphviz layout direction (`'LR'` or `'TB'`).
+  - `splines`: Edge routing style (`'spline'`, `'rounded'`, `'polyline'`,
+    `'curved'`, `'ortho'`, or `'line'`).
   - `show_constants`: When `False`, hides unnamed inline scalar constants.
   - `group_by_activity`: When `True`, wraps subclocked nodes in dashed clock
     clusters.
@@ -200,12 +279,13 @@ Builds the single-view `pydot.Dot` representation of a finalized `Graph`.
   - `collapse_automata`: When `True`, collapses hierarchy prefixes not listed in
     `expanded_automata` into summary boxes. Defaults to `False` for static
     single-view inspection.
-  - `expanded_automata`: Optional hierarchy prefixes to keep expanded when
-    `collapse_automata=True` (validated against known prefixes; not
-    auto-ancestor-closed in `build_pydot`).
-- **Raises**: `ValueError` on invalid `rankdir` or unknown prefix in
-  `expanded_automata`; `RuntimeError` if `target_graph` is not finalized;
-  `ClockError` if static clock analysis fails.
+  - `expanded_automata`: Optional hierarchy prefixes to keep expanded (when
+    non-`None`, takes precedence over `collapse_automata`, collapsing all other
+    prefixes). Always validated against known prefixes, and not
+    auto-ancestor-closed in `build_pydot` / `render_svg`.
+- **Raises**: `ValueError` on invalid `rankdir`, invalid `splines`, or unknown
+  prefix in `expanded_automata`; `RuntimeError` if `target_graph` is not
+  finalized; `ClockError` if static clock analysis fails.
 
 #### `render_svg`
 
@@ -214,6 +294,7 @@ def render_svg(
     target_graph: Graph,
     *,
     rankdir: RankDir = 'LR',
+    splines: SplineMode = 'spline',
     show_constants: bool = True,
     group_by_activity: bool = True,
     show_reset_edges: bool = True,
@@ -241,6 +322,7 @@ def visualize_graph(
     title: str = '',
     height_px: int = 560,
     rankdir: RankDir = 'LR',
+    splines: SplineMode = 'spline',
     show_constants: bool = True,
     group_by_activity: bool = True,
     show_reset_edges: bool = True,
@@ -269,6 +351,7 @@ def render_html(
     title: str = '',
     height_px: int = 560,
     rankdir: RankDir = 'LR',
+    splines: SplineMode = 'spline',
     show_constants: bool = True,
     group_by_activity: bool = True,
     show_reset_edges: bool = True,

@@ -59,11 +59,13 @@ from psyre.common import (
     psyre_comb,
     reset_stack,
     validate_non_negative_int,
+    when,
 )
 from psyre.math import random_stream
 from psyre.payload import (
     BUILTIN_SCALAR_TYPES,
     NUMPY_UFUNC_METHODS,
+    contains_stream_or_thunk,
     is_pure_numpy_func,
     partition_comb_args,
     reject_callable,
@@ -84,6 +86,16 @@ from psyre.static_stream import (
 _DEBUG = logging.DEBUG
 
 
+def _is_const_false_reset(rst: Any) -> bool:
+  """Returns True when `rst` is statically the constant boolean `False`."""
+  val = (
+      rst.const_value
+      if isinstance(rst, Stream) and rst.is_one_periodic
+      else rst
+  )
+  return isinstance(val, bool) and not val
+
+
 def _lift_numpy_op(
     step_func: Callable[..., Any],
     args: tuple[Any, ...],
@@ -100,6 +112,23 @@ def _lift_numpy_op(
   )
 
 
+def wrap_const_literals(
+    *args: Any, **kwargs: Any
+) -> tuple[tuple[Any, ...], dict[str, Any]]:
+  """Wraps pure literal positional args as 1-periodic `Stream.constant`s."""
+
+  def _wrap(arg: Any) -> Any:
+    if (
+        isinstance(arg, Stream)
+        or is_thunk(arg)
+        or contains_stream_or_thunk(arg, include_zero_arg_fn=True)
+    ):
+      return arg
+    return Stream.constant(arg)
+
+  return tuple(_wrap(arg) for arg in args), kwargs
+
+
 def _make_stream_binop(
     name: str,
     op_fn: Callable[[Any, Any], Any],
@@ -113,7 +142,9 @@ def _make_stream_binop(
 
   method.__name__ = name
   method.__qualname__ = f'Stream.{name}'
-  return psyre_comb(method, pure=True)
+  return psyre_comb(
+      method, pure=True, prepare=wrap_const_literals, static_literals=False
+  )
 
 
 def _make_stream_unaryop(
@@ -293,7 +324,11 @@ class Stream:
     if builder is None:
       return
     spec = self.static_sequence
-    if spec is not None and not spec.is_one_periodic and reset_stack.get():
+    if (
+        spec is not None
+        and not spec.is_one_periodic
+        and any(not _is_const_false_reset(r) for r in reset_stack.get())
+    ):
       source = Stream._from_static_sequence(spec, name=self.name)
       self.static = False
       self.static_sequence = None
@@ -400,14 +435,7 @@ class Stream:
 
   def _sync_eviction_mode(self, readers: list[Any]) -> None:
     """Updates cached single-reader pointer and sweep stride for `readers`."""
-    # Rewindable `post` readers are stored as `(in_port, o_port)` tuples so
-    # `isinstance(readers[0], StreamPort)` is `False`, disabling eager
-    # single-reader eviction in favor of watermark `min(in_port, o_port)`.
-    self._single_reader = (
-        readers[0]
-        if len(readers) == 1 and isinstance(readers[0], StreamPort)
-        else None
-    )
+    self._single_reader = readers[0] if len(readers) == 1 else None
     self._evict_stride = min(max(8, len(readers) * 2), 64)
 
   def configure_eviction(self, readers: list[Any]) -> None:
@@ -416,9 +444,7 @@ class Stream:
     Live dynamic entries map `logical_index == _seq_base + pos` over the window
     `[_seq_base + _head, _seq_base + len(seq))`. Cleared prefix slots in
     `seq[:_head]` hold `None` until amortized compaction removes them. Each
-    entry in `readers` is either a consumer `StreamPort` (monotonic cursor) or
-    a `(i_port, o_port)` tuple for a `post` node whose input cursor may rewind
-    back to `o_port.index` on reset (watermark `min(i, o)`).
+    entry in `readers` is a monotonic consumer `StreamPort`.
 
     Args:
       readers: Active consumer port registrations reading this stream.
@@ -461,14 +487,7 @@ class Stream:
       if not self._waiters and self.seq:
         self._evict_before(self._seq_base + len(self.seq))
       return
-    self._evict_before(
-        min(
-            min(entry[0].index, entry[1].index)
-            if isinstance(entry, tuple)
-            else entry.index
-            for entry in readers
-        )
-    )
+    self._evict_before(min(entry.index for entry in readers))
 
   def remove_reader(self, entry: Any) -> None:
     """Detaches a completed reader registration and reclaims passed slots."""
@@ -636,13 +655,34 @@ class Stream:
     return cls(StaticSequence.once(k), name=name)
 
   @classmethod
+  def on_base(cls, value: Any, *, name: str = '') -> 'Stream':
+    """Anchors a static waveform or literal onto the global base clock `.`.
+
+    Shorthand for `when(Stream(True), value, name=name)`. Unlike unpinned
+    `Stream([...])` (which is clock-polymorphic `∀ 'a. 'a` and advances only on
+    each consumer arm's active ticks), `Stream.on_base([...])` advances once per
+    global base-clock tick.
+
+    Args:
+      value: Static `Stream`, `StaticWord`, `StaticSequence`, `list`, or scalar
+        literal to anchor on `BASE_CLOCK`.
+      name: Optional Stage-1 node/stream name.
+
+    Returns:
+      A dynamic `Stream` pinned to `BASE_CLOCK`.
+    """
+    return when(cls(True), value, name=name)
+
+  @classmethod
   def random(cls, **kwargs: Any) -> 'Stream':
     """Returns a stream of random floats in [0.0, 1.0)."""
     return random_stream(**kwargs)
 
   def __bool__(self) -> bool:
     raise TypeError(
-        'Truth value of a Stream is ambiguous; use Psyre combinators '
+        'Truth value of a Stream is ambiguous; use bitwise operators '
+        '(`&`, `|`, `~`, parenthesizing comparisons such as '
+        '`(a == 1) & (b == 2)`) or Psyre combinators '
         '(e.g. ifthenelse, merge, when, Stream.max, or Stream.min).'
     )
 
@@ -946,6 +986,8 @@ def resolve_stream(stream_or_thunk: Any) -> Stream:
   if is_thunk(stream_or_thunk):
     resolved = force_thunk(stream_or_thunk)
     if not isinstance(resolved, Stream):
+      if getattr(stream_or_thunk, '_psyre_allow_literal_stream', False):
+        return Stream(resolved)
       raise TypeError(
           'Stage-1 thunk must resolve to a Stream instance, got '
           f'{type(resolved).__name__}.'

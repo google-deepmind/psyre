@@ -36,6 +36,7 @@ from psyre.common import (
     make_comb_step_func,
     push_prefix,
     require_builder,
+    resolve_wrapper_purity,
     unwrap_inst_func,
     validate_positive_int,
 )
@@ -326,12 +327,29 @@ def lift(
   if nout is not None:
     validate_positive_int(nout, 'psyre.numpy.lift nout')
   raw_fn = unwrap_inst_func(fn)
-  argnums = normalize_static_argnums(static_argnums)
-  argnames = normalize_static_argnames(static_argnames)
+  has_wrapped_meta = (
+      raw_fn is not fn
+      or hasattr(fn, '_psyre_pure')
+      or hasattr(fn, '_psyre_step_func')
+  )
+  eff_nout = nout if nout is not None else getattr(fn, '_psyre_nout', None)
+  argnums = normalize_static_argnums(static_argnums) | getattr(
+      fn, '_psyre_static_argnums', frozenset()
+  )
+  argnames = normalize_static_argnames(static_argnames) | getattr(
+      fn, '_psyre_static_argnames', frozenset()
+  )
+  is_pure = resolve_wrapper_purity(
+      fn,
+      pure,
+      default=_is_pure_default(raw_fn),
+      force_inherit=has_wrapped_meta,
+  )
   if (
       isinstance(raw_fn, np.ufunc)
+      and not has_wrapped_meta
       and pure is None
-      and nout is None
+      and eff_nout is None
       and not argnums
       and not argnames
       and static_literals
@@ -339,7 +357,7 @@ def lift(
   ):
     return LiftedUfunc(raw_fn)
 
-  is_pure = _is_pure_default(raw_fn) if pure is None else bool(pure)
+  nout = eff_nout
   op_name = name or getattr(raw_fn, '__name__', 'numpy_op')
   is_coercion = id(raw_fn) in _ARRAY_COERCION_IDS
   is_numpy_fn = (
@@ -489,7 +507,7 @@ def vmap(
     in_axes: int | None | tuple[Any, ...] | list[Any] = 0,
     out_axes: int = 0,
     *,
-    pure: bool = True,
+    pure: bool | None = None,
     nout: int | None = None,
     name: str = '',
 ) -> Callable[..., Any]:
@@ -519,6 +537,8 @@ def vmap(
   if nout is not None:
     validate_positive_int(nout, 'psyre.numpy.vmap nout')
   raw_fn = unwrap_inst_func(fn)
+  eff_nout = nout if nout is not None else getattr(fn, '_psyre_nout', None)
+  is_pure = resolve_wrapper_purity(fn, pure, default=True)
   fn_name = name or f'vmap({getattr(raw_fn, "__name__", "fn")})'
 
   def _vmapped(*vals: Any, **kwargs: Any) -> Any:
@@ -567,8 +587,9 @@ def vmap(
     )
 
   _vmapped.__name__ = fn_name
-  step_func = make_comb_step_func(_vmapped, name=fn_name, pure=pure)
+  step_func = make_comb_step_func(_vmapped, name=fn_name, pure=is_pure)
 
+  @functools.wraps(raw_fn)
   def wrapper(*args: Any, **kwargs: Any) -> Any:
     axes = tuple(
         validate_optional_axis(ax, 'in_axes')
@@ -582,11 +603,12 @@ def vmap(
     if not dyn_inputs:
       return _vmapped(*args, **kwargs)
     return emit_comb_node(
-        step_func, dyn_inputs, node_kwargs, name=fn_name, nout=nout or 1
+        step_func, dyn_inputs, node_kwargs, name=fn_name, nout=eff_nout or 1
     )
 
   setattr(wrapper, '_psyre_step_func', step_func)
   setattr(wrapper, '_psyre_inst_func', _vmapped)
-  if pure:
-    setattr(wrapper, '_psyre_pure', True)
+  setattr(wrapper, '_psyre_pure', is_pure)
+  if eff_nout is not None:
+    setattr(wrapper, '_psyre_nout', eff_nout)
   return wrapper

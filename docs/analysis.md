@@ -48,7 +48,7 @@ Instantaneous dependencies are read exclusively from
 
 ## Public API Reference
 
-All symbols except `topological_sort` are re-exported from top-level `psyre`.
+All symbols are re-exported from top-level `psyre`.
 Every function requires a finalized `Graph` (`RuntimeError` otherwise).
 
 ### `CausalityError`

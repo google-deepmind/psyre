@@ -16,6 +16,7 @@
 import asyncio
 import enum
 import gc
+import inspect
 import logging
 import math
 from typing import Any, NamedTuple
@@ -26,6 +27,7 @@ from absl.testing import absltest
 import psyre
 # pylint: disable=g-importing-member,g-multiple-import
 from psyre import clock
+from psyre import common
 from psyre import kahn_primitives
 from psyre import math as psyre_math
 from psyre import optimization
@@ -74,8 +76,8 @@ from psyre.static_stream import (
     RepeatWord,
     StaticSequence,
     StaticWord,
-    concat,
     repeat,
+    word_concat,
 )
 from psyre.stream import (
     Stream,
@@ -147,7 +149,10 @@ class GraphTest(absltest.TestCase):
     self.assertTrue(
         any(
             isinstance(err, KeyError)
-            and 'Unhandled merge selector' in str(err)
+            and (
+                'Unhandled merge selector' in str(err)
+                or 'Unhandled switch selector' in str(err)
+            )
             for err in ctx.exception.exceptions
         )
     )
@@ -1451,7 +1456,9 @@ class GraphTest(absltest.TestCase):
         (sub_switch, 'sub/switch', [5, 6, 7]),
         (sub_switch, 'switch', [5, 6, 7]),
         (
-            lambda: ifthenelse(True, [1, 2, 3], [4, 5, 6], name='ifthenelse'),
+            lambda: ifthenelse(
+                True, Stream([1, 2, 3]), Stream([4, 5, 6]), name='ifthenelse'
+            ),
             'ifthenelse',
             [1, 2, 3],
         ),
@@ -1546,7 +1553,7 @@ class GraphTest(absltest.TestCase):
     # Absent / Bottom rejected in BOTH prefix and period.
     for sentinel, name in ((Absent, 'Absent'), (Bottom, 'Bottom')):
       for section, make_bad in (
-          ('period', lambda x=sentinel: Stream(x)),
+          ('Stream value', lambda x=sentinel: Stream(x)),
           ('prefix', lambda x=sentinel: Stream([x, 1])),
           ('period', lambda x=sentinel: Stream([1, x])),
           ('prefix', lambda x=sentinel: Stream([x], period=[1])),
@@ -1852,8 +1859,10 @@ class GraphTest(absltest.TestCase):
         'check_causality', 'CausalityError',
         'check_clocks', 'ClockError',
         'optimize_graph', 'eliminate_dead_code',
-        'EMPTY_WORD', 'StaticSequence', 'StaticWord', 'concat', 'repeat',
+        'EMPTY_WORD', 'StaticSequence', 'StaticWord', 'repeat', 'word_concat',
+        'topological_sort',
         'random_stream',
+        'format_cell', 'format_chronogram', 'print_chronogram',
     ):
       self.assertIn(sym, psyre.__all__)
       self.assertTrue(hasattr(psyre, sym))
@@ -2081,7 +2090,7 @@ class GraphTest(absltest.TestCase):
     )
     self.assertEqual([True] + repeat(False, 2), True + repeat(False, 2))
     self.assertEqual(list([True] + repeat(False, 2)), [True, False, False])
-    self.assertEqual(concat(), EMPTY_WORD)
+    self.assertEqual(word_concat(), EMPTY_WORD)
 
     # Concatenation is strictly associative across literals, single/multi-atom
     # repeats, nested repeats, concats, signed zeros, and mutable references.
@@ -2108,7 +2117,7 @@ class GraphTest(absltest.TestCase):
           lhs = (wa + wb) + wc
           rhs = wa + (wb + wc)
           self.assertEqual(lhs, rhs)
-          self.assertEqual(lhs, concat(wa, wb, wc))
+          self.assertEqual(lhs, word_concat(wa, wb, wc))
     shared_nan_rep = repeat(StaticWord(float('nan')), 2)
     self.assertEqual(
         (shared_nan_rep + shared_nan_rep) + shared_nan_rep,
@@ -2141,15 +2150,19 @@ class GraphTest(absltest.TestCase):
     self.assertNotEqual(StaticWord(0), StaticWord(False))
     self.assertNotEqual(StaticWord(0), StaticWord(0.0))
     self.assertNotEqual(StaticWord(0.0), StaticWord(-0.0))
-    self.assertNotEqual(StaticWord(float('nan')), StaticWord(float('nan')))
+    self.assertEqual(StaticWord(float('nan')), StaticWord(float('nan')))
+    self.assertNotEqual(StaticWord(float('nan')), StaticWord(-float('nan')))
     self.assertFalse(
         Stream.periodic([], [True, 1]).is_one_periodic
     )
     self.assertFalse(
         Stream.periodic([], [0.0, -0.0]).is_one_periodic
     )
-    self.assertFalse(
+    self.assertTrue(
         Stream.periodic([], [float('nan'), float('nan')]).is_one_periodic
+    )
+    self.assertFalse(
+        Stream.periodic([], [float('nan'), -float('nan')]).is_one_periodic
     )
     a_mut, b_mut = [1], [1]
     self.assertFalse(Stream.periodic([], [a_mut, b_mut]).is_one_periodic)
@@ -2244,10 +2257,10 @@ class GraphTest(absltest.TestCase):
     self.assertNotEqual(repeat([1, 2], 2 * 10**8), repeat([1, 2, 1, 2], 10**8))
     self.assertNotEqual(
         repeat([0, 1], 10**8),
-        concat([0], repeat([1, 0], 10**8 - 1), [1]),
+        word_concat([0], repeat([1, 0], 10**8 - 1), [1]),
     )
     self.assertEqual(
-        list(concat([0], repeat([1, 0], 10**8 - 1), [1])[:6]),
+        list(word_concat([0], repeat([1, 0], 10**8 - 1), [1])[:6]),
         [0, 1, 0, 1, 0, 1],
     )
 
@@ -2277,7 +2290,8 @@ class GraphTest(absltest.TestCase):
             frozenset({0.0}), frozenset({-0.0})
         )
     )
-    self.assertNotEqual(repeat(float('nan'), n), repeat(float('nan'), n))
+    self.assertEqual(repeat(float('nan'), n), repeat(float('nan'), n))
+    self.assertNotEqual(repeat(float('nan'), n), repeat(-float('nan'), n))
     self.assertFalse(static_stream_lib.same_const_value((1, 0.0), (1, -0.0)))
 
     # Stream.periodic matches Stream(prefix, period=...) on tuple payloads.
@@ -2299,18 +2313,18 @@ class GraphTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, 'exceeds limit'):
       Stream.once(static_stream_lib.MAX_WORD_LENGTH)
     with self.assertRaisesRegex(ValueError, 'exceeds limit'):
-      concat(repeat(False, static_stream_lib.MAX_WORD_LENGTH), True)
+      word_concat(repeat(False, static_stream_lib.MAX_WORD_LENGTH), True)
 
   def test_static_word_dag_structural_eq_and_memoized_traversal(self):
     # Identical deep RepeatWord/ConcatWord DAGs with distinct node identities
     # (`len ~ 10**8`, `O(depth)` AST nodes).
     u, v = StaticWord([0, 1]), StaticWord([0, 1])
     for idx in range(1, 25):
-      u = concat([idx], repeat(u, 2), [idx + 1])
-      v = concat([idx], repeat(v, 2), [idx + 1])
+      u = word_concat([idx], repeat(u, 2), [idx + 1])
+      v = word_concat([idx], repeat(v, 2), [idx + 1])
     self.assertGreater(u.length, 5 * 10**7)
     self.assertEqual(u, v)
-    self.assertNotEqual(concat(u, [0], u), concat(v, [1], v))
+    self.assertNotEqual(word_concat(u, [0], u), word_concat(v, [1], v))
 
     # Shared ConcatWord/RepeatWord DAG (`2**13` paths) stays O(|DAG|) under
     # iter_atoms(), uniform_value(), `in`, and StaticSequence trailing trim.
@@ -2318,37 +2332,39 @@ class GraphTest(absltest.TestCase):
     mid = repeat([False, False], 2)
     for _ in range(13):
       rep = repeat(dag, 2)
-      dag = concat(rep, mid, rep)
+      dag = word_concat(rep, mid, rep)
     self.assertGreater(dag.length, 10**8)
     self.assertLen(list(dag.iter_atoms()), 5)
     self.assertEqual(dag.uniform_value(), (True, False))
     self.assertNotIn(True, dag)
     self.assertTrue(StaticSequence(dag, StaticWord(False)).is_one_periodic)
 
-    # Signed complex zeros, non-reflexive NaN tuples, and shared NaN leaves.
+    # Signed complex zeros and bit-exact NaN equivalence invariant to fusion.
     self.assertNotEqual(
         repeat(complex(0.0, 0.0), 4),
-        concat(repeat(complex(0.0, 0.0), 3), [complex(0.0, -0.0)]),
+        word_concat(repeat(complex(0.0, 0.0), 3), [complex(0.0, -0.0)]),
     )
-    self.assertNotEqual(
-        concat([(float('nan'),)], [1, 1]),
-        concat([(float('nan'),)], repeat(1, 2)),
+    self.assertEqual(
+        word_concat([(float('nan'),)], repeat(1, 2), [1]),
+        word_concat([(float('nan'),)], repeat(1, 3)),
     )
     nan_val = float('nan')
     shared_nan = StaticWord(nan_val)
-    # Flattening `shared_nan + [1, 1]` yields a new `LiteralWord`, so NaN stays
-    # non-reflexive; unflattened shared `LiteralWord` leaves still compare equal
-    # while distinct `LiteralWord`s wrapping the same NaN float remain unequal.
-    self.assertNotEqual(
-        concat(shared_nan, [1, 1]), concat(shared_nan, repeat(1, 2))
+    self.assertEqual(
+        word_concat(shared_nan, [1, 1]),
+        word_concat(StaticWord(nan_val), [1], [1]),
     )
     self.assertEqual(
-        concat(shared_nan, repeat(1, 2), [1]),
-        concat(shared_nan, repeat(1, 3)),
+        word_concat(shared_nan, repeat(1, 2), [1]),
+        word_concat(shared_nan, repeat(1, 3)),
+    )
+    self.assertEqual(
+        word_concat(StaticWord(nan_val), repeat(1, 2), [1]),
+        word_concat(StaticWord(nan_val), repeat(1, 3)),
     )
     self.assertNotEqual(
-        concat(StaticWord(nan_val), repeat(1, 2), [1]),
-        concat(StaticWord(nan_val), repeat(1, 3)),
+        word_concat(StaticWord(nan_val), repeat(1, 2), [1]),
+        word_concat(StaticWord(-nan_val), repeat(1, 3)),
     )
 
   def test_optimize_mux_handles_value_error_on_hash_colliding_tag(self):
@@ -2825,6 +2841,100 @@ class GraphTest(absltest.TestCase):
         Scheduler.run_graph(cloned, horizon=4, clocks=check_clocks(cloned)),
         [4, 0, 5, 0],
     )
+
+  def test_cse_respects_merge_static_cursor_partitions_and_is_identity(self):
+    def merge_partition_prog():
+      s = Stream([10, 20, 30])
+      sel = Stream([0, 1, 0, 2])
+      with match(sel) as m1:
+        with case(0, 1):
+          m1.out = s
+        with case(2):
+          m1.out = 99
+      with match(sel) as m2:
+        with case(0):
+          m2.out = s
+        with case(1):
+          m2.out = s
+        with case(2):
+          m2.out = 99
+      return m1.out, m2.out
+
+    for sem in (Semantics.SYNC, Semantics.KAHN):
+      with self.subTest(semantics=sem):
+        opt = Scheduler.run(
+            merge_partition_prog, horizon=4, semantics=sem, optimize=True
+        )
+        self.assertEqual(
+            opt,
+            Scheduler.run(
+                merge_partition_prog, horizon=4, semantics=sem, optimize=False
+            ),
+        )
+        self.assertEqual(opt, ([10, 20, 30, 99], [10, 10, 20, 99]))
+
+    tok_a = (1000, 2000)
+    tok_b = tuple([1000, 2000])
+    self.assertEqual(tok_a, tok_b)
+    self.assertIsNot(tok_a, tok_b)
+
+    def identity_prog():
+      s = fby(tok_a, tok_a)
+      return (
+          psyre.is_(s, tok_a),
+          psyre.is_(s, tok_b),
+          psyre.is_(s, b=tok_a),
+          psyre.is_(s, b=tok_b),
+          psyre.is_(a=s, b=tok_a),
+          psyre.is_(a=s, b=tok_b),
+      )
+
+    self.assertEqual(
+        Scheduler.run(identity_prog, horizon=2, optimize=True),
+        ([True, True], [False, False]) * 3,
+    )
+
+  def test_top_level_control_exports_signatures_on_base_and_bare_node(self):
+    for sym in ('case', 'default', 'last', 'state', 'unless', 'until'):
+      self.assertIn(sym, psyre.__all__)
+      self.assertTrue(hasattr(psyre, sym))
+    self.assertIs(psyre.automaton.last, psyre.match.last)
+    self.assertIs(psyre.last, psyre.match.last)
+
+    # Primitive dispatchers expose concrete `inspect.Signature` objects.
+    for fn, params in (
+        (psyre.fby, ['init', 'x', 'n', 'name']),
+        (psyre.when, ['c', 'i', 'values', 'negated', 'selector', 'name']),
+        (psyre.buffer, ['i', 'pull_p', 'push_p', 'size', 'name']),
+        (psyre.current, ['b', 'i', 'default', 'name']),
+    ):
+      self.assertEqual(list(inspect.signature(fn).parameters), params)
+
+    @psyre_node
+    def my_scope(x):
+      return fby(init=0, x=x)
+
+    def prog():
+      base_seq = Stream.on_base([10, 20, 30, 40])
+      with match(Stream([False, True, False, True])) as m:
+        with case(True):
+          m.out = my_scope(base_seq)
+        with case(False):
+          m.out = -1
+      return m.out
+
+    g = build_graph(prog, optimize=False)
+    self.assertTrue(any(n.name.startswith('my_scope/') for n in g.nodes))
+    self.assertEqual(Scheduler.run_graph(g, horizon=4), [-1, 0, -1, 20])
+
+    # `register_primitives` respects `sync_primitives.__all__` (no `sys` leak).
+    self.assertNotIn('sys', common.primitives_registry[Semantics.SYNC])
+    self.assertIn('fby', common.primitives_registry[Semantics.SYNC])
+
+    # `RingBuffer.enqueue`/`dequeue` work alongside `pull`/`push` aliases.
+    rb = common.RingBuffer(2)
+    rb.enqueue('a')
+    self.assertEqual(rb.dequeue(), 'a')
 
 
 if __name__ == '__main__':

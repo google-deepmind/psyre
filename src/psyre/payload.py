@@ -13,27 +13,16 @@
 # limitations under the License.
 """First-order payload, array/scalar inspection, PyTree, and call-plan helpers.
 
-Dependency-free leaf module providing object-, scalar-, array-, and
-container-level machinery used across core `psyre` without importing `numpy` or
-`jax` (array inspection reads only `.shape` and `.dtype` metadata so JAX device
-buffers are never transferred to the host):
-
-* Scalar/array predicates and NumPy NEP-13/NEP-18 non-mutability/purity guards
-  (`is_array_object`, `is_numpy_bool`, `is_numpy_scalar`, `is_nan_scalar`,
-  `is_builtin_scalar_value`, `reject_numpy_inplace_ufunc`,
-  `reject_numpy_mutating_func`, `is_pure_numpy_func`).
-* `reject_callable`: enforces strict first-order stream payloads (rejecting any
-  callable directly or inside nested containers, with cycle protection).
-* `register_pytree_node` / `unregister_pytree_node`: extensible PyTree registry
-  matching the `(flatten_fn, unflatten_fn)` contract of `jax.tree_util`.
-* `CombCallPlan` and `partition_comb_args`: splits nested dynamic `Stream` /
-  thunk leaves from static arguments and reconstructs `(args, kwargs)` per tick.
+Dependency-free leaf module used across core `psyre` and optional backends
+(`psyre.numpy`, `psyre.jax`) without importing `numpy` or `jax` (array checks
+inspect only `.shape` and `.dtype` metadata so device buffers never sync to
+host).
 """
 
 from __future__ import annotations
 
 import collections
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 import dataclasses
 import enum
 import functools
@@ -46,6 +35,8 @@ from typing import Any
 STREAM_MARKER_ATTR = '_psyre_is_stream'
 SENTINEL_MARKER_ATTR = '_psyre_is_sentinel'
 LAZY_THUNK_MARKER_ATTR = '_psyre_is_lazy_thunk'
+BLOCK_HANDLE_MARKER_ATTR = '_psyre_is_block_handle'
+CALL_PLAN_KWARG = '_psyre_call_plan'
 
 BUILTIN_SCALAR_TYPES = frozenset({
     type(None),
@@ -58,30 +49,21 @@ BUILTIN_SCALAR_TYPES = frozenset({
     bytearray,
 })
 
-_ENUM_STANDARD_EQ = (object.__eq__, int.__eq__, str.__eq__, enum.Enum.__eq__)
-_ENUM_STANDARD_NE = (object.__ne__, int.__ne__, str.__ne__, enum.Enum.__ne__)
-_ENUM_STANDARD_LT = (object.__lt__, int.__lt__, str.__lt__)
-_ENUM_STANDARD_LE = (object.__le__, int.__le__, str.__le__)
-_ENUM_STANDARD_GT = (object.__gt__, int.__gt__, str.__gt__)
-_ENUM_STANDARD_GE = (object.__ge__, int.__ge__, str.__ge__)
+_ENUM_STANDARD_CMP = (
+    ('__eq__', (object.__eq__, int.__eq__, str.__eq__, enum.Enum.__eq__)),
+    ('__ne__', (object.__ne__, int.__ne__, str.__ne__, enum.Enum.__ne__)),
+    ('__lt__', (object.__lt__, int.__lt__, str.__lt__)),
+    ('__le__', (object.__le__, int.__le__, str.__le__)),
+    ('__gt__', (object.__gt__, int.__gt__, str.__gt__)),
+    ('__ge__', (object.__ge__, int.__ge__, str.__ge__)),
+)
 
-NUMPY_UFUNC_METHODS = frozenset({
-    '__call__',
-    'reduce',
-    'accumulate',
-    'reduceat',
-    'outer',
-})
-
-MUTATING_NUMPY_FUNCS = frozenset({
-    'copyto',
-    'fill_diagonal',
-    'place',
-    'put',
-    'put_along_axis',
-    'putmask',
-})
-
+NUMPY_UFUNC_METHODS = frozenset(
+    {'__call__', 'reduce', 'accumulate', 'reduceat', 'outer'}
+)
+MUTATING_NUMPY_FUNCS = frozenset(
+    {'copyto', 'fill_diagonal', 'place', 'put', 'put_along_axis', 'putmask'}
+)
 _IMPURE_NUMPY_FUNC_NAMES = frozenset({
     'empty',
     'empty_like',
@@ -96,7 +78,6 @@ _IMPURE_NUMPY_FUNC_NAMES = frozenset({
     'savez_compressed',
     'tofile',
 })
-
 _NON_SYNC_FUNC_FLAGS = (
     inspect.CO_VARARGS
     | inspect.CO_VARKEYWORDS
@@ -105,15 +86,22 @@ _NON_SYNC_FUNC_FLAGS = (
     | inspect.CO_ITERABLE_COROUTINE
     | inspect.CO_ASYNC_GENERATOR
 )
-
-CALL_PLAN_KWARG = '_psyre_call_plan'
+_QR_PAIR_MODES = frozenset({'reduced', 'complete', 'raw', 'full', 'f'})
 
 PyTreeFlattenFn = Callable[[Any], tuple[Sequence[Any], Any]]
 PyTreeUnflattenFn = Callable[[Any, Sequence[Any]], Any]
+NoutSpec = int | Callable[[tuple[Any, ...], Mapping[str, Any]], int]
 
 _pytree_registry: dict[
     type[Any], tuple[PyTreeFlattenFn, PyTreeUnflattenFn]
 ] = {}
+
+
+def get_pytree_node(
+    cls: type[Any],
+) -> tuple[PyTreeFlattenFn, PyTreeUnflattenFn] | None:
+  """Returns registered `(flatten, unflatten)` hooks for `cls`, or `None`."""
+  return _pytree_registry.get(cls)
 
 
 def is_stream_obj(value: Any) -> bool:
@@ -129,6 +117,11 @@ def is_sentinel_obj(value: Any) -> bool:
 def is_lazy_thunk_obj(value: Any) -> bool:
   """Returns True if `value` is a `LazyThunk` proxy (no circular import)."""
   return bool(getattr(type(value), LAZY_THUNK_MARKER_ATTR, False))
+
+
+def is_block_handle_obj(value: Any) -> bool:
+  """Returns True if `value` is a `BlockHandle` namespace."""
+  return bool(getattr(type(value), BLOCK_HANDLE_MARKER_ATTR, False))
 
 
 def is_callable_target(value: Any) -> bool:
@@ -162,17 +155,19 @@ def exact_value_key(value: Any) -> Any | None:
   ):
     return None
   cls = type(value)
-  if isinstance(value, tuple):
-    parts = tuple(exact_value_key(item) for item in value)
+  if isinstance(value, (slice, tuple, frozenset)):
+    seq = (
+        (value.start, value.stop, value.step)
+        if isinstance(value, slice)
+        else value
+    )
+    parts = tuple(exact_value_key(item) for item in seq)
     if any(p is None for p in parts):
       return None
-    return (cls, parts)
-  if isinstance(value, frozenset):
-    items = [exact_value_key(item) for item in value]
-    if any(p is None for p in items):
-      return None
+    if isinstance(value, (slice, tuple)):
+      return (cls, parts)
     try:
-      return (cls, frozenset(items))
+      return (cls, frozenset(parts))
     except (TypeError, ValueError, RuntimeError):
       return None
   key = (cls, value, zero_sign_key(value))
@@ -207,10 +202,9 @@ def is_numpy_bool_array_scalar(value: Any) -> bool:
 def is_numpy_scalar(value: Any) -> bool:
   """Returns True for NumPy scalar values (`np.generic`) without importing."""
   cls = type(value)
-  if cls in BUILTIN_SCALAR_TYPES:
-    return False
   return (
-      cls.__module__ == 'numpy'
+      cls not in BUILTIN_SCALAR_TYPES
+      and cls.__module__ == 'numpy'
       and cls.__name__ != 'ndarray'
       and hasattr(cls, 'item')
       and getattr(value, 'ndim', None) == 0
@@ -218,17 +212,7 @@ def is_numpy_scalar(value: Any) -> bool:
 
 
 def is_array_object(value: Any) -> bool:
-  """Returns True for dense array/tracer objects (e.g. `ndarray`, `jax.Array`).
-
-  Reads only `.shape` and `.dtype` metadata so JAX device buffers are never
-  transferred to host.
-
-  Args:
-    value: Candidate Python object to inspect.
-
-  Returns:
-    `True` iff `value` exposes a tuple `.shape` and non-`None` `.dtype`.
-  """
+  """Returns True for dense array/tracer objects via `.shape` and `.dtype`."""
   cls = type(value)
   if (
       cls in BUILTIN_SCALAR_TYPES
@@ -236,21 +220,17 @@ def is_array_object(value: Any) -> bool:
       or getattr(cls, SENTINEL_MARKER_ATTR, False)
       or getattr(cls, LAZY_THUNK_MARKER_ATTR, False)
       or is_numpy_scalar(value)
-      or isinstance(
-          value,
-          (enum.Enum, tuple, list, set, frozenset, Mapping),
-      )
+      or isinstance(value, (enum.Enum, tuple, list, set, frozenset, Mapping))
   ):
     return False
-  has_cls_attr = (
-      getattr(cls, 'shape', None) is not None
-      or getattr(cls, 'dtype', None) is not None
-  )
-  if not has_cls_attr and 'shape' not in getattr(value, '__dict__', ()):
+  if (
+      getattr(cls, 'shape', None) is None
+      and getattr(cls, 'dtype', None) is None
+      and 'shape' not in getattr(value, '__dict__', ())
+  ):
     return False
   try:
-    shape = getattr(value, 'shape', None)
-    dtype = getattr(value, 'dtype', None)
+    shape, dtype = getattr(value, 'shape', None), getattr(value, 'dtype', None)
   except (AttributeError, TypeError, ValueError, RuntimeError):
     return False
   return isinstance(shape, tuple) and dtype is not None
@@ -267,13 +247,14 @@ def is_nan_scalar(value: Any) -> bool:
   return False
 
 
+def is_int_axis(value: Any) -> bool:
+  """Returns True when `value` is an `int` axis (rejecting `bool`)."""
+  return isinstance(value, int) and not isinstance(value, bool)
+
+
 def is_int_ge(value: Any, minimum: int) -> bool:
   """Returns True when `value` is a non-bool `int` with `value >= minimum`."""
-  return (
-      not isinstance(value, bool)
-      and isinstance(value, int)
-      and value >= minimum
-  )
+  return is_int_axis(value) and value >= minimum
 
 
 def validate_non_negative_int(k: int, op_name: str = 'value') -> int:
@@ -290,6 +271,38 @@ def validate_positive_int(n: int, label: str = 'value') -> int:
   return n
 
 
+def decompose_registered_pytree(
+    value: Any,
+) -> tuple[type[Any], tuple[Any, ...], Any, PyTreeUnflattenFn] | None:
+  """Flattens `value` if its exact type is registered in `_pytree_registry`."""
+  cls = type(value)
+  reg = _pytree_registry.get(cls)
+  if reg is None:
+    return None
+  flatten_fn, unflatten_fn = reg
+  children, aux = flatten_fn(value)
+  return cls, tuple(children), aux, unflatten_fn
+
+
+def _is_traversable_container(value: Any) -> bool:
+  return (
+      isinstance(value, (tuple, list, set, frozenset, Mapping, slice))
+      or type(value) in _pytree_registry
+  )
+
+
+def _iter_container_items(value: Any) -> Iterable[Any]:
+  if isinstance(value, Mapping):
+    return itertools.chain(value.keys(), value.values())
+  if isinstance(value, slice):
+    return (value.start, value.stop, value.step)
+  reg = _pytree_registry.get(type(value))
+  if reg is not None:
+    children, _ = reg[0](value)
+    return children
+  return value
+
+
 def contains_stream_or_thunk(
     value: Any,
     seen: set[int] | None = None,
@@ -301,7 +314,7 @@ def contains_stream_or_thunk(
     return True
   if include_zero_arg_fn and is_zero_arg_function(value):
     return True
-  if not isinstance(value, (tuple, list, set, frozenset, Mapping)):
+  if is_block_handle_obj(value) or not _is_traversable_container(value):
     return False
   active = set() if seen is None else seen
   obj_id = id(value)
@@ -309,44 +322,36 @@ def contains_stream_or_thunk(
     return False
   active.add(obj_id)
   try:
-    items = (
-        itertools.chain(value.keys(), value.values())
-        if isinstance(value, Mapping)
-        else value
-    )
     return any(
         contains_stream_or_thunk(
             item, active, include_zero_arg_fn=include_zero_arg_fn
         )
-        for item in items
+        for item in _iter_container_items(value)
     )
   finally:
     active.discard(obj_id)
 
 
 def _is_non_scalar_array(value: Any) -> bool:
-  """Returns True for arrays whose `==` should not be invoked as scalars."""
-  # Preserves 0-D `np.ndarray` comparisons (which return `np.bool_`) while
-  # skipping non-0-D arrays and non-NumPy array objects (such as `jax.Array`
-  # or duck arrays) to avoid unnecessary elementwise/device evaluation.
-  if not is_array_object(value):
-    return False
-  return bool(value.shape) or type(value).__module__ != 'numpy'
+  return is_array_object(value) and (
+      bool(value.shape) or type(value).__module__ != 'numpy'
+  )
 
 
 def safe_scalar_eq(av: Any, bv: Any) -> bool:
   """Evaluates `av == bv` safely without `Stream`/array/exception pitfalls."""
-  if _is_non_scalar_array(av) or _is_non_scalar_array(bv):
-    return False
-  if contains_stream_or_thunk(av) or contains_stream_or_thunk(bv):
+  if (
+      _is_non_scalar_array(av)
+      or _is_non_scalar_array(bv)
+      or contains_stream_or_thunk(av)
+      or contains_stream_or_thunk(bv)
+  ):
     return False
   try:
     eq = av == bv
   except (TypeError, ValueError, RuntimeError):
     return False
-  if isinstance(eq, bool):
-    return eq
-  if is_numpy_bool(eq):
+  if isinstance(eq, bool) or is_numpy_bool(eq):
     return bool(eq)
   return False
 
@@ -356,32 +361,22 @@ def is_builtin_scalar_value(value: Any) -> bool:
   cls = type(value)
   if cls in BUILTIN_SCALAR_TYPES:
     return True
-  if isinstance(value, enum.Enum):
-    return (
-        cls.__eq__ in _ENUM_STANDARD_EQ
-        and cls.__ne__ in _ENUM_STANDARD_NE
-        and cls.__lt__ in _ENUM_STANDARD_LT
-        and cls.__le__ in _ENUM_STANDARD_LE
-        and cls.__gt__ in _ENUM_STANDARD_GT
-        and cls.__ge__ in _ENUM_STANDARD_GE
-    )
-  return False
-
-
-def _has_non_null_out(out: Any) -> bool:
-  """Returns True when a NumPy `out=` argument specifies a destination array."""
-  if out is None:
-    return False
-  if isinstance(out, tuple):
-    return any(item is not None for item in out)
-  return True
+  return isinstance(value, enum.Enum) and all(
+      getattr(cls, op) in allowed for op, allowed in _ENUM_STANDARD_CMP
+  )
 
 
 def reject_out_kwarg(
     fn_name: str, kwargs: Mapping[str, Any], *, kind: str = 'function'
 ) -> None:
   """Rejects a non-`None` in-place `out=` destination keyword argument."""
-  if 'out' in kwargs and _has_non_null_out(kwargs['out']):
+  out = kwargs.get('out')
+  has_out = (
+      any(item is not None for item in out)
+      if isinstance(out, tuple)
+      else out is not None
+  )
+  if has_out:
     raise TypeError(
         f"In-place 'out=' argument is not supported on Psyre Streams "
         f'({kind} {fn_name!r}).'
@@ -390,9 +385,11 @@ def reject_out_kwarg(
 
 def strip_null_out(kwargs: Mapping[str, Any]) -> dict[str, Any]:
   """Returns a copy of `kwargs` with any validated null `out` key removed."""
-  if 'out' in kwargs:
-    return {k: v for k, v in kwargs.items() if k != 'out'}
-  return dict(kwargs)
+  return (
+      {k: v for k, v in kwargs.items() if k != 'out'}
+      if 'out' in kwargs
+      else dict(kwargs)
+  )
 
 
 def reject_numpy_inplace_ufunc(
@@ -430,15 +427,58 @@ def is_from_package(obj: Any, package: str) -> bool:
 def is_pure_numpy_func(func: Any) -> bool:
   """Returns True if `func` is a deterministic, non-I/O NumPy function."""
   mod = getattr(func, '__module__', '') or ''
-  fname = getattr(func, '__name__', '')
-  if mod.startswith('numpy.random') or fname in _IMPURE_NUMPY_FUNC_NAMES:
-    return False
-  return is_from_package(func, 'numpy')
+  return (
+      not mod.startswith('numpy.random')
+      and getattr(func, '__name__', '') not in _IMPURE_NUMPY_FUNC_NAMES
+      and is_from_package(func, 'numpy')
+  )
 
 
 def is_namedtuple(value: Any) -> bool:
   """Returns True when `value` is a `NamedTuple` instance."""
   return isinstance(value, tuple) and hasattr(type(value), '_fields')
+
+
+def is_namedtuple_type(cls: Any) -> bool:
+  """Returns True when `cls` is a `NamedTuple` class."""
+  return isinstance(cls, type) and issubclass(cls, tuple) and hasattr(
+      cls, '_fields'
+  )
+
+
+def iter_streams(
+    value: Any, seen: set[int] | None = None
+) -> Iterator[Any]:
+  """Yields `Stream` leaves inside nested containers, skipping `BlockHandle`."""
+  if is_stream_obj(value):
+    yield value
+    return
+  if is_block_handle_obj(value) or not isinstance(
+      value, (tuple, list, Mapping)
+  ):
+    return
+  active = set() if seen is None else seen
+  obj_id = id(value)
+  if obj_id in active:
+    return
+  active.add(obj_id)
+  try:
+    if isinstance(value, Mapping):
+      try:
+        items: Iterable[Any] = value.values()
+      except Exception:  # pylint: disable=broad-exception-caught
+        return
+    else:
+      items = value
+    for item in items:
+      yield from iter_streams(item, active)
+  finally:
+    active.discard(obj_id)
+
+
+def contains_stream(value: Any) -> bool:
+  """Returns True when `value` is or encloses at least one `Stream` leaf."""
+  return next(iter_streams(value), None) is not None
 
 
 def is_zero_arg_function(val: Any) -> bool:
@@ -459,34 +499,16 @@ def reject_callable(
     label: str = 'Stream value',
     reject_streams: bool = False,
 ) -> None:
-  """Raises TypeError if `value` is or encloses a callable (or `Stream`).
-
-  Psyre streams are strictly first-order: functions, methods, classes/types,
-  and callable objects are rejected as stream payloads (directly or nested
-  inside `tuple`, `list`, `set`, `frozenset`, or `Mapping` containers). When
-  `reject_streams=True`, nested `Stream` instances are also rejected in the
-  same traversal (preserving `LazyThunk`/callable error precedence).
-
-  Args:
-    value: Candidate payload value to check.
-    label: Subject label prefix used in `TypeError` messages.
-    reject_streams: When True, also reject any `Stream` object encountered.
-
-  Raises:
-    TypeError: If `value` or any nested container item is a `LazyThunk`,
-      callable, or (when `reject_streams=True`) a `Stream`.
-  """
+  """Raises `TypeError` if `value` encloses a callable (or nested `Stream`)."""
   if is_sentinel_obj(value) or type(value) in BUILTIN_SCALAR_TYPES:
     return
   active: set[int] | None = None
   has_stream = False
 
-  def check(v: Any) -> None:
+  def _check(v: Any) -> None:
     nonlocal active, has_stream
-    if is_sentinel_obj(v):
-      return
     cls = type(v)
-    if cls in BUILTIN_SCALAR_TYPES:
+    if is_sentinel_obj(v) or cls in BUILTIN_SCALAR_TYPES:
       return
     if is_lazy_thunk_obj(v):
       raise TypeError(
@@ -501,7 +523,7 @@ def reject_callable(
           f'{label} cannot contain a callable ({cls.__name__}); Psyre streams '
           'are first-order.'
       )
-    if not isinstance(v, (tuple, list, set, frozenset, Mapping)):
+    if not _is_traversable_container(v):
       return
     if active is None:
       active = set()
@@ -510,17 +532,12 @@ def reject_callable(
       return
     active.add(obj_id)
     try:
-      items = (
-          itertools.chain(v.keys(), v.values())
-          if isinstance(v, Mapping)
-          else v
-      )
-      for item in items:
-        check(item)
+      for item in _iter_container_items(v):
+        _check(item)
     finally:
       active.discard(obj_id)
 
-  check(value)
+  _check(value)
   if has_stream:
     raise TypeError(
         f'{label} cannot contain a Stream instance; Psyre streams are '
@@ -533,21 +550,7 @@ def register_pytree_node(
     flatten_fn: PyTreeFlattenFn,
     unflatten_fn: PyTreeUnflattenFn,
 ) -> None:
-  """Registers a custom container type for `@psyre_comb` PyTree flattening.
-
-  Matches the `(flatten_fn, unflatten_fn)` contract of
-  `jax.tree_util.register_pytree_node` so JAX/Flax/Equinox or user containers
-  can plug into Stage-1 argument flattening without adding a hard `jax`
-  dependency to core `psyre`.
-
-  Args:
-    node_type: Concrete Python class to treat as a PyTree internal node.
-    flatten_fn: Callable mapping `node -> (children, aux_data)`.
-    unflatten_fn: Callable mapping `(aux_data, children) -> node`.
-
-  Raises:
-    TypeError: If `node_type` is not a `type` or handlers are not callable.
-  """
+  """Registers a custom container type for `@psyre_comb` PyTree flattening."""
   if not isinstance(node_type, type):
     raise TypeError(
         f'node_type must be a class/type, got {type(node_type).__name__}.'
@@ -560,13 +563,6 @@ def register_pytree_node(
 def unregister_pytree_node(node_type: type[Any]) -> None:
   """Removes a previously registered custom PyTree node type, if present."""
   _pytree_registry.pop(node_type, None)
-
-
-def lookup_pytree_node(
-    node_type: type[Any],
-) -> tuple[PyTreeFlattenFn, PyTreeUnflattenFn] | None:
-  """Returns the registered `(flatten_fn, unflatten_fn)` pair or `None`."""
-  return _pytree_registry.get(node_type)
 
 
 class PlanNode:
@@ -593,82 +589,64 @@ def _materialize_item(item: Any, values: Sequence[Any]) -> Any:
   return item.materialize(values) if isinstance(item, PlanNode) else item
 
 
-@dataclasses.dataclass(frozen=True, slots=True)
-class SeqTemplate(PlanNode):
-  """Template reconstructing a `tuple`, `list`, or `NamedTuple` container."""
-
-  seq_type: type[Any]
-  items: tuple[Any, ...]
-  named: bool = False
-
-  def materialize(self, values: Sequence[Any]) -> Any:
-    elems = (_materialize_item(x, values) for x in self.items)
-    if self.named:
-      return self.seq_type(*elems)
-    return list(elems) if self.seq_type is list else tuple(elems)
+def _rebuild_tuple(aux: Any, xs: Sequence[Any]) -> tuple[Any, ...]:
+  del aux
+  return tuple(xs)
 
 
-@dataclasses.dataclass(frozen=True, slots=True)
-class DictTemplate(PlanNode):
-  """Template reconstructing a `dict` or `Mapping` with dynamic values."""
-
-  mapping_type: type[Any]
-  items: tuple[tuple[Any, Any], ...]
-
-  def materialize(self, values: Sequence[Any]) -> Any:
-    if self.mapping_type is types.MappingProxyType:
-      return types.MappingProxyType(
-          {k: _materialize_item(v, values) for k, v in self.items}
-      )
-    if self.mapping_type is collections.OrderedDict:
-      return collections.OrderedDict(
-          (k, _materialize_item(v, values)) for k, v in self.items
-      )
-    return {k: _materialize_item(v, values) for k, v in self.items}
+def _rebuild_list(aux: Any, xs: Sequence[Any]) -> list[Any]:
+  del aux
+  return list(xs)
 
 
-@dataclasses.dataclass(frozen=True, slots=True)
-class SliceTemplate(PlanNode):
-  """Template reconstructing a `slice` with dynamic start/stop/step."""
+def _rebuild_namedtuple(cls: type[Any], xs: Sequence[Any]) -> Any:
+  return cls(*xs)
 
-  start: Any
-  stop: Any
-  step: Any
 
-  def materialize(self, values: Sequence[Any]) -> slice:
-    return slice(
-        _materialize_item(self.start, values),
-        _materialize_item(self.stop, values),
-        _materialize_item(self.step, values),
-    )
+def _rebuild_dict(keys: tuple[Any, ...], xs: Sequence[Any]) -> dict[Any, Any]:
+  return dict(zip(keys, xs))
+
+
+def _rebuild_ordered_dict(
+    keys: tuple[Any, ...], xs: Sequence[Any]
+) -> collections.OrderedDict[Any, Any]:
+  return collections.OrderedDict(zip(keys, xs))
+
+
+def _rebuild_mapping_proxy(
+    keys: tuple[Any, ...], xs: Sequence[Any]
+) -> types.MappingProxyType[Any, Any]:
+  return types.MappingProxyType(dict(zip(keys, xs)))
+
+
+def _rebuild_slice(aux: Any, xs: Sequence[Any]) -> slice:
+  del aux
+  return slice(xs[0], xs[1], xs[2])
+
+
+_MAPPING_REBUILDERS = {
+    types.MappingProxyType: _rebuild_mapping_proxy,
+    collections.OrderedDict: _rebuild_ordered_dict,
+}
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
-class CustomNodeTemplate(PlanNode):
-  """Template reconstructing a registered custom PyTree node."""
+class ContainerTemplate(PlanNode):
+  """Frozen template reconstructing any container, slice, or custom PyTree."""
 
-  node_type: type[Any]
-  unflatten_fn: PyTreeUnflattenFn
-  aux_data: Any
+  rebuild: PyTreeUnflattenFn
+  aux: Any
   children: tuple[Any, ...]
 
   def materialize(self, values: Sequence[Any]) -> Any:
-    return self.unflatten_fn(
-        self.aux_data,
-        tuple(_materialize_item(c, values) for c in self.children),
+    return self.rebuild(
+        self.aux, tuple(_materialize_item(c, values) for c in self.children)
     )
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class CombCallPlan:
-  """Frozen call template rebuilding `(args, kwargs)` from flat stream inputs.
-
-  Attributes:
-    args_template: Tuple of static values and `PlanNode` slots for positional
-      arguments.
-    kwargs_template: Tuple of `(name, value_or_plan_node)` pairs for keyword
-      arguments.
-  """
+  """Frozen call template rebuilding `(args, kwargs)` from flat stream inputs."""
 
   args_template: tuple[Any, ...]
   kwargs_template: tuple[tuple[str, Any], ...]
@@ -677,13 +655,12 @@ class CombCallPlan:
       self, values: Sequence[Any]
   ) -> tuple[tuple[Any, ...], dict[str, Any]]:
     """Materializes runtime `(args, kwargs)` from per-tick stream `values`."""
-    call_args = tuple(
-        _materialize_item(item, values) for item in self.args_template
+    return (
+        tuple(_materialize_item(item, values) for item in self.args_template),
+        {k: _materialize_item(v, values) for k, v in self.kwargs_template}
+        if self.kwargs_template
+        else {},
     )
-    call_kwargs = {
-        k: _materialize_item(v, values) for k, v in self.kwargs_template
-    }
-    return call_args, call_kwargs
 
 
 def materialize_comb_call(
@@ -705,30 +682,49 @@ def is_dynamic_leaf(val: Any) -> bool:
   )
 
 
+_MAPPING_REBUILDER_SET = frozenset(
+    (_rebuild_dict, *_MAPPING_REBUILDERS.values())
+)
+
+
+def _decompose_container(
+    val: Any,
+) -> tuple[PyTreeUnflattenFn, Any, tuple[Any, ...]] | None:
+  """Splits one PyTree container into `(rebuild, aux, children)`, or `None`."""
+  cls = type(val)
+  if cls in BUILTIN_SCALAR_TYPES:
+    return None
+  if isinstance(val, slice):
+    return _rebuild_slice, None, (val.start, val.stop, val.step)
+  reg = _pytree_registry.get(cls)
+  if reg is not None:
+    children, aux = reg[0](val)
+    return reg[1], aux, tuple(children)
+  if isinstance(val, tuple):
+    if is_namedtuple(val):
+      return _rebuild_namedtuple, cls, val
+    return _rebuild_tuple, None, val
+  if isinstance(val, list):
+    return _rebuild_list, None, tuple(val)
+  if isinstance(val, Mapping):
+    return (
+        _MAPPING_REBUILDERS.get(cls, _rebuild_dict),
+        tuple(val.keys()),
+        tuple(val.values()),
+    )
+  return None
+
+
 def _build_template(
     val: Any, dyn_inputs: list[Any], active: set[int] | None = None
 ) -> Any:
-  """Replaces nested dynamic leaves in `val` with `DynamicSlot` markers."""
-  # Single bottom-up pass tracking `len(dyn_inputs)`: subtrees that add no
-  # dynamic leaves stay verbatim (no `PlanNode` allocated), and custom PyTree
-  # `flatten_fn` callbacks run at most once per node.
+  """Single-pass bottom-up replacement of dynamic leaves with `DynamicSlot`."""
   if is_dynamic_leaf(val):
     idx = len(dyn_inputs)
     dyn_inputs.append(val)
     return DynamicSlot(idx)
   cls = type(val)
   if cls in BUILTIN_SCALAR_TYPES:
-    return val
-  if isinstance(val, slice):
-    start_len = len(dyn_inputs)
-    start = _build_template(val.start, dyn_inputs, active)
-    stop = _build_template(val.stop, dyn_inputs, active)
-    step = _build_template(val.step, dyn_inputs, active)
-    if len(dyn_inputs) == start_len:
-      return val
-    return SliceTemplate(start=start, stop=stop, step=step)
-  reg = _pytree_registry.get(cls)
-  if reg is None and not isinstance(val, (tuple, list, Mapping)):
     return val
   seen = set() if active is None else active
   obj_id = id(val)
@@ -739,41 +735,116 @@ def _build_template(
           f'supported ({cls.__name__}).'
       )
     return val
+  parts = _decompose_container(val)
+  if parts is None:
+    return val
+  rebuild, aux, raw_children = parts
   seen.add(obj_id)
   try:
     start_len = len(dyn_inputs)
-    if reg is not None:
-      flatten_fn, unflatten_fn = reg
-      children, aux_data = flatten_fn(val)
-      tmpl_children = tuple(
-          _build_template(c, dyn_inputs, seen) for c in children
-      )
-      if len(dyn_inputs) == start_len:
-        return val
-      return CustomNodeTemplate(
-          node_type=cls,
-          unflatten_fn=unflatten_fn,
-          aux_data=aux_data,
-          children=tmpl_children,
-      )
-    if isinstance(val, (tuple, list)):
-      items = tuple(_build_template(x, dyn_inputs, seen) for x in val)
-      if len(dyn_inputs) == start_len:
-        return val
-      named = isinstance(val, tuple) and is_namedtuple(val)
-      return SeqTemplate(
-          cls if named else (list if isinstance(val, list) else tuple),
-          items,
-          named=named,
-      )
-    pairs = tuple(
-        (k, _build_template(v, dyn_inputs, seen)) for k, v in val.items()
+    tmpl_children = tuple(
+        _build_template(c, dyn_inputs, seen) for c in raw_children
     )
     if len(dyn_inputs) == start_len:
       return val
-    return DictTemplate(cls, pairs)
+    return ContainerTemplate(rebuild, aux, tmpl_children)
   finally:
     seen.discard(obj_id)
+
+
+def _flatten_spec_value(
+    tmpl: Any, value: Any, out: list[Any], *, exact: bool = False
+) -> None:
+  """Flattens `value` into `out`, validating structure against `tmpl`."""
+  if isinstance(tmpl, DynamicSlot):
+    if (
+        exact
+        and not is_dynamic_leaf(value)
+        and _decompose_container(value) is not None
+    ):
+      raise ValueError(
+          f'Expected PyTree leaf, got container {type(value).__name__}.'
+      )
+    out.append(value)
+    return
+  if tmpl.rebuild in _MAPPING_REBUILDER_SET:
+    if (
+        not isinstance(value, Mapping)
+        or len(value) != len(tmpl.aux)
+        or not all(k in value for k in tmpl.aux)
+    ):
+      raise ValueError(
+          f'unpack_stream expected mapping with keys {tmpl.aux!r}, '
+          f'got {type(value).__name__}.'
+      )
+    children: tuple[Any, ...] = tuple(value[k] for k in tmpl.aux)
+  else:
+    parts = _decompose_container(value)
+    if (
+        parts is None
+        or parts[0] != tmpl.rebuild
+        or parts[1] != tmpl.aux
+        or len(parts[2]) != len(tmpl.children)
+    ):
+      raise ValueError(
+          f'unpack_stream structure mismatch for {type(value).__name__}.'
+      )
+    children = parts[2]
+  for child_tmpl, child_val in zip(tmpl.children, children, strict=True):
+    _flatten_spec_value(child_tmpl, child_val, out, exact=exact)
+
+
+def _build_spec_template(spec: Any, count: list[int], seen: set[int]) -> Any:
+  """Compiles an example PyTree `spec` into `ContainerTemplate`/`DynamicSlot`."""
+  if not is_dynamic_leaf(spec):
+    obj_id = id(spec)
+    if obj_id in seen:
+      raise ValueError(
+          'Cyclic container in PyTree spec is not supported '
+          f'({type(spec).__name__}).'
+      )
+    parts = _decompose_container(spec)
+    if parts is not None:
+      rebuild, aux, raw_children = parts
+      seen.add(obj_id)
+      try:
+        children = tuple(
+            _build_spec_template(c, count, seen) for c in raw_children
+        )
+        return ContainerTemplate(rebuild, aux, children)
+      finally:
+        seen.discard(obj_id)
+  slot = DynamicSlot(count[0])
+  count[0] += 1
+  return slot
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class PyTreeSpec:
+  """Compiled zero-dependency PyTree layout for `unpack_stream`."""
+
+  template: Any
+  num_leaves: int
+
+  def unflatten(self, leaves: Sequence[Any]) -> Any:
+    """Rebuilds the container tree from `num_leaves` leaf values."""
+    if len(leaves) != self.num_leaves:
+      raise ValueError(
+          f'Expected {self.num_leaves} leaves, got {len(leaves)}.'
+      )
+    return _materialize_item(self.template, leaves)
+
+  def flatten_up_to(self, value: Any, *, exact: bool = False) -> list[Any]:
+    """Extracts leaf values from `value`, validating against this layout."""
+    out: list[Any] = []
+    _flatten_spec_value(self.template, value, out, exact=exact)
+    return out
+
+
+def compile_pytree_spec(spec: Any) -> PyTreeSpec:
+  """Compiles an example PyTree `spec` into a reusable `PyTreeSpec`."""
+  count = [0]
+  return PyTreeSpec(_build_spec_template(spec, count, set()), count[0])
 
 
 def partition_comb_args(
@@ -784,23 +855,7 @@ def partition_comb_args(
     static_argnames: frozenset[str] = frozenset(),
     static_literals: bool = False,
 ) -> tuple[tuple[Any, ...], dict[str, Any]]:
-  """Partitions `(args, kwargs)` into flat stream `inputs` and `node.kwargs`.
-
-  Preserves the zero-overhead fast path (no `CombCallPlan`) when all positional
-  arguments are flat dynamic slots and all keyword arguments are static.
-
-  Args:
-    args: Positional arguments passed to the `@psyre_comb` wrapper.
-    kwargs: Keyword arguments passed to the `@psyre_comb` wrapper.
-    static_argnums: Zero-based positional indices kept verbatim as static args.
-    static_argnames: Keyword argument names kept verbatim as static args.
-    static_literals: When True, positional args containing no `Stream` or
-      Stage-1 thunk remain static literals inside `CombCallPlan` instead of
-      being promoted via `resolve_stream`.
-
-  Returns:
-    `(raw_inputs, node_kwargs)` tuple ready for `GraphBuilder.add_loop_node`.
-  """
+  """Partitions `(args, kwargs)` into flat stream `inputs` and `node.kwargs`."""
   if CALL_PLAN_KWARG in kwargs:
     raise ValueError(
         f'Keyword argument {CALL_PLAN_KWARG!r} is reserved for internal '
@@ -808,60 +863,48 @@ def partition_comb_args(
     )
   dyn_inputs: list[Any] = []
   args_template: list[Any] = []
-  # Fast path stays `needs_plan == False` when every positional arg maps 1:1
-  # to a flat `node.inputs[i]` slot and all kwargs are pure static scalars; on
-  # the slow path (`needs_plan == True`), all args/kwargs bundle into a single
-  # `CombCallPlan` stored under `node.kwargs[CALL_PLAN_KWARG]`.
   needs_plan = False
   for i, arg in enumerate(args):
     if i in static_argnums:
       args_template.append(arg)
       needs_plan = True
-    elif is_dynamic_leaf(arg):
-      slot = len(dyn_inputs)
-      dyn_inputs.append(arg)
-      args_template.append(DynamicSlot(slot))
+      continue
+    start_len = len(dyn_inputs)
+    tmpl = _build_template(arg, dyn_inputs)
+    if isinstance(tmpl, DynamicSlot):
+      args_template.append(tmpl)
+    elif len(dyn_inputs) > start_len or static_literals:
+      args_template.append(tmpl)
+      needs_plan = True
     else:
-      start_len = len(dyn_inputs)
-      tmpl = _build_template(arg, dyn_inputs)
-      if len(dyn_inputs) > start_len:
-        args_template.append(tmpl)
-        needs_plan = True
-      elif static_literals:
-        args_template.append(arg)
-        needs_plan = True
-      else:
-        slot = len(dyn_inputs)
-        dyn_inputs.append(arg)
-        args_template.append(DynamicSlot(slot))
+      args_template.append(DynamicSlot(len(dyn_inputs)))
+      dyn_inputs.append(arg)
 
   kw_pairs: list[tuple[str, Any]] = []
   for k, val in kwargs.items():
     if k in static_argnames:
       kw_pairs.append((k, val))
-    else:
-      start_len = len(dyn_inputs)
-      tmpl = _build_template(val, dyn_inputs)
-      if len(dyn_inputs) > start_len:
-        needs_plan = True
-      kw_pairs.append((k, tmpl))
+      continue
+    start_len = len(dyn_inputs)
+    tmpl = _build_template(val, dyn_inputs)
+    needs_plan = needs_plan or len(dyn_inputs) > start_len
+    kw_pairs.append((k, tmpl))
 
   if not needs_plan:
     return tuple(dyn_inputs), dict(kwargs)
-  plan = CombCallPlan(
-      args_template=tuple(args_template),
-      kwargs_template=tuple(kw_pairs),
-  )
-  return tuple(dyn_inputs), {CALL_PLAN_KWARG: plan}
+  return tuple(dyn_inputs), {
+      CALL_PLAN_KWARG: CombCallPlan(tuple(args_template), tuple(kw_pairs))
+  }
 
 
 def normalize_static_argnums(
     static_argnums: int | Iterable[int],
 ) -> frozenset[int]:
   """Normalizes `static_argnums` to a validated `frozenset[int]`."""
-  if isinstance(static_argnums, int) and not isinstance(static_argnums, bool):
-    validate_non_negative_int(static_argnums, 'static_argnums')
-    return frozenset({static_argnums})
+  if is_int_axis(static_argnums):
+    return frozenset(
+        {validate_non_negative_int(static_argnums, 'static_argnums')}  # type: ignore[arg-type]
+    )
   if isinstance(
       static_argnums, (bool, str, bytes, bytearray)
   ) or not isinstance(static_argnums, Iterable):
@@ -897,40 +940,22 @@ def normalize_static_argnames(
   return frozenset(names)
 
 
-# Shared pure-stdlib lifting helpers (zero numpy/jax dependency) used by
-# optional array backends (`psyre.numpy`, `psyre.jax`, `psyre.jax.lax`).
-
-NoutSpec = int | Callable[[tuple[Any, ...], Mapping[str, Any]], int]
+# Shared pure-stdlib lifting helpers used by `psyre.numpy` and `psyre.jax`.
 
 
 def _numpy_qr_nout(args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> int:
   mode = args[1] if len(args) > 1 else kwargs.get('mode', 'reduced')
-  if isinstance(mode, str) and mode in (
-      'reduced',
-      'complete',
-      'raw',
-      'full',
-      'f',
-  ):
-    return 2
-  return 1
+  return 2 if isinstance(mode, str) and mode in _QR_PAIR_MODES else 1
 
 
 def _numpy_svd_nout(args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> int:
   raw = args[2] if len(args) > 2 else kwargs.get('compute_uv', True)
-  if is_dynamic_leaf(raw):
-    return 1
-  return 3 if bool(raw) else 1
+  return 1 if is_dynamic_leaf(raw) or not bool(raw) else 3
 
 
 ARRAY_ELEMWISE_NOUT: types.MappingProxyType[str, NoutSpec] = (
-    types.MappingProxyType({
-        'divmod': 2,
-        'frexp': 2,
-        'modf': 2,
-    })
+    types.MappingProxyType({'divmod': 2, 'frexp': 2, 'modf': 2})
 )
-
 ARRAY_LINALG_NOUT: types.MappingProxyType[str, NoutSpec] = (
     types.MappingProxyType({
         'eig': 2,
@@ -954,11 +979,6 @@ def resolve_nout(
   return spec if isinstance(spec, int) else spec(args, kwargs)
 
 
-def is_int_axis(value: Any) -> bool:
-  """Returns True when `value` is an `int` axis (rejecting `bool`)."""
-  return isinstance(value, int) and not isinstance(value, bool)
-
-
 def validate_axis(axis: Any, label: str = 'axis') -> int:
   """Validates that `axis` is a plain `int` (not `bool`)."""
   if not is_int_axis(axis):
@@ -968,9 +988,7 @@ def validate_axis(axis: Any, label: str = 'axis') -> int:
 
 def validate_optional_axis(axis: Any, label: str = 'axis') -> int | None:
   """Validates that `axis` is an `int` (not `bool`) or `None`."""
-  if axis is None:
-    return None
-  if not is_int_axis(axis):
+  if axis is not None and not is_int_axis(axis):
     raise TypeError(
         f'{label} entries must be int or None, got {type(axis).__name__}.'
     )
@@ -1000,115 +1018,77 @@ def normalize_arg_axes(
   )
 
 
-def map_tree_with_axes(
-    value: Any,
-    axis_spec: Any,
-    leaf_fn: Callable[[Any, Any], Any],
-    *,
-    label: str = 'axes',
-    is_leaf: Callable[[Any], bool] | None = None,
-    error_cls: type[Exception] = ValueError,
-) -> Any:
-  """Walks a nested container / registered PyTree in lockstep with `axis_spec`.
-
-  Scalar `axis_spec` (`None` or `int`) broadcasts across all children. Supports
-  `tuple`, `namedtuple`, `list`, `Mapping`, and custom classes registered via
-  `register_pytree_node`.
-
-  Args:
-    value: Nested input or output tree.
-    axis_spec: Matching axis specification tree, or scalar `int | None`.
-    leaf_fn: Callback invoked as `leaf_fn(leaf_value, leaf_axis)`.
-    label: Label used in structure-mismatch error messages.
-    is_leaf: Optional predicate treating matching objects as leaves before
-      container descent (defaults to `is_dynamic_leaf`).
-    error_cls: Exception class raised on container structure mismatches.
-
-  Returns:
-    Reconstructed tree with leaves transformed by `leaf_fn`.
-  """
-  leaf_pred = is_dynamic_leaf if is_leaf is None else is_leaf
-  if value is None or leaf_pred(value):
-    return leaf_fn(value, axis_spec)
-  cls = type(value)
+def _split_lane_containers(
+    items: Sequence[Any],
+) -> (
+    tuple[
+        list[tuple[Any, ...]],
+        tuple[Any, ...],
+        Callable[[Sequence[Any]], Any],
+    ]
+    | None
+):
+  """Decomposes matching container lanes, or returns `None` for leaf values."""
+  first = items[0]
+  cls = type(first)
   reg = _pytree_registry.get(cls)
   if reg is not None:
     flatten_fn, unflatten_fn = reg
-    children, aux = flatten_fn(value)
-    if axis_spec is None or is_int_axis(axis_spec):
-      sub_axes = (axis_spec,) * len(children)
-    elif isinstance(axis_spec, cls) and type(axis_spec) is cls:  # pylint: disable=unidiomatic-typecheck
-      spec_children, spec_aux = flatten_fn(axis_spec)
-      if spec_aux != aux or len(spec_children) != len(children):
-        raise error_cls(
-            f'{label} {cls.__name__} structure does not match value.'
-        )
-      sub_axes = spec_children
-    else:
-      raise error_cls(
-          f'{label} must broadcast (int/None) or match {cls.__name__}.'
+    if any(type(it) is not cls for it in items):  # pylint: disable=unidiomatic-typecheck
+      raise ValueError(
+          'Batched lane outputs have mismatched PyTree node types: expected '
+          f'{cls.__name__}.'
       )
-    mapped = tuple(
-        map_tree_with_axes(
-            c, s, leaf_fn, label=label, is_leaf=leaf_pred, error_cls=error_cls
-        )
-        for c, s in zip(children, sub_axes)
+    flat = [flatten_fn(it) for it in items]
+    aux, arity = flat[0][1], len(flat[0][0])
+    if any(a != aux or len(ch) != arity for ch, a in flat):
+      raise ValueError(
+          'Batched lane outputs have mismatched PyTree structure for '
+          f'{cls.__name__}.'
+      )
+    return (
+        [tuple(ch) for ch, _ in flat],
+        tuple(range(arity)),
+        lambda xs: unflatten_fn(aux, tuple(xs)),
     )
-    return unflatten_fn(aux, mapped)
-  if isinstance(value, tuple):
-    if axis_spec is None or is_int_axis(axis_spec):
-      sub_axes = (axis_spec,) * len(value)
-    elif isinstance(axis_spec, tuple) and len(axis_spec) == len(value):
-      sub_axes = axis_spec
-    else:
-      raise error_cls(f'{label} tuple structure does not match argument tuple.')
-    items = tuple(
-        map_tree_with_axes(
-            v, s, leaf_fn, label=label, is_leaf=leaf_pred, error_cls=error_cls
-        )
-        for v, s in zip(value, sub_axes)
+  if isinstance(first, tuple):
+    named = is_namedtuple(first)
+    if named and any(type(it) is not cls for it in items):  # pylint: disable=unidiomatic-typecheck
+      raise ValueError(
+          'Batched lane outputs have mismatched NamedTuple types: expected '
+          f'{cls.__name__}.'
+      )
+    if not named and any(
+        not isinstance(it, tuple) or is_namedtuple(it) or len(it) != len(first)
+        for it in items
+    ):
+      raise ValueError(
+          'Batched lane outputs have mismatched tuple lengths or types.'
+      )
+    return (
+        list(items),
+        tuple(range(len(first))),
+        (lambda xs: cls(*xs)) if named else tuple,
     )
-    return cls(*items) if is_namedtuple(value) else items
-  if isinstance(value, list):
-    if axis_spec is None or is_int_axis(axis_spec):
-      sub_axes = (axis_spec,) * len(value)
-    elif isinstance(axis_spec, list) and len(axis_spec) == len(value):
-      sub_axes = axis_spec
-    else:
-      raise error_cls(f'{label} list structure does not match argument list.')
-    return [
-        map_tree_with_axes(
-            v, s, leaf_fn, label=label, is_leaf=leaf_pred, error_cls=error_cls
-        )
-        for v, s in zip(value, sub_axes)
-    ]
-  if isinstance(value, Mapping):
-    if axis_spec is None or is_int_axis(axis_spec):
-      return {
-          k: map_tree_with_axes(
-              v,
-              axis_spec,
-              leaf_fn,
-              label=label,
-              is_leaf=leaf_pred,
-              error_cls=error_cls,
-          )
-          for k, v in value.items()
-      }
-    if isinstance(axis_spec, Mapping) and set(axis_spec) == set(value):
-      return {
-          k: map_tree_with_axes(
-              v,
-              axis_spec[k],
-              leaf_fn,
-              label=label,
-              is_leaf=leaf_pred,
-              error_cls=error_cls,
-          )
-          for k, v in value.items()
-      }
-    raise error_cls(f'{label} dict keys do not match argument dict keys.')
-  return leaf_fn(value, axis_spec)
+  if isinstance(first, list):
+    if any(not isinstance(it, list) or len(it) != len(first) for it in items):
+      raise ValueError(
+          'Batched lane outputs have mismatched list lengths or types.'
+      )
+    return [tuple(it) for it in items], tuple(range(len(first))), list
+  if isinstance(first, Mapping):
+    keys = tuple(first.keys())
+    key_set = set(keys)
+    if any(not isinstance(it, Mapping) or set(it) != key_set for it in items):
+      raise ValueError(
+          'Batched lane outputs have mismatched mapping keys or types.'
+      )
+    return (
+        [tuple(it[k] for k in keys) for it in items],
+        keys,
+        lambda xs: dict(zip(keys, xs)),
+    )
+  return None
 
 
 def stack_output_trees(
@@ -1118,91 +1098,30 @@ def stack_output_trees(
     name: str = '',
 ) -> Any:
   """Stacks matching container trees across a non-empty sequence of lanes."""
-  first = items[0]
-  if first is None:
-    if not all(it is None for it in items):
+  if items[0] is None:
+    if any(it is not None for it in items):
       raise ValueError(
           'Batched lane outputs have mismatched structure (None vs non-None).'
       )
     return None
-  cls = type(first)
-  reg = _pytree_registry.get(cls)
-  if reg is not None:
-    flatten_fn, unflatten_fn = reg
-    if not all(
-        type(it) is cls for it in items  # pylint: disable=unidiomatic-typecheck
-    ):
-      raise ValueError(
-          'Batched lane outputs have mismatched PyTree node types: expected '
-          f'{cls.__name__}.'
-      )
-    flat_items = [flatten_fn(it) for it in items]
-    aux = flat_items[0][1]
-    arity = len(flat_items[0][0])
-    if any(a != aux or len(ch) != arity for ch, a in flat_items):
-      raise ValueError(
-          'Batched lane outputs have mismatched PyTree structure for '
-          f'{cls.__name__}.'
-      )
-    children = [ch for ch, _ in flat_items]
-    transposed = tuple(
+  decomposed = _split_lane_containers(items)
+  if decomposed is not None:
+    lane_children, labels, rebuild = decomposed
+    return rebuild([
         stack_output_trees(
-            [ch[i] for ch in children], leaf_stack_fn, name=f'{name}_{i}'
+            [ch[i] for ch in lane_children],
+            leaf_stack_fn,
+            name=f'{name}_{lbl}',
         )
-        for i in range(arity)
-    )
-    return unflatten_fn(aux, transposed)
-  if isinstance(first, tuple):
-    if is_namedtuple(first):
-      if any(
-          type(it) is not cls  # pylint: disable=unidiomatic-typecheck
-          for it in items
-      ):
-        raise ValueError(
-            'Batched lane outputs have mismatched NamedTuple types: expected '
-            f'{cls.__name__}.'
-        )
-    elif any(
-        not isinstance(it, tuple) or len(it) != len(first) for it in items
-    ):
-      raise ValueError(
-          'Batched lane outputs have mismatched tuple lengths or types.'
-      )
-    transposed = tuple(
-        stack_output_trees(
-            [it[i] for it in items], leaf_stack_fn, name=f'{name}_{i}'
-        )
-        for i in range(len(first))
-    )
-    return cls(*transposed) if is_namedtuple(first) else transposed
-  if isinstance(first, list):
-    if any(not isinstance(it, list) or len(it) != len(first) for it in items):
-      raise ValueError(
-          'Batched lane outputs have mismatched list lengths or types.'
-      )
-    return [
-        stack_output_trees(
-            [it[i] for it in items], leaf_stack_fn, name=f'{name}_{i}'
-        )
-        for i in range(len(first))
-    ]
-  if isinstance(first, Mapping):
-    keys = set(first.keys())
-    if any(
-        not isinstance(it, Mapping) or set(it.keys()) != keys for it in items
-    ):
-      raise ValueError(
-          'Batched lane outputs have mismatched mapping keys or types.'
-      )
-    return {
-        k: stack_output_trees(
-            [it[k] for it in items], leaf_stack_fn, name=f'{name}_{k}'
-        )
-        for k in first
-    }
+        for i, lbl in enumerate(labels)
+    ])
   if any(it is None for it in items):
     raise ValueError(
         'Batched lane outputs have mismatched structure (None vs non-None).'
+    )
+  if any(_split_lane_containers((it,)) is not None for it in items[1:]):
+    raise ValueError(
+        'Batched lane outputs have mismatched container and leaf types.'
     )
   return leaf_stack_fn(list(items), name)
 
@@ -1236,9 +1155,8 @@ class LiftedNamespace:
     if name in self._cache:
       return self._cache[name]
     if name in self._submodules:
-      sub = self._submodules[name]
-      self._cache[name] = sub
-      return sub
+      self._cache[name] = self._submodules[name]
+      return self._cache[name]
     try:
       attr = getattr(self._module, name)
     except AttributeError as err:
@@ -1252,10 +1170,9 @@ class LiftedNamespace:
         raise TypeError(msg)
 
       _reject.__name__ = name
-      self._cache[name] = _reject
-      return _reject
-    if isinstance(attr, types.ModuleType):
-      wrapped: Any = LiftedNamespace(
+      wrapped: Any = _reject
+    elif isinstance(attr, types.ModuleType):
+      wrapped = LiftedNamespace(
           attr,
           f'{self._label}.{name}',
           wrap_attr=self._wrap_attr,
@@ -1295,11 +1212,15 @@ def make_stack_streams(
     if not streams:
       raise ValueError('stack_streams() requires at least one stream.')
     validate_axis(axis, 'axis')
-    label = name or 'stack_streams'
     dyn_inputs, node_kwargs = partition_comb_args(
         streams, {}, static_literals=True
     )
-    return emit_fn(_cached_step(axis), dyn_inputs, node_kwargs, name=label)
+    return emit_fn(
+        _cached_step(axis),
+        dyn_inputs,
+        node_kwargs,
+        name=name or 'stack_streams',
+    )
 
   if doc:
     stack_streams.__doc__ = doc
@@ -1336,16 +1257,19 @@ def make_unstack_stream(
   ) -> tuple[Any, ...]:
     validate_positive_int(size, 'unstack_stream size')
     validate_axis(axis, 'axis')
-    base_name = name or 'unstack'
+    base = name or 'unstack'
     dyn_inputs, node_kwargs = partition_comb_args(
         (stream,), {}, static_literals=True
     )
-    out: list[Any] = []
-    for i in range(size):
-      label = f'{base_name}_{i}'
-      step_fn = _cached_slice_step(axis, size, i)
-      out.append(emit_fn(step_fn, dyn_inputs, node_kwargs, name=label))
-    return tuple(out)
+    return tuple(
+        emit_fn(
+            _cached_slice_step(axis, size, i),
+            dyn_inputs,
+            node_kwargs,
+            name=f'{base}_{i}',
+        )
+        for i in range(size)
+    )
 
   if doc:
     unstack_stream.__doc__ = doc
@@ -1393,9 +1317,8 @@ def make_batch_streams(
         )
     lane_outputs: list[Any] = []
     for lane in range(size):
-      lane_args = tuple(lanes[lane] for lanes in per_arg_lanes)
       with push_prefix_fn(f'{base}[{lane}]'):
-        lane_outputs.append(fn(*lane_args))
+        lane_outputs.append(fn(*(lanes[lane] for lanes in per_arg_lanes)))
 
     def _stack_leaf(vals: list[Any], leaf_name: str) -> Any:
       if out_axis is None or not any(is_dynamic_leaf(v) for v in vals):

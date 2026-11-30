@@ -20,6 +20,7 @@ from absl.testing import absltest
 
 # pylint: disable=g-importing-member,g-multiple-import
 from psyre.analysis import (
+    CausalityError,
     check_causality,
 )
 from psyre.automaton import (
@@ -45,15 +46,20 @@ from psyre.common import (
     current,
     fby,
     ifthenelse,
+    is_,
+    is_not,
     logger,
     merge,
+    morph,
     post,
     pre,
     prefix_sum,
     psyre_comb,
+    psyre_sequ,
     reset,
     scan,
     switch,
+    to_bool,
     when,
     whennot,
 )
@@ -263,6 +269,23 @@ class ClockTest(absltest.TestCase):
       self.assertIsNotNone(buf_clk)
       self.assertEqual(buf_clk, consumed_clk)
       self.assertEqual(str(buf_clk), '. on op')
+      named = {'odd': holders['odd'], 'merged': holders['merged']}
+      self.assertEqual(
+          clocks.stream_clocks(named), {'odd': odd_clk, 'merged': BASE_CLOCK}
+      )
+      self.assertEqual(
+          clocks.format_clocks(named),
+          '  odd    : . on odd_p\n  merged : .',
+      )
+      self.assertEqual(clocks.format_clocks({}), '')
+      with self.assertRaises(TypeError):
+        clocks.stream_clocks()
+      with self.assertRaises(TypeError):
+        clocks.stream_clocks({'bad': 'not_a_stream'})  # type: ignore[dict-item]
+      g_map = build_graph(lambda: {'a': Stream([1, 2]) + 1})
+      c_map = check_clocks(g_map)
+      self.assertEqual(c_map.stream_clocks(), {'a': BASE_CLOCK})
+      self.assertEqual(c_map.format_clocks(), '  a : .')
       for delay_key in (
           'sub_pre',
           'sub_pre2',
@@ -347,10 +370,11 @@ class ClockTest(absltest.TestCase):
           m.out = 0
       return m.out
 
-    def subclock_reset_gate():
+    def subclock_reset_on_base_counter():
       c = Stream([True, False, True, False])
+      base_start = fby(0, 0)
       with reset(when(c, [False, True, False, False])):
-        return counter()
+        return counter(start=base_start)
 
     def mismatched_when_in_match():
       c1 = Stream([True, False, True, False])
@@ -406,7 +430,7 @@ class ClockTest(absltest.TestCase):
         subclock_into_base_pre,
         stateful_without_match,
         subclock_match_gate,
-        subclock_reset_gate,
+        subclock_reset_on_base_counter,
         mismatched_when_in_match,
         redundant_when_in_match,
         conflicting_external_stream,
@@ -614,10 +638,27 @@ class ClockTest(absltest.TestCase):
     sub_rst_g = build_graph(
         subclock_state_reset, semantics=Semantics.SYNC
     )
+    with self.assertRaisesRegex(ClockError, 'incompatible input clocks'):
+      check_clocks(sub_rst_g)
+
+    def subclock_state_reset_dyn_input():
+      sub = Stream([True, False, True, False])
+      with automaton() as fsm:
+        with state('A'):
+          state_start = fby(0, 0)
+          with reset(when(sub, True)):
+            fsm.out = counter(start=state_start)
+        with state('B'):
+          fsm.out = 0
+      return fsm.out
+
+    sub_rst_dyn_g = build_graph(
+        subclock_state_reset_dyn_input, semantics=Semantics.SYNC
+    )
     with self.assertRaisesRegex(
         ClockError, 'incompatible with reset scope clock'
     ):
-      check_clocks(sub_rst_g)
+      check_clocks(sub_rst_dyn_g)
 
     def hierarchical_modular_reset():
       outer_flip = when(Stream(True), [False, True, True, False])
@@ -882,6 +923,43 @@ class ClockTest(absltest.TestCase):
     self.assertEqual(
         Scheduler.run_graph(g, horizon=6, clocks=clocks),
         [1, 0, -1, 5, 5, 0],
+    )
+
+  def test_stateful_primitives_inherit_subclock_reset_clock(self):
+    @psyre_sequ
+    def custom_seq():
+      val = 100
+      while True:
+        yield val
+        val += 1
+
+    def prog():
+      c = Stream([True, False, True, True, False, True], name='c')
+      r = Stream([False, False, False, True, False, False], name='r')
+      with reset(when(c, r)):
+        return (
+            counter(),
+            morph(10, 20),
+            prefix_sum(2, start=1),
+            scan(2, op=lambda a, b: a * b),
+            custom_seq(),
+        )
+
+    g = build_graph(prog, semantics=Semantics.SYNC)
+    clocks = check_clocks(g)
+    for out in g.output:
+      self.assertEqual(str(clocks.stream_clock(out)), '. on c')
+    expected = (
+        [0, Absent, 1, 0, Absent, 1],
+        [10, Absent, 20, 10, Absent, 20],
+        [3, Absent, 5, 3, Absent, 5],
+        [2, Absent, 4, 2, Absent, 4],
+        [100, Absent, 101, 100, Absent, 101],
+    )
+    self.assertEqual(Scheduler.run_graph(g, horizon=6, clocks=clocks), expected)
+    kahn_out = Scheduler.run(prog, horizon=6, semantics=Semantics.KAHN)
+    self.assertEqual(
+        kahn_out, tuple(present_values(trace) for trace in expected)
     )
 
   def test_lower_resets_handles_none_and_float_outer_resets(self):
@@ -2428,6 +2506,139 @@ class ClockTest(absltest.TestCase):
     ag = build_graph(array_const_reset, optimize=False)
     with self.assertRaisesRegex(TypeError, 'scalar truth value'):
       lower_resets(ag, check_clocks(ag))
+
+  def test_nested_match_unresolved_when_and_last_handle(self):
+    def nested_negated_match():
+      c2 = fby(False, lambda: ~c2)  # pylint: disable=undefined-variable
+      with match(Stream([True, True, False, True])) as outer:
+        with case(True):
+          with match(~c2) as inner:
+            with case(True):
+              inner.y = counter(10)
+            with case(False):
+              inner.y = -1
+          outer.y = inner.y
+        with case(False):
+          outer.y = 0
+      return outer.y
+
+    for opt in (False, True):
+      self.assertEqual(
+          Scheduler.run(nested_negated_match, horizon=4, optimize=opt),
+          [10, -1, 0, -1],
+      )
+
+    def nested_last_with_handle():
+      with match(Stream([True, False, True, True])) as outer:
+        with case(True):
+          with match(Stream([True, True, True, True])) as inner:
+            with case(True):
+              inner.y = last(lambda: outer.y, 0, handle=outer) + 1
+            with case(False):
+              inner.y = 0
+          outer.y = inner.y
+        with case(False):
+          outer.y = 10
+      return outer.y
+
+    self.assertEqual(
+        Scheduler.run(nested_last_with_handle, horizon=4), [1, 10, 11, 12]
+    )
+
+  def test_kahn_requires_clock_analysis_merge_arms(self):
+    def merge_reset_loop():
+      with reset(Stream([False, True, False, False])):
+        inner = fby(0, lambda: inner + 1)  # pylint: disable=undefined-variable
+      return merge(Stream([True, False, False, True]), inner, 0)
+
+    self.assertEqual(
+        Scheduler.run(merge_reset_loop, horizon=4, semantics=Semantics.KAHN),
+        [0, 0, 0, 0],
+    )
+    with self.assertRaisesRegex(ClockError, 'requires clock analysis'):
+      Scheduler.run(
+          merge_reset_loop,
+          horizon=4,
+          semantics=Semantics.KAHN,
+          clock_calculus=False,
+      )
+
+  def test_current_grounding_scoped_nodes_and_post_causality(self):
+    def current_no_double_downsample():
+      c = when(Stream(True), Stream([True, False, True, False, True, False]))
+      x = fby(0, lambda: x + 2)  # pylint: disable=undefined-variable
+      with reset(False):
+        return current(when(c, Stream(True)), when(c, x), default=-1)
+
+    self.assertEqual(
+        Scheduler.run(current_no_double_downsample, horizon=6),
+        [0, Absent, 4, Absent, 8, Absent],
+    )
+
+    def deepest_scope_wins():
+      c = when(Stream(True), Stream([True, False, True, False]))
+      with reset(when(Stream(True), Stream([False, False, False, False]))):
+        a = fby(0, lambda: b + 1)  # pylint: disable=undefined-variable
+      with reset(when(c, Stream([False, True]))):
+        b = fby(0, lambda: a + 1)
+      return a, b
+
+    self.assertIsNotNone(
+        check_clocks(build_graph(deepest_scope_wins, optimize=False))
+    )
+
+    def post_loop(n):
+      x = fby(0, lambda: post(x, 1), n=n)  # pylint: disable=undefined-variable
+      return x
+
+    with self.assertRaises(CausalityError):
+      check_causality(build_graph(lambda: post_loop(1), optimize=False))
+    self.assertEqual(
+        Scheduler.run(lambda: post_loop(2), horizon=4), [0, 0, 0, 0]
+    )
+
+  def test_bool_primitives_clock_step_and_reset_false_polymorphism(self):
+    def bool_prim_merge():
+      x = counter(0)
+      return tuple(
+          merge(b, when(b, x), when(~b, -x))
+          for b in (to_bool(x % 2), is_(x, 1), is_not(x, 1))
+      )
+
+    self.assertIsNotNone(
+        check_clocks(build_graph(bool_prim_merge, optimize=False))
+    )
+
+    sel = Stream(True)
+    self.assertEqual(
+        ClockStep(
+            sel, frozenset({(True, True)}), negated=True, is_boolean=True
+        ),
+        ClockStep(
+            sel, frozenset({(True, False)}), negated=False, is_boolean=True
+        ),
+    )
+
+    g_false = build_graph(
+        lambda: (x := counter(0), when(False, x) + when(False, x))[1],
+        optimize=False,
+    )
+    with self.assertRaisesRegex(
+        ClockError, r'False \(S_\d+\).*False \(S_\d+\)'
+    ):
+      check_clocks(g_false)
+
+    def reset_false_poly():
+      with reset(False):
+        s = Stream([10, 20, 30, 40])
+      with match(Stream([False, True, False, True])) as m:
+        with case(True):
+          m.out = s
+        with case(False):
+          m.out = 0
+      return m.out
+
+    self.assertEqual(Scheduler.run(reset_false_poly, horizon=4), [0, 10, 0, 20])
 
 
 if __name__ == '__main__':

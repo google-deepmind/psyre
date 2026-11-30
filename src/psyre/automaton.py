@@ -63,6 +63,7 @@ from psyre.common import (
 from psyre.match import (
     bind_thunk_env,
     finalize_named_outputs,
+    last,
     make_arm_selector,
     merge_arm_outputs,
     validate_discrete_tag,
@@ -73,6 +74,14 @@ from psyre.static_stream import StaticSequence
 from psyre.stream import Stream
 
 # pylint: enable=g-importing-member,g-multiple-import
+
+__all__ = (
+    'automaton',
+    'last',
+    'state',
+    'unless',
+    'until',
+)
 
 
 @dataclasses.dataclass
@@ -95,7 +104,9 @@ def until(
   if ctx is None or ctx.kind != 'automaton' or ctx.active_arm is None:
     raise RuntimeError(
         'until() can only be called directly inside a state() block of '
-        'automaton().'
+        'automaton() (weak transitions run on the active state clock after '
+        'its step; use unless(...) in the state() header for strong '
+        'enclosing-clock transitions).'
     )
   ctx.active_arm.weak_transitions.append(
       _Transition(cond=cond, target=target, reset=reset)
@@ -115,7 +126,8 @@ def unless(
   if ctx.active_arm is not None:
     raise RuntimeError(
         'unless() cannot be called inside a state() body; pass unless(...) '
-        'directly to state(tag, unless(...)).'
+        'directly to state(tag, unless(...)) because strong transitions are '
+        'evaluated on the enclosing clock before the state body runs.'
     )
   clause = _Transition(cond=cond, target=target, reset=reset, owner=ctx)
   ctx.unconsumed_unless.append(clause)
@@ -209,14 +221,39 @@ def _bind_transition_value(val: Any, env: CapturedEnv) -> Any:
     return Stream(val)
 
 
+def _is_dont_care_reset(
+    trans: _Transition,
+    r_const: bool,
+    stateless_tags: frozenset[TagKey],
+) -> bool:
+  """Returns True when `trans.reset` targets a provably stateless arm."""
+  return (
+      r_const
+      and bool(stateless_tags)
+      and not isinstance(trans.target, Stream)
+      and not is_thunk(trans.target)
+      and tag_key(trans.target) in stateless_tags
+  )
+
+
+def _arm_extra_values(rec: ArmRecord) -> tuple[Any, ...]:
+  """Collects output and weak-transition expressions bound inside `rec`."""
+  values: list[Any] = list(rec.outputs.values())
+  for trans in rec.weak_transitions:
+    values.extend((trans.cond, trans.target, trans.reset))
+  return tuple(values)
+
+
 def _fold_transitions(
     transitions: Sequence[_Transition],
     fallback_mode: Any,
     fallback_reset: Any,
     arms: Sequence[MatchArm],
+    *,
+    stateless_tags: frozenset[TagKey] = frozenset(),
 ) -> tuple[Any, Any]:
   """Folds prioritized transitions into (mode, reset) streams or values."""
-  guarded: list[_Transition] = []
+  guarded: list[tuple[_Transition, bool]] = []
   mode_acc = fallback_mode
   reset_acc = fallback_reset
   reached_const_true = False
@@ -228,6 +265,7 @@ def _fold_transitions(
     r_const, r_val = _static_const_value(trans.reset)
     if r_const:
       _scalar_bool(r_val, 'reset')
+    dont_care = _is_dont_care_reset(trans, r_const, stateless_tags)
     if is_const:
       cond_bool = _scalar_bool(c_val, 'transition condition')
     else:
@@ -237,16 +275,23 @@ def _fold_transitions(
     if is_const:
       if cond_bool:
         mode_acc = _bind_transition_value(trans.target, trans.env)
-        reset_acc = _bind_transition_value(trans.reset, trans.env)
+        if not dont_care:
+          reset_acc = _bind_transition_value(trans.reset, trans.env)
         reached_const_true = True
     else:
-      guarded.append(trans)
-  for trans in reversed(guarded):
+      guarded.append((trans, dont_care))
+  for trans, dont_care in reversed(guarded):
     with trans.env.restore():
-      mode_acc = _select_transition_value(trans.cond, trans.target, mode_acc)
-      reset_acc = _select_transition_value(
-          trans.cond, trans.reset, reset_acc, is_reset=True
+      cond_val = (
+          trans.cond
+          if isinstance(trans.cond, Stream) or is_thunk(trans.cond)
+          else Stream(trans.cond)
       )
+      mode_acc = _select_transition_value(cond_val, trans.target, mode_acc)
+      if not dont_care:
+        reset_acc = _select_transition_value(
+            cond_val, trans.reset, reset_acc, is_reset=True
+        )
   return mode_acc, reset_acc
 
 
@@ -294,12 +339,25 @@ def automaton(
     #   s_stream / r_stream = strong `unless` switch on `pns` (this tick)
     #   state bodies + `last()` run on `(s_stream == tag)` reset by `r_stream`
     #   ns_stream / nr_stream = weak `until` merge on `s_stream` (next tick)
+    stateless_tags = frozenset(
+        tag_key(rec.arm.values[0])
+        for rec in ctx.arm_records
+        if curr_builder.arm_is_stateless(
+            rec.arm_scope,
+            extra_values=_arm_extra_values(rec),
+        )
+    )
+
     has_strong = any(rec.strong_transitions for rec in ctx.arm_records)
     has_weak = any(rec.weak_transitions for rec in ctx.arm_records)
-    has_weak_reset = any(
-        any(not _is_static_false(t.reset) for t in rec.weak_transitions)
-        for rec in ctx.arm_records
-    )
+    has_weak_reset = False
+    for rec in ctx.arm_records:
+      for trans in rec.weak_transitions:
+        _validate_tag_in_arms(trans.target, arms)
+        if not _is_dont_care_reset(
+            trans, _static_const_value(trans.reset)[0], stateless_tags
+        ) and not _is_static_false(trans.reset):
+          has_weak_reset = True
 
     pns_stream = fby(init_state, lambda: ctx.ns_stream, name='pns')
     pnr_stream: Any = (
@@ -316,7 +374,11 @@ def automaton(
         tag = rec.arm.values[0]
         strong_arms[tag_key(tag)] = idx
         st_val, rst_val = _fold_transitions(
-            rec.strong_transitions, tag, pnr_stream, arms
+            rec.strong_transitions,
+            tag,
+            pnr_stream,
+            arms,
+            stateless_tags=stateless_tags,
         )
         strong_states.append(st_val)
         strong_resets.append(rst_val)
@@ -326,6 +388,8 @@ def automaton(
       )
       if all(_is_static_false(v) for v in strong_resets):
         r_stream: Any = False
+      elif all(v is pnr_stream for v in strong_resets):
+        r_stream = pnr_stream
       else:
         r_stream = switch(
             pns_stream, *strong_resets, lookup=strong_lookup, name='state_r'
@@ -345,10 +409,14 @@ def automaton(
       weak_scopes.append(rec.arm_scope)
       if has_weak:
         with push_arm(rec.arm_scope):
-          with push_reset(lambda: ctx.r_stream):
+          with push_reset(rec.reset_thunk):
             weak_envs.append(CapturedEnv.capture())
             ns_next, nr_next = _fold_transitions(
-                rec.weak_transitions, rec.arm.values[0], False, arms
+                rec.weak_transitions,
+                rec.arm.values[0],
+                False,
+                arms,
+                stateless_tags=stateless_tags,
             )
         weak_states.append(ns_next)
         weak_resets.append(nr_next)
@@ -404,8 +472,12 @@ def state(
 
   arm = MatchArm(values=(tag,), is_wildcard=False)
   arm_scope = ArmScope(selector=make_arm_selector(arm))
+  reset_thunk = lambda: ctx.r_stream
   arm_record = ArmRecord(
-      arm=arm, arm_scope=arm_scope, strong_transitions=list(unless_clauses)
+      arm=arm,
+      arm_scope=arm_scope,
+      strong_transitions=list(unless_clauses),
+      reset_thunk=reset_thunk,
   )
   sampled = when(
       lambda: ctx.s_stream,
@@ -416,7 +488,7 @@ def state(
   ctx.active_arm = arm_record
   try:
     with push_arm(arm_scope):
-      with push_reset(lambda: ctx.r_stream):
+      with push_reset(reset_thunk):
         yield sampled
   finally:
     ctx.active_arm = None

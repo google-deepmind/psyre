@@ -6,7 +6,7 @@ operating on dense, `Absent`-free token streams.
 ## Overview & Role
 
 `psyre.kahn_primitives` provides the `Semantics.KAHN` implementations of Psyre's
-14 reactive primitives and registers itself at import time via
+21 reactive primitives and registers itself at import time via
 `register_primitives(Semantics.KAHN, sys.modules[__name__])`.
 
 Under `Semantics.KAHN`, streams carry only present tokens—rate-changing
@@ -15,17 +15,25 @@ tokens rather than writing `Absent` placeholders. When a well-clocked graph is
 lowered by [`builder.lower_resets`](builder.md#lower_resets) (handling ancestor
 modular resets, subclocked polymorphic static ports, and subclocked `current()`
 inputs), `Semantics.KAHN` and `Semantics.SYNC` produce identical traces after
-eliding `Absent` and `Bottom` sentinels (`present_values`).
+eliding `Absent` and `Bottom` sentinels (`present_values`) on `post`-free
+graphs. Note one finite-horizon edge case with `post`: when a strictly
+subclocked `current(b, i, default)` input `i` truncates early due to `post`
+lookahead, `KAHN`'s lifted `merge` stops pulling on the truncated subclock
+earlier than `SYNC` pads with `Bottom`, so trailing ticks after the `post` EOF
+boundary can diverge at finite `horizon`.
 
 ## Design & Key Invariants
 
 ### Shared Kernels via Direct Re-Export
 
-12 of the 16 exported symbols are **re-exported directly from
-[`psyre.sync_primitives`](sync_primitives.md)** with zero duplication:
+19 of the 23 exported symbols are **re-exported directly** with zero duplication:
 
-`counter`, `current`, `fby`, `fby_step`, `fby_step_1`, `ifthenelse`, `morph`,
-`post`, `pre`, `prefix_sum`, `scan`, and `switch`.
+- **From `psyre.common_primitives`** (8 semantics-independent pure combinational
+  and PyTree packing primitives): `ifthenelse`, `is_`, `is_not`, `pack_stream`,
+  `to_bool`, `to_float`, `to_int`, and `unpack_stream`.
+- **From [`psyre.sync_primitives`](sync_primitives.md)** (11 stateful /
+  same-clock kernels): `counter`, `current`, `fby`, `fby_step`, `fby_step_1`,
+  `morph`, `post`, `pre`, `prefix_sum`, `scan`, and `switch`.
 
 - **Why sharing is sound and fast**: Under `Semantics.KAHN`, no primitive ever
   emits `Absent`, so every `is Absent` guard in the shared `sync_primitives`
@@ -59,16 +67,19 @@ because they change token counts instead of emitting `Absent`:
 
 ## Public API Reference
 
-All 16 symbols in `psyre.kahn_primitives.__all__`:
+All 23 symbols in `psyre.kahn_primitives.__all__`:
 
 - **KPN-specific implementations**:
   - `when(o_stream, c_stream, i_stream, *, selector=None)`
   - `whennot(o_stream, c_stream, i_stream)`
   - `merge(o_stream, s_stream, *arm_streams, lookup)`
   - `buffer(o_stream, i_stream, i_p_stream, o_p_stream, *, size=1)`
+- **Re-exported from `psyre.common_primitives`**:
+  - `ifthenelse`, `is_`, `is_not`, `pack_stream`, `to_bool`, `to_float`,
+    `to_int`, `unpack_stream`.
 - **Re-exported from [`psyre.sync_primitives`](sync_primitives.md)**:
-  - `counter`, `current`, `fby`, `fby_step`, `fby_step_1`, `ifthenelse`,
-    `morph`, `post`, `pre`, `prefix_sum`, `scan`, `switch`.
+  - `counter`, `current`, `fby`, `fby_step`, `fby_step_1`, `morph`, `post`,
+    `pre`, `prefix_sum`, `scan`, `switch`.
 
 ## See Also
 

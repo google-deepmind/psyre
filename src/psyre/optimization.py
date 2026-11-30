@@ -53,7 +53,7 @@ _MAX_TAG_DOMAIN_SIZE = 256
 def _same_kwarg_value(a: Any, b: Any) -> bool:
   """Returns True iff two static node kwarg values are safely equivalent."""
   if a is b:
-    return not payload.is_nan_scalar(a)
+    return True
   if type(a) is not type(b):
     return False
   if callable(a) and not isinstance(
@@ -416,22 +416,61 @@ def _const_bool_value(graph: Graph, stream: Stream) -> bool | None:
   return val if has_val and isinstance(val, bool) else None
 
 
+def _as_const_or_stream(
+    graph: Graph, item: Any
+) -> tuple[bool, Any, Stream | None]:
+  if isinstance(item, Stream):
+    has_v, val = graph.const_value(item)
+    return has_v, val, item
+  return True, item, None
+
+
+def _bool_operand_info(
+    graph: Graph, item: Any
+) -> tuple[bool, bool | None, Stream | None]:
+  """Returns `(is_bool, const_bool, stream_or_none)` for a bool op operand."""
+  has_v, val, stream = _as_const_or_stream(graph, item)
+  is_b = graph.is_bool_stream(stream) if stream is not None else isinstance(
+      item, bool
+  )
+  return is_b, (val if has_v and isinstance(val, bool) else None), stream
+
+
+def _same_operand_value(a: Any, b: Any) -> bool:
+  if isinstance(a, Stream) and isinstance(b, Stream):
+    return stream_lib.same_stream_or_const(a, b)
+  if isinstance(a, Stream):
+    return a.is_one_periodic and static_stream_lib.same_const_value(
+        a.const_value, b
+    )
+  if isinstance(b, Stream):
+    return b.is_one_periodic and static_stream_lib.same_const_value(
+        a, b.const_value
+    )
+  return static_stream_lib.same_const_value(a, b)
+
+
 def _simplify_bool_op(
     graph: Graph, clocks: clock.ClockAnalysis, node: Node
 ) -> Stream | None:
   """Returns a replacement Stream for a degenerate boolean `&`/`|`/`~` op."""
+  pos_args = graph_lib.logical_positional_args(node)
+  if pos_args is None:
+    return None
   if node.op == '__invert__':
-    if len(node.inputs) != 1:
+    if len(pos_args) != 1:
       return None
-    a_h = node.inputs[0]
-    if not graph.is_bool_stream(a_h):
+    a_is_b, a_val, a_s = _bool_operand_info(graph, pos_args[0])
+    if not a_is_b:
       return None
-    const_s = graph.one_periodic_stream(a_h)
-    if const_s is not None and isinstance(const_s.const_value, bool):
-      if clocks.stream_clock(node.output).is_base:
-        return Stream(not const_s.const_value)
-      return None
-    prod = graph.producer(a_h)
+    if a_val is not None:
+      if a_s is None or graph.one_periodic_stream(a_s) is not None:
+        return (
+            Stream(not a_val)
+            if clocks.stream_clock(node.output).is_base
+            else None
+        )
+    prod = graph.producer(a_s) if a_s is not None else None
     if (
         prod is not None
         and prod.is_stream_op('__invert__')
@@ -440,45 +479,69 @@ def _simplify_bool_op(
     ):
       return prod.inputs[0]
     return None
-  if len(node.inputs) != 2:
+  if len(pos_args) != 2:
     return None
-  a_h, b_h = node.inputs[0], node.inputs[1]
-  if not (graph.is_bool_stream(a_h) and graph.is_bool_stream(b_h)):
+  a_is_b, a_val, a_s = _bool_operand_info(graph, pos_args[0])
+  b_is_b, b_val, b_s = _bool_operand_info(graph, pos_args[1])
+  if not (a_is_b and b_is_b):
     return None
-  a_val = _const_bool_value(graph, a_h)
-  b_val = _const_bool_value(graph, b_h)
-  is_and = node.op in {'__and__', '__rand__'}
-  identity, absorb = (True, False) if is_and else (False, True)
+  def to_stream(s: Stream | None, v: Any) -> Stream:
+    return s if s is not None else Stream(v)
+
+  identity, absorb = (
+      (True, False) if node.op in {'__and__', '__rand__'} else (False, True)
+  )
   for target in (identity, absorb):
     if a_val is target and b_val is target:
-      return a_h if _clock_compatible(clocks, node, a_h) else b_h
+      if a_s is not None and _clock_compatible(clocks, node, a_s):
+        return a_s
+      return to_stream(b_s, target)
     if a_val is target:
-      return b_h if target is identity else a_h
+      return (
+          to_stream(b_s, b_val) if target is identity else to_stream(a_s, a_val)
+      )
     if b_val is target:
-      return a_h if target is identity else b_h
-  if stream_lib.same_stream_or_const(a_h, b_h):
-    return a_h
+      return (
+          to_stream(a_s, a_val) if target is identity else to_stream(b_s, b_val)
+      )
+  if (
+      a_s is not None
+      and b_s is not None
+      and stream_lib.same_stream_or_const(a_s, b_s)
+  ):
+    return a_s
   return None
 
 
 def _simplify_ifthenelse(graph: Graph, node: Node) -> Stream | None:
   """Returns a candidate replacement Stream for a degenerate `ifthenelse`."""
-  if len(node.inputs) != 3:
+  pos_args = graph_lib.logical_positional_args(node)
+  if pos_args is None or len(pos_args) != 3:
     return None
-  c_h, t_h, f_h = node.inputs
-  has_c, c_val = graph.const_value(c_h)
+  c_item, t_item, f_item = pos_args
+
+  def as_stream(x: Any) -> Stream:
+    return x if isinstance(x, Stream) else Stream.constant(x)
+  has_c, c_val, c_s = _as_const_or_stream(graph, c_item)
   if has_c:
     truth = common.when_selector_matches_const(None, c_val)
     if truth is not None:
-      return t_h if truth else f_h
-  if stream_lib.same_stream_or_const(t_h, f_h):
-    return t_h
+      return as_stream(t_item if truth else f_item)
+  if _same_operand_value(t_item, f_item):
+    return as_stream(t_item)
+  has_t, t_val, _ = _as_const_or_stream(graph, t_item)
+  has_f, f_val, _ = _as_const_or_stream(graph, f_item)
   if (
-      graph.is_bool_stream(c_h)
-      and _is_const_value(graph, t_h, True)
-      and _is_const_value(graph, f_h, False)
+      c_s is not None
+      and graph.is_bool_stream(c_s)
+      and has_t
+      and isinstance(t_val, bool)
+      and t_val
+      and has_f
+      and isinstance(f_val, bool)
+      and not f_val
   ):
-    return c_h
+    return c_s
   return None
 
 
@@ -685,6 +748,21 @@ def _cse_bucket(node: Node) -> _CseBucketKey | None:
   return (op_group, pfx_key, key_stream_id)
 
 
+def _same_identity_operand(a: Any, b: Any) -> bool:
+  """Returns True when two `is_`/`is_not` operands share object identity."""
+  if isinstance(a, Stream) and isinstance(b, Stream):
+    return a is b or (
+        a.is_one_periodic
+        and b.is_one_periodic
+        and a.const_value is b.const_value
+    )
+  if isinstance(a, Stream):
+    return a.is_one_periodic and a.const_value is b
+  if isinstance(b, Stream):
+    return b.is_one_periodic and a is b.const_value
+  return a is b
+
+
 def _same_pure_node(graph: Graph, a: Node, b: Node) -> bool:
   """Returns True when two pure nodes in the same bucket are equivalent."""
   if a.is_primitive('when', 'whennot') and b.is_primitive('when', 'whennot'):
@@ -722,8 +800,23 @@ def _same_pure_node(graph: Graph, a: Node, b: Node) -> bool:
         (la.default_index is None) != (lb.default_index is None)
     ):
       return False
-    if la.default_index is not None and not stream_lib.same_stream_or_const(
-        a.inputs[1 + la.default_index], b.inputs[1 + lb.default_index]
+    def same_mux_arm(idx_a: int, idx_b: int) -> bool:
+      arm_a = a.inputs[1 + idx_a]
+      arm_b = b.inputs[1 + idx_b]
+      if not stream_lib.same_stream_or_const(arm_a, arm_b):
+        return False
+      # Multi-element polymorphic static arms hold one StreamPort cursor per
+      # port, so distinct tag partitions (`case(0, 1)` vs `case(0); case(1)`)
+      # advance at different rates and cannot share CSE identity.
+      if a.is_primitive('merge') and (
+          (graph.is_polymorphic_static(arm_a) and not arm_a.is_one_periodic)
+          or (graph.is_polymorphic_static(arm_b) and not arm_b.is_one_periodic)
+      ):
+        return la.arm_selector(idx_a) == lb.arm_selector(idx_b)
+      return True
+
+    if la.default_index is not None and not same_mux_arm(
+        la.default_index, lb.default_index
     ):
       return False
     if a.is_primitive('switch'):
@@ -752,10 +845,24 @@ def _same_pure_node(graph: Graph, a: Node, b: Node) -> bool:
         ):
           return False
     return all(
-        stream_lib.same_stream_or_const(
-            a.inputs[1 + idx], b.inputs[1 + lb.arms[tag_k]]
+        same_mux_arm(idx_a, lb.arms[tag_k]) for tag_k, idx_a in la.arms.items()
+    )
+  if a.is_primitive('is_', 'is_not'):
+    if (
+        payload.CALL_PLAN_KWARG in a.kwargs and len(a.kwargs) > 1
+    ) or (
+        payload.CALL_PLAN_KWARG in b.kwargs and len(b.kwargs) > 1
+    ):
+      return False
+    args_a, kw_a = payload.materialize_comb_call(a.kwargs, a.inputs)
+    args_b, kw_b = payload.materialize_comb_call(b.kwargs, b.inputs)
+    return (
+        len(args_a) == len(args_b)
+        and kw_a.keys() == kw_b.keys()
+        and all(
+            _same_identity_operand(xa, xb) for xa, xb in zip(args_a, args_b)
         )
-        for tag_k, idx in la.arms.items()
+        and all(_same_identity_operand(kw_a[k], kw_b[k]) for k in kw_a)
     )
   return (
       len(a.inputs) == len(b.inputs)

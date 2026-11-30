@@ -22,14 +22,16 @@ import logging
 import math
 import operator
 import types
-from typing import Any
+from typing import Any, NamedTuple
 
 from absl.testing import absltest
 
 # pylint: disable=g-importing-member,g-multiple-import
 from psyre import common
+from psyre import payload as payload_lib
 from psyre import scheduler
 from psyre import sync_primitives
+from psyre import trace as psyre_trace
 from psyre.clock import ClockError, check_clocks
 from psyre.common import (
     Absent,
@@ -39,10 +41,12 @@ from psyre.common import (
     counter,
     current,
     fby,
+    fby_pytree,
     ifthenelse,
     logger,
     merge,
     morph,
+    mux_pytree,
     post,
     pre,
     prefix_sum,
@@ -53,6 +57,7 @@ from psyre.common import (
     reset,
     scan,
     switch,
+    tree_reduce,
     when,
     whennot,
 )
@@ -64,6 +69,7 @@ from psyre.math import (
     exp,
     tanh,
 )
+from psyre.payload import register_pytree_node, unregister_pytree_node
 from psyre.scheduler import Scheduler
 from psyre.stream import Stream, StreamPort
 from tests import test_utils
@@ -72,6 +78,7 @@ from psyre.trace import (
     is_bottom,
     is_present,
     present_values,
+    slice_trace_at,
 )
 
 # pylint: enable=g-importing-member,g-multiple-import
@@ -506,9 +513,59 @@ class SyncTest(absltest.TestCase):
         lambda: is_absent([1], 0),
         lambda: is_bottom([1], 0),
         lambda: present_values([1]),
+        lambda: psyre_trace.format_chronogram('in_run', {}),
+        lambda: psyre_trace.print_chronogram('in_run', {'a': [1]}),
     ):
       with self.assertRaisesRegex(RuntimeError, 'outside a Scheduler run'):
         Scheduler.run(fn, horizon=1, semantics=Semantics.SYNC)
+
+    # Verify chronogram formatting & printing (incl. custom __eq__ safety).
+    class _Uncomparable:
+
+      def __eq__(self, other):
+        raise AssertionError('format_cell must not invoke __eq__')
+
+      def __str__(self):
+        return 'custom'
+
+    self.assertEqual(psyre_trace.format_cell(Absent), '□')
+    self.assertEqual(psyre_trace.format_cell(Bottom), '⊥')
+    self.assertEqual(psyre_trace.format_cell(True), 'T')
+    self.assertEqual(psyre_trace.format_cell(False), 'F')
+    self.assertEqual(psyre_trace.format_cell(2.0), '2.0')
+    self.assertEqual(psyre_trace.format_cell(1.25), '1.25')
+    self.assertEqual(psyre_trace.format_cell(1.20), '1.2')
+    self.assertEqual(psyre_trace.format_cell(1.001), '1.0')
+    self.assertEqual(psyre_trace.format_cell(-0.001), '0.0')
+    self.assertEqual(psyre_trace.format_cell(1e300), '1.00e+300')
+    self.assertEqual(psyre_trace.format_cell(float('nan')), 'nan')
+    self.assertEqual(psyre_trace.format_cell('row0\n  row1'), 'row0 row1')
+    self.assertEqual(psyre_trace.format_cell(_Uncomparable()), 'custom')
+    self.assertEqual(psyre_trace.format_chronogram('empty', {}), '')
+    table = psyre_trace.format_chronogram(
+        'Demo',
+        {'x': [True, Absent, 1.5], 'y': [Bottom]},
+        horizon=4,
+        clocks={'x': '.'},
+    )
+    lines = table.splitlines()
+    self.assertEqual(lines[0], '=== Demo ===')
+    self.assertIn('x :: .', lines[3])
+    self.assertIn('□', lines[3])
+    self.assertIn('·', lines[3])
+    self.assertIn('⊥', lines[4])
+    buf = io.StringIO()
+    psyre_trace.print_chronogram('Demo', {'x': [1]}, file=buf)
+    self.assertTrue(buf.getvalue().endswith('\n\n'))
+    empty_buf = io.StringIO()
+    psyre_trace.print_chronogram('Empty', {}, file=empty_buf)
+    self.assertEqual(empty_buf.getvalue(), '')
+    with self.assertRaises(ValueError):
+      psyre_trace.format_chronogram('bad', {'x': [1]}, horizon=-1)
+    with self.assertRaisesRegex(TypeError, 'horizon must be an integer'):
+      psyre_trace.format_chronogram('bad', {'x': [1]}, horizon=True)
+    with self.assertRaises(TypeError):
+      psyre_trace.format_chronogram('bad', {'x': 'abc'})
 
     @psyre_comb
     def illegal_stage_two_probe(val):
@@ -1766,6 +1823,520 @@ class SyncTest(absltest.TestCase):
 
     asyncio.run(_pull_outside_scheduler())
     self.assertFalse(hasattr(Scheduler, 'pull_all'))
+
+  def test_identity_cast_and_pytree_pack_unpack_primitives(self):
+    class _BrokenEq:
+
+      def __eq__(self, other):
+        raise RuntimeError('__eq__ must not be called by is_/is_not')
+
+    class _Pair(NamedTuple):
+      left: Any
+      right: Any
+
+    @dataclasses.dataclass(frozen=True)
+    class _Box:
+      vals: tuple[Any, ...]
+      tag: str
+
+    payload_lib.register_pytree_node(
+        _Box, lambda b: (b.vals, b.tag), lambda tag, ch: _Box(tuple(ch), tag)
+    )
+    self.addCleanup(payload_lib.unregister_pytree_node, _Box)
+
+    tok_a, tok_b = _BrokenEq(), _BrokenEq()
+    pair_a, pair_b = [1, 2], [1, 2]
+
+    def prog():
+      gate = Stream([True, False, True])
+      objs = when(gate, Stream([tok_a, tok_b, None]))
+      lhs = Stream([pair_a, pair_a, pair_b])
+      rhs = Stream([pair_a, pair_b, pair_b])
+      nums = when(gate, Stream([0, 3, -2]))
+      floats = common.to_float(nums)
+      ints = common.to_int(Stream([1.9, -2.7, 0.0]))
+      bools = common.to_bool(nums)
+
+      u0, u1 = common.unpack_stream(common.pack_stream((ints, 99)), 2)
+      nested = common.pack_stream({
+          'pair': _Pair(floats, bools),
+          'box': _Box((floats,), 'k'),
+          'sl': slice(0, when(gate, ints), 1),
+      })
+      unpacked = common.unpack_stream(
+          nested,
+          {'pair': _Pair(0, 0), 'box': _Box((0,), 'k'), 'sl': slice(0, 0, 0)},
+      )
+      return (
+          common.is_(objs, None),
+          common.is_not(lhs, rhs),
+          floats,
+          ints,
+          bools,
+          u0,
+          u1,
+          unpacked['pair'].left,
+          unpacked['box'].vals[0],
+          unpacked['sl'].stop,
+          common.unpack_stream(common.pack_stream({}), {}),
+          common.unpack_stream(common.pack_stream({'only': ints}), {'only': 0})[
+              'only'
+          ],
+          common.unpack_stream(ints, 'leaf'),
+      )
+
+    sync_res = Scheduler.run(prog, horizon=3, semantics=Semantics.SYNC)
+    expected = (
+        [False, Absent, True],
+        [False, True, False],
+        [0.0, Absent, -2.0],
+        [1, -2, 0],
+        [False, Absent, True],
+        [1, -2, 0],
+        [99, 99, 99],
+        [0.0, Absent, -2.0],
+        [0.0, Absent, -2.0],
+        [1, Absent, 0],
+        {},
+        [1, -2, 0],
+        [1, -2, 0],
+    )
+    self.assertEqual(sync_res, expected)
+
+    # Cache-free pure CSE on identical pack_stream / unpack_stream specs.
+    def cse_prog():
+      a, b = Stream([1, 2]), Stream([3, 4])
+      p1, p2 = common.pack_stream((a, b)), common.pack_stream((a, b))
+      d1 = common.unpack_stream(
+          common.pack_stream({'x': a, 'y': b}), {'x': 0, 'y': 0}
+      )
+      d2 = common.unpack_stream(
+          common.pack_stream({'x': a, 'y': b}), {'x': 0, 'y': 0}
+      )
+      return p1, p2, d1['x'], d2['x']
+
+    g_opt = scheduler.build_graph(cse_prog, optimize=True)
+    self.assertIs(g_opt.output[0], g_opt.output[1])
+    self.assertIs(g_opt.output[2], g_opt.output[3])
+
+    for bad_spec in (0, -2, True):
+      with self.assertRaises(ValueError):
+        scheduler.build_graph(
+            lambda sp=bad_spec: common.unpack_stream(Stream((1, 2)), sp)
+        )
+    cyclic: list[Any] = []
+    cyclic.append(cyclic)
+    with self.assertRaisesRegex(ValueError, 'Cyclic container'):
+      scheduler.build_graph(lambda: common.unpack_stream(Stream([1]), cyclic))
+    for bad_val, spec in (
+        ((1, 2, 3), (0, 0)),
+        ({'a': 1}, {'a': 0, 'b': 0}),
+        ((1, 2), _Pair(0, 0)),
+        (_Box((1,), 'wrong'), _Box((0,), 'k')),
+    ):
+      def _bad(v=bad_val, sp=spec):
+        res = common.unpack_stream(Stream.constant(v), sp)
+        return res.vals if isinstance(res, _Box) else res
+
+      with self.assertRaises(ExceptionGroup) as eg_ctx:
+        Scheduler.run(_bad, horizon=1)
+      self.assertTrue(
+          any(isinstance(e, ValueError) for e in eg_ctx.exception.exceptions)
+      )
+
+  def test_counter_mod_val_wrapping_and_validation(self):
+    def prog():
+      rst = Stream([False, False, False, False, True, False])
+      with reset(rst):
+        c_wrap = counter(mod_val=3)
+      c_start = counter(
+          start=5,
+          tick=Stream([True, False, True, True, True, True]),
+          mod_val=4,
+      )
+      return c_wrap, c_start
+
+    c_wrap, c_start = Scheduler.run(prog, horizon=6, semantics=Semantics.SYNC)
+    self.assertEqual(c_wrap, [0, 1, 2, 0, 0, 1])
+    self.assertEqual(c_start, [1, 2, 2, 3, 0, 1])
+
+    for kwargs in (
+        {'max_val': 3, 'mod_val': 4},
+        {'start': -1, 'mod_val': 4},
+        {'mod_val': 0},
+        {'mod_val': -2},
+    ):
+      with self.assertRaises(ValueError):
+        scheduler.build_graph(lambda kw=kwargs: counter(**kw))
+
+    with self.assertRaises(ExceptionGroup) as eg_ctx:
+      Scheduler.run(
+          lambda: counter(start=Stream([-1, 0]), mod_val=4), horizon=1
+      )
+    self.assertTrue(
+        any(isinstance(e, ValueError) for e in eg_ctx.exception.exceptions)
+    )
+
+  def test_prefix_sum_first_tick_init_and_ir_introspection(self):
+    # `prefix_sum` without `start` initializes from the first tick (no `0 + x`).
+    out_str = Scheduler.run(
+        lambda: prefix_sum(Stream(['a', 'b', 'c'])),
+        horizon=3,
+        semantics=Semantics.SYNC,
+    )
+    self.assertEqual(out_str, ['a', 'ab', 'abc'])
+
+    out_neg0 = Scheduler.run(
+        lambda: prefix_sum(Stream([-0.0, -0.0, 1.5])),
+        horizon=3,
+        semantics=Semantics.SYNC,
+    )
+    self.assertEqual(math.copysign(1.0, out_neg0[0]), -1.0)
+    self.assertEqual(out_neg0[2], 1.5)
+
+    def rst_prog():
+      data = Stream([10, 20, 5, 7])
+      with reset(Stream([False, False, True, False])):
+        return prefix_sum(data)
+
+    self.assertEqual(
+        Scheduler.run(rst_prog, horizon=4, semantics=Semantics.SYNC),
+        [10, 30, 5, 12],
+    )
+
+    # `@psyre_comb` outside `build_graph()` still raises `RuntimeError`.
+    @psyre_comb(pure=True)
+    def add_one(x):
+      return x + 1
+
+    with self.assertRaisesRegex(RuntimeError, 'Stage 1|build_graph'):
+      add_one(1)
+    step_fn = common.get_step_func(add_one)
+    self.assertIsNotNone(step_fn)
+
+    # `buffer` in `_VALUE_FORWARD_PORTS`, `Node` port helpers, `input_streams`,
+    # `ClockAnalysis.covers`, and module-level `BlockHandle` inspection.
+    observed: dict[str, Any] = {}
+
+    def ir_prog():
+      ext = Stream(name='ext')
+      cond = Stream([True, False], name='cond')
+      buf = buffer(cond, True, True, size=2)
+      cnt = counter(0, max_val=5, tick=True)
+      psum1 = prefix_sum(ext)
+      wn = when(cond, ext, negated=True)
+      with match(cond) as m:
+        with case(True):
+          m.out = ext
+          arm_outs = common.block_active_arm_outputs(m)
+          observed['arm_keys'] = None if arm_outs is None else set(arm_outs)
+        with case(False):
+          m.out = Stream(0)
+      observed['arm_after'] = common.block_active_arm_outputs(m)
+      observed['merged_keys'] = set(common.block_merged_outputs(m))
+      return buf, cnt, psum1, add_one(m.out), wn
+
+    g = scheduler.build_graph(ir_prog, optimize=False)
+    self.assertEqual(observed['arm_keys'], {'out'})
+    self.assertIsNone(observed['arm_after'])
+    self.assertEqual(observed['merged_keys'], {'out'})
+    self.assertLen(g.input_streams(), 1)
+    self.assertTrue(g.is_bool_stream(g.output[0]))
+    clks = check_clocks(g)
+    self.assertTrue(clks.covers(g))
+
+    buf_n = g.producer(g.output[0])
+    cnt_n = g.producer(g.output[1])
+    psum_n = g.producer(g.output[2])
+    comb_n = g.producer(g.output[3])
+    wn_n = g.producer(g.output[4])
+    assert buf_n is not None and cnt_n is not None
+    assert psum_n is not None and comb_n is not None and wn_n is not None
+    self.assertEqual(buf_n.builtin_op(), 'buffer')
+    self.assertEqual(buf_n.value_forward_args(), (buf_n.inputs[0],))
+    self.assertEqual(
+        buf_n.bool_control_args(), (buf_n.inputs[1], buf_n.inputs[2])
+    )
+    self.assertEqual(
+        cnt_n.data_input_args(), (cnt_n.inputs[0], cnt_n.inputs[2])
+    )
+    self.assertEqual(cnt_n.bool_control_args(), (cnt_n.inputs[1],))
+    self.assertEqual(psum_n.data_input_args(), (psum_n.inputs[0],))
+    self.assertEqual(wn_n.bool_control_args(), (wn_n.inputs[0],))
+    self.assertIsNone(buf_n.comb_func())
+    self.assertIsNone(comb_n.builtin_op())
+    self.assertIs(
+        comb_n.comb_func(),
+        getattr(add_one, '__wrapped__', common.unwrap_inst_func(step_fn)),
+    )
+
+  def test_combinators_and_trace_helpers(self):
+    class _Slot(NamedTuple):
+      val: Any
+      flag: Any
+
+    class _Pair(NamedTuple):
+      a: Any
+      b: Any
+
+    class _CustomBox:
+
+      def __init__(self, left: Any, right: Any, tag: str):
+        self.left = left
+        self.right = right
+        self.tag = tag
+
+    register_pytree_node(
+        _CustomBox,
+        lambda b: ((b.left, b.right), b.tag),
+        lambda tag, xs: _CustomBox(xs[0], xs[1], tag),
+    )
+    self.addCleanup(unregister_pytree_node, _CustomBox)
+
+    def prog():
+      en = Stream([True, False, True, True, False])
+      st = fby_pytree(
+          _Slot(val=0, flag=False),
+          lambda: _Slot(val=st.val + 10, flag=~st.flag),
+          enable=en,
+      )
+      box = fby_pytree(
+          _CustomBox(1, 2, 'ok'),
+          lambda: _CustomBox(box.left + 1, box.right + 2, 'ok'),
+      )
+      sel = mux_pytree(
+          Stream([True, False, True, False, True]),
+          _Pair(st.val, st.flag),
+          _Pair(-1, True),
+      )
+      red = tree_reduce(
+          [Stream(1), Stream(2), Stream(3), Stream(4), Stream(5)],
+          operator.add,
+      )
+      with self.assertRaisesRegex(ValueError, 'do not match'):
+        fby_pytree((), (Stream(1), Stream(2)))
+      with self.assertRaisesRegex(ValueError, 'do not match'):
+        fby_pytree((0, 1), (Stream(1),))
+      with self.assertRaisesRegex(ValueError, 'do not match'):
+        fby_pytree((0, 1), (Stream(1), (Stream(2),)))
+      with self.assertRaisesRegex(ValueError, 'do not match'):
+        mux_pytree(en, _Pair(1, 2), (1, 2))
+      with self.assertRaisesRegex(ValueError, 'do not match'):
+        mux_pytree(en, (1, 2), (1, (2, 3)))
+      with self.assertRaisesRegex(RuntimeError, 'outside a Scheduler run'):
+        slice_trace_at((), 0)
+      self.assertEqual(box.tag, 'ok')
+      return _Pair(sel, (red, box.left, box.right))
+
+    out = Scheduler.run(prog, horizon=5, semantics=Semantics.SYNC)
+    self.assertEqual(out.a.a, [0, -1, 10, -1, 30])
+    self.assertEqual(out.a.b, [False, True, True, True, True])
+    self.assertEqual(out.b[0], [15] * 5)
+    self.assertEqual(out.b[1], [1, 2, 3, 4, 5])
+    self.assertEqual(out.b[2], [2, 4, 6, 8, 10])
+
+    t2 = slice_trace_at(out, 2)
+    self.assertEqual(t2, _Pair(_Pair(10, True), (15, 3, 6)))
+    self.assertEqual(slice_trace_at({'k': [7, 8]}, 1), {'k': 8})
+
+    with self.assertRaisesRegex(TypeError, 'integer'):
+      slice_trace_at([1, 2], True)
+    with self.assertRaisesRegex(ValueError, 'non-empty'):
+      tree_reduce([], operator.add)
+    with self.assertRaisesRegex(TypeError, 'sequence of streams'):
+      tree_reduce('abc', operator.add)
+    with self.assertRaisesRegex(TypeError, 'sequence of streams'):
+      tree_reduce({'a': 1, 'b': 2}, operator.add)
+
+  def test_pytree_combinator_review_edge_cases(self):
+    class _Slot(NamedTuple):
+      val: Any
+      flag: Any
+
+    # Deferred `fby_pytree` with `enable=None` and literal leaves (including
+    # `slice(..., step=None)`), plus reordered dict keys in `fby_pytree` and
+    # `mux_pytree`.
+    def prog():
+      slot = fby_pytree(
+          _Slot(0, False), lambda: _Slot(slot.val + 1, True)
+      )
+      sl = fby_pytree(
+          slice(0, 10), lambda: slice(sl.start + 1, sl.stop + 1)
+      )
+      reordered = fby_pytree(
+          {'a': 1, 'b': 10},
+          lambda: {'b': reordered['b'] + 10, 'a': reordered['a'] + 1},
+      )
+      muxed = mux_pytree(
+          Stream([True, False, True]),
+          {'a': 1, 'b': 2},
+          {'b': 20, 'a': 10},
+      )
+      with self.assertRaisesRegex(ValueError, 'do not match'):
+        fby_pytree({'a': 0, 'b': 1}, {'b': (2, 3), 'a': 1})
+      with self.assertRaisesRegex(ValueError, 'do not match'):
+        mux_pytree(Stream(True), {'a': 1, 'b': 2}, {'b': (20,), 'a': 10})
+      return slot, (sl.start, sl.stop, sl.step), reordered, muxed
+
+    slot_out, (sl_start, sl_stop, sl_step), reordered_out, muxed_out = (
+        Scheduler.run(prog, horizon=3, semantics=Semantics.SYNC)
+    )
+    self.assertEqual(slot_out.val, [0, 1, 2])
+    self.assertEqual(slot_out.flag, [False, True, True])
+    self.assertEqual(sl_start, [0, 1, 2])
+    self.assertEqual(sl_stop, [10, 11, 12])
+    self.assertEqual(sl_step, [None, None, None])
+    self.assertEqual(reordered_out, {'a': [1, 2, 3], 'b': [10, 20, 30]})
+    self.assertEqual(muxed_out, {'a': [1, 10, 1], 'b': [2, 20, 2]})
+
+    # Nested zero-arg thunk with `enable` must be rejected by `force_thunk`
+    # (both top-level and inside a deferred PyTree container).
+    with self.assertRaisesRegex(TypeError, 'Nested Stage-1 thunks'):
+      Scheduler.run(
+          lambda: fby_pytree(
+              0, lambda: (lambda: Stream(1)), enable=Stream(True)
+          ),
+          horizon=2,
+          semantics=Semantics.SYNC,
+      )
+    with self.assertRaisesRegex(TypeError, 'Nested Stage-1 thunks'):
+      Scheduler.run(
+          lambda: fby_pytree(
+              (0,), lambda: (lambda: Stream(1),), enable=Stream(True)
+          ),
+          horizon=2,
+          semantics=Semantics.SYNC,
+      )
+
+    # Combining `enable` with `n != 1` raises `ValueError` (including empty
+    # PyTrees).
+    for init_v, next_v in ((0, Stream([10, 20])), ((), ())):
+      with self.assertRaisesRegex(ValueError, 'enable with n=2'):
+        scheduler.build_graph(
+            lambda iv=init_v, nv=next_v: fby_pytree(
+                iv, nv, enable=Stream(True), n=2
+            )
+        )
+
+    # Non-Stream temporal `enable` (`list`, `StaticWord`, `StaticSequence`) and
+    # `StaticWord`/`StaticSequence` leaves in `next_val` route through
+    # `resolve_stream` rather than `Stream.constant`.
+    en_seq = Stream.periodic([], [True, False]).static_sequence
+    assert en_seq is not None
+    en_word_seq = Stream.periodic([], [True, False, True, False]).static_sequence
+    assert en_word_seq is not None
+    en_word = en_word_seq.period
+    val_seq = Stream.periodic([], [10, 20, 30, 40]).static_sequence
+    assert val_seq is not None
+    val_word = val_seq.period
+
+    def literal_enable_prog():
+      vals = Stream([10, 20, 30, 40])
+      e_list = fby_pytree(0, vals, enable=[True, False, True, False])
+      e_word = fby_pytree(0, vals, enable=en_word)
+      e_seq = fby_pytree(0, vals, enable=en_seq)
+      v_word = fby_pytree(0, val_word, enable=Stream(True))
+      v_seq = fby_pytree(0, val_seq, enable=Stream(True))
+      v_def = fby_pytree(0, lambda: val_word, enable=Stream(True))
+      return e_list, e_word, e_seq, v_word, v_seq, v_def
+
+    e_list, e_word, e_seq, v_word, v_seq, v_def = Scheduler.run(
+        literal_enable_prog, horizon=4, semantics=Semantics.SYNC
+    )
+    self.assertEqual(e_list, [0, 10, 10, 30])
+    self.assertEqual(e_word, [0, 10, 10, 30])
+    self.assertEqual(e_seq, [0, 10, 10, 30])
+    self.assertEqual(v_word, [0, 10, 20, 30])
+    self.assertEqual(v_seq, [0, 10, 20, 30])
+    self.assertEqual(v_def, [0, 10, 20, 30])
+
+    # Empty PyTrees validate active `GraphBuilder`, `n`, and reject deferred
+    # `next_val` (while eager empty PyTrees emit zero nodes).
+    with self.assertRaisesRegex(RuntimeError, 'Stage 1|build_graph'):
+      fby_pytree((), ())
+    with self.assertRaisesRegex(RuntimeError, 'Stage 1|build_graph'):
+      mux_pytree(True, (), ())
+    for bad_n in (0, -1, True):
+      with self.assertRaises(ValueError):
+        scheduler.build_graph(lambda bn=bad_n: fby_pytree((), (), n=bn))
+    with self.assertRaisesRegex(ValueError, 'deferred next_val on empty'):
+      scheduler.build_graph(lambda: fby_pytree((), lambda: ()))
+    g_empty = scheduler.build_graph(lambda: fby_pytree((), ()))
+    self.assertEqual(g_empty.output, ())
+    self.assertEmpty(g_empty.nodes)
+
+    # Multi-leaf `fby_pytree` and `mux_pytree` resolve thunk and resettable
+    # literal `enable`/`cond` once and share the resulting `Stream`.
+    calls = {'en': 0, 'cond': 0}
+
+    def _en_thunk():
+      calls['en'] += 1
+      return counter(0) % 2 == 0
+
+    def _cond_thunk():
+      calls['cond'] += 1
+      return counter(0) % 2 == 0
+
+    g_thunk = scheduler.build_graph(
+        lambda: (
+            fby_pytree((0, 0), (1, 2), enable=_en_thunk),
+            mux_pytree(_cond_thunk, (10, 20), (30, 40)),
+        ),
+        optimize=False,
+    )
+    self.assertEqual(calls, {'en': 1, 'cond': 1})
+    self.assertLen([n for n in g_thunk.nodes if n.op == 'counter'], 2)
+    fby_nodes = [g_thunk.producer(s) for s in g_thunk.output[0]]
+    assert fby_nodes[0] is not None and fby_nodes[1] is not None
+    fby_mux0 = g_thunk.producer(fby_nodes[0].inputs[1])
+    fby_mux1 = g_thunk.producer(fby_nodes[1].inputs[1])
+    assert fby_mux0 is not None and fby_mux1 is not None
+    self.assertIs(fby_mux0.inputs[0], fby_mux1.inputs[0])
+    mux0, mux1 = (g_thunk.producer(s) for s in g_thunk.output[1])
+    assert mux0 is not None and mux1 is not None
+    self.assertIs(mux0.inputs[0], mux1.inputs[0])
+
+    def _reset_lit_prog():
+      with reset(Stream([False, True, False])):
+        a = fby_pytree((0, 0), (1, 2), enable=[True, False])
+        b = mux_pytree([True, False], (10, 20), (30, 40))
+        return a, b
+
+    g_lit = scheduler.build_graph(_reset_lit_prog, optimize=False)
+    self.assertLen([n for n in g_lit.nodes if n.is_static_stream()], 2)
+
+    with self.assertRaisesRegex(TypeError, 'must resolve to a Stream'):
+      scheduler.build_graph(
+          lambda: fby_pytree((0, 0), (1, 2), enable=lambda: True)
+      )
+    with self.assertRaisesRegex(TypeError, 'must resolve to a Stream'):
+      scheduler.build_graph(
+          lambda: mux_pytree(lambda: True, (1, 2), (3, 4))
+      )
+
+    # Single-leaf `mux_pytree` also resolves temporal literal `cond` via
+    # `resolve_stream` (consistent with multi-leaf `mux_pytree`).
+    for lit_cond in ([True, False, True, False], en_word, en_seq):
+      self.assertEqual(
+          Scheduler.run(
+              lambda c=lit_cond: mux_pytree(c, 10, 30),
+              horizon=4,
+              semantics=Semantics.SYNC,
+          ),
+          [10, 30, 10, 30],
+      )
+    with self.assertRaises(ValueError):
+      scheduler.build_graph(lambda: mux_pytree([], 10, 30))
+    with self.assertRaises(TypeError):
+      scheduler.build_graph(lambda: mux_pytree((Stream(True),), 10, 30))
+
+    # `slice_trace_at` rejects cyclic containers but allows shared DAG nodes.
+    shared = {'k': [7, 8]}
+    self.assertEqual(slice_trace_at((shared, shared), 1), ({'k': 8}, {'k': 8}))
+    cyc: dict[str, Any] = {}
+    cyc['self'] = (cyc,)
+    with self.assertRaisesRegex(ValueError, 'Cyclic container'):
+      slice_trace_at(cyc, 0)
 
 
 if __name__ == '__main__':

@@ -26,6 +26,7 @@ from absl.testing import absltest
 
 # pylint: disable=g-importing-member,g-multiple-import
 from psyre import gui
+from psyre import payload
 from psyre import visualize
 from psyre.automaton import (
     automaton,
@@ -35,16 +36,22 @@ from psyre.automaton import (
 )
 from psyre.builder import build_graph
 from psyre.common import (
+    buffer as psyre_buffer,
     counter,
+    current,
     fby,
     ifthenelse,
     logger,
+    morph,
+    post,
     pre,
+    prefix_sum as psyre_prefix_sum,
     psyre_comb,
     psyre_node,
     reset,
     switch,
     when,
+    whennot,
 )
 from psyre.match import (
     case,
@@ -239,8 +246,80 @@ class VisualizeTest(absltest.TestCase):
         self.assertIsNone(el.find(f'{_SVG_NS}polygon'))
     self.assertGreater(checked, 0)
     # Resettable `static_stream` node (`Stream.once(2)` inside `state('S0')`)
-    # renders with its sequence metadata inside the SVG tooltip.
+    # renders as a single-bordered white rectangle with `u(v)^ω` in the upper
+    # right and the node label aligned center-left.
     self.assertIn('op=static_stream', svg)
+    static_nodes = [
+        el
+        for el in root.iter(f'{_SVG_NS}g')
+        if el.get('class') == 'node'
+        and el.get('data-psyre-kind') == 'static_stream_node'
+    ]
+    self.assertLen(static_nodes, 1)
+    polys = static_nodes[0].findall(f'.//{_SVG_NS}polygon')
+    self.assertLen(polys, 1)
+    self.assertEqual(polys[0].get('data-psyre-shape'), 'static-stream-rect')
+    self.assertEqual(polys[0].get('fill'), '#FFFFFF')
+    badges = [
+        t
+        for t in static_nodes[0].findall(f'.//{_SVG_NS}text')
+        if t.get('class') == 'psyre-static-badge'
+    ]
+    self.assertLen(badges, 1)
+    self.assertEqual(''.join(badges[0].itertext()), 'u(v)ω')
+    self.assertEqual(badges[0].get('text-anchor'), 'end')
+    labels = [
+        t
+        for t in static_nodes[0].findall(f'.//{_SVG_NS}text')
+        if t.get('class') not in ('psyre-static-badge', 'psyre-port-pin')
+    ]
+    self.assertLen(labels, 1)
+    self.assertEqual(labels[0].get('text-anchor'), 'start')
+    # Expanded & collapsed aggregate nodes use light pink fills.
+    self.assertIn('#fdf2f8', svg.lower())
+    collapsed_svg = visualize.render_svg(g, collapse_automata=True)
+    self.assertIn('#fce7f3', collapsed_svg.lower())
+    # Multi-line `static_stream_node` keeps distinct label line baselines, and
+    # causality-cycle red fill (`#FEE2E2`) is preserved rather than overwritten.
+    def multiline_static_prog():
+      with reset(Stream([False, True])):
+        return Stream([1, 2], name='line_one\nline_two')
+
+    ml_root = ET.fromstring(
+        visualize.render_svg(build_graph(multiline_static_prog))
+    )
+    ml_nodes = [
+        el
+        for el in ml_root.iter(f'{_SVG_NS}g')
+        if el.get('data-psyre-kind') == 'static_stream_node'
+    ]
+    self.assertLen(ml_nodes, 1)
+    ml_ys = [
+        float(t.get('y'))
+        for t in ml_nodes[0].findall(f'.//{_SVG_NS}text')
+        if t.get('class') not in ('psyre-static-badge', 'psyre-port-pin')
+    ]
+    self.assertLen(ml_ys, 2)
+    self.assertNotEqual(ml_ys[0], ml_ys[1])
+
+    def cyclic_static_prog():
+      s: Stream
+      with reset(lambda: s):
+        s = Stream([True, False], name='WEIGHT_MASK_SCHEDULE')
+      return s
+
+    cyc_root = ET.fromstring(
+        visualize.render_svg(build_graph(cyclic_static_prog, optimize=False))
+    )
+    cyc_nodes = [
+        el
+        for el in cyc_root.iter(f'{_SVG_NS}g')
+        if el.get('data-psyre-kind') == 'static_stream_node'
+    ]
+    self.assertLen(cyc_nodes, 1)
+    self.assertEqual(
+        cyc_nodes[0].find(f'.//{_SVG_NS}polygon').get('fill'), '#FEE2E2'
+    )
     # Large symbolic repetition (`Stream.once(10**8)`) formats compactly in DOT.
     big_dot = visualize.build_pydot(
         build_graph(lambda: Stream.once(10**8))
@@ -436,7 +515,8 @@ class VisualizeTest(absltest.TestCase):
     self.assertIn('<svg', user_svg)
     self.assertNotIn('delayed_next', user_svg)
     self.assertNotIn('>Σ<', user_svg)
-    self.assertNotIn('>042<', user_svg)
+    self.assertNotIn('data-psyre-kind="counter"', user_svg)
+    self.assertNotIn('data-psyre-kind="fifo"', user_svg)
 
   def test_viewbox_contains_expanded_fby_square_and_validation_guards(self):
     # Expanded `fby` square with a long name must remain inside the SVG viewBox.
@@ -647,6 +727,978 @@ class VisualizeTest(absltest.TestCase):
     ]
     self.assertLen(post_min_xs, 1)
     self.assertLess(post_min_xs[0], 40.0)
+
+  def test_chord_aligned_ports_and_spline_modes(self):
+    def mutual_with_reset_prog():
+      r = fby(False, lambda: ~r, name='rst')
+      with reset(r):
+        x = fby(0, lambda: y + 1, name='x')
+        y = fby(10, lambda: x + 2, name='y')
+      return {'x': x, 'y': y}
+
+    g = build_graph(mutual_with_reset_prog)
+    dot_src = visualize.build_pydot(g, collapse_automata=False).to_string()
+    self.assertIn('splines=true', dot_src)
+    self.assertIn('outputorder=edgesfirst', dot_src)
+    # Forward sources omit forced `:e` tail compass, and `dir="back"` edges
+    # use plain node endpoints without `:w`/`:e` hairpin compasses.
+    edge_lines = [line.strip() for line in dot_src.splitlines() if '->' in line]
+    for line in edge_lines:
+      lhs = line.split('->', 1)[0].strip()
+      self.assertNotIn(':e', lhs, f'Unexpected forced :e tail compass: {line}')
+      if 'dir="back"' in line:
+        rhs = line.split('->', 1)[1].split('[', 1)[0].strip()
+        self.assertNotIn(':', lhs, f'Expected plain dst on back-edge: {line}')
+        self.assertNotIn(':', rhs, f'Expected plain src on back-edge: {line}')
+      if 'xlabel="rst"' in line:
+        self.assertIn('constraint=false', line)
+        rhs = line.split('->', 1)[1].split('[', 1)[0].strip()
+        self.assertIn(':in', rhs, f'Expected left port on fwd reset: {line}')
+
+    # Validate spline mode mapping, error checking, and quadratic `Q` fillets.
+    with self.assertRaisesRegex(ValueError, 'splines must be one of'):
+      visualize.build_pydot(g, splines='bogus')  # type: ignore[arg-type]
+
+    for mode, expected_dot in (
+        ('spline', 'splines=true'),
+        ('rounded', 'splines=polyline'),
+        ('polyline', 'splines=polyline'),
+        ('curved', 'splines=curved'),
+        ('ortho', 'splines=ortho'),
+        ('line', 'splines=line'),
+    ):
+      mode_dot = visualize.build_pydot(g, splines=mode).to_string()
+      self.assertIn(expected_dot, mode_dot)
+
+    rounded_svg = visualize.render_svg(
+        g, splines='rounded', collapse_automata=False
+    )
+    rounded_root = ET.fromstring(rounded_svg)
+    edge_ds = [
+        p.get('d', '')
+        for el in rounded_root.iter(f'{_SVG_NS}g')
+        if el.get('class') == 'edge'
+        and (p := el.find(f'.//{_SVG_NS}path')) is not None
+    ]
+    self.assertNotEmpty(edge_ds)
+    self.assertTrue(all('C' not in d for d in edge_ds))
+
+    # Multi-segment collinear cubic polyline converts cleanly to M/L/Q fillets,
+    # while genuinely curved cubic paths are preserved verbatim.
+    poly_d = (
+        'M0,0 C0,0 40,0 40,0 C40,0 40,40 40,40 C40,40 80,40 80,40'
+    )
+    filleted = gui._round_polyline_path(poly_d)  # pylint: disable=protected-access
+    self.assertIn('Q40.00,0.00', filleted)
+    self.assertIn('Q40.00,40.00', filleted)
+    self.assertNotIn('C', filleted)
+
+    curved_d = 'M0,0 C10,30 30,30 40,0'
+    self.assertEqual(
+        gui._round_polyline_path(curved_d), curved_d  # pylint: disable=protected-access
+    )
+
+  def _assert_constrained_acyclic(self, dot_src: str) -> None:
+    dag = visualize._ReachDAG()  # pylint: disable=protected-access
+    for line in dot_src.splitlines():
+      if '->' not in line or 'constraint=false' in line:
+        continue
+      lhs, rest = line.split('->', 1)
+      src = lhs.strip().split(':', 1)[0]
+      dst = rest.split('[', 1)[0].strip().split(':', 1)[0]
+      if src != dst:
+        self.assertFalse(
+            dag.can_reach(dst, src),
+            f'Constrained cycle involving {src} -> {dst} in DOT:\n{dot_src}',
+        )
+        dag.add_edge(src, dst)
+
+  def test_collapsed_box_back_edges_respect_all_forward_edges(self):
+
+    # 1. Combinational visible forward path `src -> mid -> box` (with feedback).
+    def visible_mid_prog():
+      @psyre_node('box')
+      def make_box():
+        early = fby(0, lambda: src, name='early')
+        late = fby(0, lambda: mid + 10, name='late')
+        return early + late
+
+      out = make_box()
+      src = out + 1
+      mid = src + 2
+      return {'out': out}
+
+    # 2. Forward delayed visible path `src -> fwd_fby -> box` (with feedback).
+    def forward_fby_mid_prog():
+      @psyre_node('box')
+      def make_box():
+        early = fby(0, lambda: src, name='early')
+        late = fby(0, lambda: fwd + 10, name='late')
+        return early + late
+
+      out = make_box()
+      src = out + 1
+      fwd = fby(0, src, name='fwd')
+      return {'out': out}
+
+    # 3. Forward path through a later collapsed box `src -> box_b -> box_a`.
+    def later_box_prog():
+      @psyre_node('box_a')
+      def make_box_a():
+        early = fby(0, lambda: src, name='early')
+        late = fby(0, lambda: b_out + 10, name='late')
+        return early + late
+
+      @psyre_node('box_b')
+      def make_box_b(x):
+        return x + 2
+
+      out = make_box_a()
+      src = out + 1
+      b_out = make_box_b(src)
+      return {'out': out}
+
+    # 0. Acyclic forward-thunk diamond must not be misclassified as a back-edge.
+    def acyclic_forward_thunk_prog():
+      inp = Stream([1, 2, 3], name='inp')
+
+      @psyre_node('box')
+      def make_box():
+        early = fby(0, lambda: src, name='early')
+        late = fby(0, lambda: mid + 10, name='late')
+        return early + late
+
+      out = make_box()
+      src = inp + 1
+      mid = src + 2
+      return {'out': out}
+
+    g_acyc = build_graph(acyclic_forward_thunk_prog, optimize=False)
+    dot_acyc = visualize.build_pydot(g_acyc, collapse_automata=True).to_string()
+    self._assert_constrained_acyclic(dot_acyc)
+    self.assertEmpty([
+        line for line in dot_acyc.splitlines()
+        if '#7C3AED' in line and 'dashed' in line
+    ])
+
+    for label, prog in (
+        ('visible_mid', visible_mid_prog),
+        ('forward_fby_mid', forward_fby_mid_prog),
+        ('later_collapsed_box', later_box_prog),
+    ):
+      with self.subTest(case=label):
+        g = build_graph(prog, optimize=False)
+        dot_src = visualize.build_pydot(g, collapse_automata=True).to_string()
+        self._assert_constrained_acyclic(dot_src)
+        dashed = [
+            line.strip()
+            for line in dot_src.splitlines()
+            if '#7C3AED' in line and 'dashed' in line
+        ]
+        self.assertLen(dashed, 2)
+        for line in dashed:
+          self.assertIn('dir="back"', line)
+        if label == 'forward_fby_mid':
+          fwd_node = next(n for n in g.nodes if n.name == 'fwd')
+          fwd_edges = [
+              l.strip()
+              for l in dot_src.splitlines()
+              if f'psyre_e_{fwd_node.id}_p1' in l
+          ]
+          self.assertLen(fwd_edges, 1)
+          self.assertIn('style="solid"', fwd_edges[0])
+          self.assertIn('constraint=true', fwd_edges[0])
+          self.assertNotIn('dir="back"', fwd_edges[0])
+
+    # 4. True feedback loop `box -> ext -> box` still reverses (`dir="back"`).
+    def true_feedback_prog():
+      @psyre_node('box')
+      def make_box():
+        return fby(0, lambda: ext, name='early')
+
+      out = make_box()
+      ext = out + 1
+      return {'out': ext}
+
+    g_fb = build_graph(true_feedback_prog, optimize=False)
+    dot_fb = visualize.build_pydot(g_fb, collapse_automata=True).to_string()
+    self._assert_constrained_acyclic(dot_fb)
+    self._assert_back_edges(dot_fb, 1)
+    back_line = next(
+        l.strip()
+        for l in dot_fb.splitlines()
+        if '#7C3AED' in l and 'dashed' in l
+    )
+    self.assertTrue(back_line.startswith('fsm_box_0 -> n_'), back_line)
+
+  def test_current_double_border_glyph_and_constrained_forward_reset_edge(self):
+    def cur_prog():
+      cond = Stream([True, False, True], name='cond')
+      vals = Stream([10, 20, 30], name='vals')
+      return {'cur': current(cond, vals, default=0, name='latched')}
+
+    gc = build_graph(cur_prog)
+    dot_lr = visualize.build_pydot(gc, rankdir='LR').to_string()
+    self.assertIn(gui.STYLE_MUX[0], dot_lr)
+    self.assertIn(':n', dot_lr)
+    viz_lr = visualize.visualize_graph(gc, rankdir='LR')
+    self.assertIn('data-psyre-shape="current-trapezoid"', viz_lr.svg)
+    self.assertIn('class="psyre-current-inner"', viz_lr.svg)
+    self.assertIn('border:3px double', viz_lr.html)
+    dot_tb = visualize.build_pydot(gc, rankdir='TB').to_string()
+    self.assertIn('shape=invtrapezium', dot_tb)
+    self.assertIn('peripheries=2', dot_tb)
+    svg_tb = visualize.render_svg(gc, rankdir='TB')
+    self.assertIn('data-psyre-shape="current-trapezoid"', svg_tb)
+
+    def anchored_match_prog():
+      c = Stream([True, False, True], name='c')
+      x = Stream([1, 2, 3], name='x')
+      xc = when(c, x, name='xc')
+      with match(c) as m:
+        with case(True):
+          m.out = psyre_prefix_sum(xc, start=0, name='acc')
+        with case(False):
+          m.out = 0
+      return {'out': m.out}
+
+    ga = build_graph(anchored_match_prog)
+    acc = next(n for n in ga.nodes if n.name == 'acc')
+    rst_prod = ga.producer(acc.resets[0])
+    assert rst_prod is not None
+    dot_a = visualize.build_pydot(ga, rankdir='LR').to_string()
+    rst_lines = [
+        l.strip()
+        for l in dot_a.splitlines()
+        if f'psyre_e_{acc.id}_rst0' in l
+    ]
+    self.assertLen(rst_lines, 1)
+    self.assertIn('constraint=false', rst_lines[0])
+    self.assertIn(f'n_{acc.id}:in', rst_lines[0])
+
+    svg_a = visualize.render_svg(ga, rankdir='LR')
+    root_a = ET.fromstring(svg_a)
+    rst_g = next(
+        el
+        for el in root_a.iter(f'{_SVG_NS}g')
+        if el.get('id') == f'psyre_n_{rst_prod.id}'
+    )
+    rst_poly = rst_g.find(f'.//{_SVG_NS}polygon')
+    assert rst_poly is not None
+    rst_xs = [
+        float(pair.split(',')[0])
+        for pair in rst_poly.get('points', '').split()
+    ]
+    edge_g = next(
+        el
+        for el in root_a.iter(f'{_SVG_NS}g')
+        if el.get('id') == f'psyre_e_{acc.id}_rst0'
+    )
+    edge_path = edge_g.find(f'.//{_SVG_NS}path')
+    assert edge_path is not None
+    first_coord = re.search(
+        r'(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)', edge_path.get('d', '')
+    )
+    assert first_coord is not None
+    self.assertGreaterEqual(float(first_coord.group(1)), max(rst_xs) - 3.0)
+
+  def test_slash_prefixes_tb_rankdir_and_accessible_gui_controls(self):
+    def slash_prog():
+      @psyre_node('/leading')
+      def leading(x):
+        return x + 1
+
+      @psyre_node('a/b')
+      def interior(x):
+        return x + 2
+
+      @psyre_node('a')
+      def outer(x):
+        @psyre_node('b')
+        def inner(y):
+          return y + 3
+
+        return inner(x)
+
+      s = Stream([1, 2, 3], name='s')
+      return leading(s), interior(s), outer(s)
+
+    g = build_graph(slash_prog, optimize=False)
+    html_out = visualize.render_html(g, collapse_automata=True)
+    self.assertIn('scope=/leading', html_out)
+    self.assertIn('Expand all blocks', html_out)
+    self.assertIn('tabindex="0"', html_out)
+    self.assertIn('flex-wrap: wrap', html_out)
+    svg_tb = visualize.render_svg(
+        build_graph(
+            lambda: whennot(Stream(False), Stream([1, 2])), optimize=False
+        ),
+        rankdir='TB',
+    )
+    self.assertIn('<svg', svg_tb)
+
+  def test_counter_and_buffer_visualization(self):
+    def prog():
+      en = Stream([True, False, True], name='en')
+      r = Stream([False, False, True], name='r')
+      s = Stream([1, 2, 3], name='s')
+      sat_cnt = counter(0, max_val=5, name='sat_cnt')
+      with reset(r):
+        mod_cnt = counter(0, tick=en, mod_val=4, name='mod_cnt')
+      named_q = psyre_buffer(s, en, en, size=2, name='tx_fifo')
+      anon_q = psyre_buffer(s, en, en)
+      return sat_cnt, mod_cnt, named_q, anon_q
+
+    g = build_graph(prog, optimize=False)
+    for show_constants in (True, False):
+      svg = visualize.render_svg(g, show_constants=show_constants)
+      root = ET.fromstring(svg)
+      kinds = [el.get('data-psyre-kind') for el in root.iter(f'{_SVG_NS}g')]
+      self.assertEqual(kinds.count('counter'), 2)
+      self.assertEqual(kinds.count('fifo'), 2)
+      for name in ('sat_cnt', 'mod_cnt', 'tx_fifo'):
+        self.assertIn(name, svg)
+    self.assertIn('<svg', visualize.render_html(g))
+
+  def test_2d_grid_alignment_and_vertical_routing(self):
+    def mesh_prog():
+      @psyre_node('mesh')
+      def make_mesh():
+        rows = []
+        for i in range(3):
+          row = []
+          for j in range(3):
+
+            @psyre_node(f'pe_{i}_{j}')
+            def pe(w, n):
+              return fby(0, w + n, name='acc')
+
+            w = Stream([1, 2], name=f'r{i}') if j == 0 else row[j - 1]
+            n = Stream([3, 4], name=f'c{j}') if i == 0 else rows[i - 1][j]
+            row.append(pe(w, n))
+          rows.append(row)
+        return tuple(rows[-1])
+
+      return make_mesh()
+
+    g = build_graph(mesh_prog, optimize=False)
+    for rankdir in ('LR', 'TB'):
+      dot_src = visualize.build_pydot(
+          g,
+          rankdir=rankdir,
+          collapse_automata=True,
+          expanded_automata=('mesh',),
+      ).to_string()
+      self.assertIn('rank=same', dot_src)
+      self.assertIn(':s -> ' if rankdir == 'LR' else ':e -> ', dot_src)
+      svg = visualize.render_svg(
+          g,
+          rankdir=rankdir,
+          collapse_automata=True,
+          expanded_automata=('mesh',),
+      )
+      root = ET.fromstring(svg)
+      centers: dict[tuple[int, int], tuple[float, float]] = {}
+      for el in root.iter(f'{_SVG_NS}g'):
+        box = el.get('data-psyre-fsm-box', '')
+        m = re.fullmatch(r'mesh/pe_(\d+)_(\d+)', box)
+        if not m:
+          continue
+        path = el.find(f'{_SVG_NS}path')
+        assert path is not None
+        pts = [
+            (float(mx), float(my))
+            for mx, my in re.findall(
+                r'(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)', path.get('d', '')
+            )
+        ]
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        centers[(int(m.group(1)), int(m.group(2)))] = (
+            0.5 * (min(xs) + max(xs)),
+            0.5 * (min(ys) + max(ys)),
+        )
+      self.assertLen(centers, 9)
+      for i in range(3):
+        row_ys = [centers[(i, j)][1] for j in range(3)]
+        self.assertAlmostEqual(min(row_ys), max(row_ys), delta=2.0)
+        row_xs = [centers[(i, j)][0] for j in range(3)]
+        self.assertEqual(row_xs, sorted(row_xs))
+        self.assertGreater(row_xs[2], row_xs[0])
+      for j in range(3):
+        col_xs = [centers[(i, j)][0] for i in range(3)]
+        self.assertAlmostEqual(min(col_xs), max(col_xs), delta=2.0)
+        col_ys = [centers[(i, j)][1] for i in range(3)]
+        self.assertEqual(col_ys, sorted(col_ys))
+        self.assertGreater(col_ys[2], col_ys[0])
+
+    # Also verify root-level (non-clustered) LR ordering (`row 0` at top).
+    def root_mesh_prog():
+      rows = []
+      for i in range(2):
+        row = []
+        for j in range(2):
+          w = Stream([1, 2], name=f'rw{i}') if j == 0 else row[j - 1]
+          n = Stream([3, 4], name=f'cn{j}') if i == 0 else rows[i - 1][j]
+          row.append(fby(0, w + n, name=f'cell_{i}_{j}'))
+        rows.append(row)
+      return tuple(rows[-1])
+
+    g_root = build_graph(root_mesh_prog, optimize=False)
+    svg_root = visualize.render_svg(g_root, rankdir='LR')
+    root_el = ET.fromstring(svg_root)
+    by_id = {el.get('id'): el for el in root_el.iter(f'{_SVG_NS}g')}
+    y_by_rc = {}
+    for node in g_root.nodes:
+      m = re.fullmatch(r'cell_(\d+)_(\d+)', node.name)
+      if m:
+        txt = by_id[f'psyre_n_{node.id}'].find(f'.//{_SVG_NS}text')
+        assert txt is not None
+        y_by_rc[(int(m.group(1)), int(m.group(2)))] = float(txt.get('y', '0'))
+    self.assertLess(y_by_rc[(0, 0)], y_by_rc[(1, 0)])
+    self.assertAlmostEqual(y_by_rc[(0, 0)], y_by_rc[(0, 1)], delta=2.0)
+
+  def test_svg_postprocessing_idempotence_anchors_and_path_guards(self):
+    # Unsupported SVG path commands must be preserved verbatim, while
+    # scientific-notation coordinates fillet cleanly.
+    for raw_d in (
+        'M0,0 H40 V40',
+        'M0,0 A10,10 0 0,1 20,20',
+        'M0,0 L40,0 L40,40 Z',
+    ):
+      self.assertEqual(
+          gui._round_polyline_path(raw_d), raw_d  # pylint: disable=protected-access
+      )
+    self.assertIn(
+        'Q40.00,0.00',
+        gui._round_polyline_path('M0,0 L4e1,0 L4e1,4e1'),  # pylint: disable=protected-access
+    )
+
+    # Nested <svg:a> wrappers unwrap completely without dropping leaves.
+    nested = ET.fromstring(
+        '<svg xmlns="http://www.w3.org/2000/svg">'
+        '<g><a><a><text>leaf</text></a></a></g></svg>'
+    )
+    gui._unwrap_svg_anchors(nested)  # pylint: disable=protected-access
+    self.assertEmpty(list(nested.iter(f'{_SVG_NS}a')))
+    self.assertEqual(nested.find(f'.//{_SVG_NS}text').text, 'leaf')
+
+    # Multi-line buffer/counter labels stack <tspan>s inside viewBox, and a
+    # second render_view_svg pass preserves data-psyre-{key,src,dst}.
+    def multiline_prog():
+      en = Stream([True, False], name='en')
+      s = Stream([1, 2], name='s')
+      q = psyre_buffer(s, en, en, size=2, name='line1\nline2')
+      c = counter(0, tick=en, name='cnt_a\ncnt_b')
+      return q, c
+
+    g = build_graph(multiline_prog, optimize=False)
+    svg_tb = visualize.render_svg(g, rankdir='TB')
+    self.assertIn('<svg', svg_tb)
+    opts = visualize._LayoutOptions(rankdir='LR')  # pylint: disable=protected-access
+    prog = visualize._get_dot_binary()  # pylint: disable=protected-access
+    view1 = visualize._build_schematic_view(g, opts, prog=prog)  # pylint: disable=protected-access
+    svg1 = gui.render_view_svg(view1)
+    view2 = gui.SchematicView(
+        raw_svg=svg1,
+        dot_src=view1.dot_src,
+        rankdir=view1.rankdir,
+        info_by_dom_id=view1.info_by_dom_id,
+        net_by_dom_id=view1.net_by_dom_id,
+    )
+    svg2 = gui.render_view_svg(view2)
+    r1, r2 = ET.fromstring(svg1), ET.fromstring(svg2)
+    _, vy, _, _ = (float(v) for v in r1.get('viewBox', '0 0 0 0').split())
+    graph_g = next(
+        el for el in r1.iter(f'{_SVG_NS}g') if el.get('class') == 'graph'
+    )
+    tm = re.search(
+        r'translate\(\s*-?[\d.]+\s+(-?[\d.]+)\s*\)',
+        graph_g.get('transform', ''),
+    )
+    gy = float(tm.group(1)) if tm else 0.0
+    tspan_texts = [el.text for el in r1.iter(f'{_SVG_NS}tspan') if el.text]
+    for tok in ('line1', 'line2', 'cnt_a', 'cnt_b'):
+      self.assertIn(tok, tspan_texts)
+    for sp in r1.iter(f'{_SVG_NS}tspan'):
+      if sp.text in ('line1', 'line2') and (sy := sp.get('y')):
+        self.assertLessEqual(vy, float(sy) + gy)
+    attrs = ('data-psyre-key', 'data-psyre-src', 'data-psyre-dst')
+    snap1 = [
+        tuple(el.get(a) for a in attrs)
+        for el in r1.iter(f'{_SVG_NS}g')
+        if any(el.get(a) for a in attrs)
+    ]
+    snap2 = [
+        tuple(el.get(a) for a in attrs)
+        for el in r2.iter(f'{_SVG_NS}g')
+        if any(el.get(a) for a in attrs)
+    ]
+    self.assertNotEmpty(snap1)
+    self.assertEqual(snap1, snap2)
+
+  def test_2d_grid_reverse_flow_mixed_box_primitive_and_same_rank_back(self):
+    # Reverse-flow grid (col 1 -> col 0) + same-rank delayed back-edge
+    # (row 1 -> row 0) + primitive nodes sharing stem/coords with boxes.
+    def rev_and_mixed_prog():
+      seed = Stream([1, 2], name='seed')
+
+      @psyre_node('cell_0_1')
+      def b01(x):
+        return x + 1
+
+      @psyre_node('cell_1_1')
+      def b11(x):
+        return x + 2
+
+      @psyre_node('cell_0_0')
+      def b00(x):
+        return fby(0, lambda: y10 + x, name='acc')
+
+      @psyre_node('cell_1_0')
+      def b10(x, top):
+        return x + top
+
+      y01 = b01(seed)
+      y11 = b11(seed)
+      y00 = b00(y01)
+      y10 = b10(y11, y00)
+
+      p00 = fby(0, seed, name='cell_0_0')
+      p01 = fby(0, p00, name='cell_0_1')
+      p10 = fby(0, seed + 3, name='cell_1_0')
+      p11 = fby(0, p10 + p01, name='cell_1_1')
+      return y00, y10, p11
+
+    g = build_graph(rev_and_mixed_prog, optimize=False)
+    dot_src = visualize.build_pydot(g, collapse_automata=True).to_string()
+    self._assert_constrained_acyclic(dot_src)
+    # Both the collapsed-box grid and the primitive-node grid emit rank=same.
+    self.assertGreaterEqual(dot_src.count('rank=same'), 4)
+    # Same-rank box back-edge uses compass routing with constraint=false.
+    self.assertRegex(dot_src, r':n -> .*:s \[.*constraint=false')
+    self.assertIn('<svg', visualize.render_svg(g, collapse_automata=True))
+
+  def test_decoded_prefixes_pytree_output_and_large_graph_cycle_reset(self):
+    class _Pair:
+
+      def __init__(self, left, right):
+        self.left = left
+        self.right = right
+
+    payload.register_pytree_node(
+        _Pair,
+        lambda p: ((p.left, p.right), None),
+        lambda _, xs: _Pair(xs[0], xs[1]),
+    )
+    self.addCleanup(payload.unregister_pytree_node, _Pair)
+
+    def prefix_pytree_prog():
+      @psyre_node('/lead%seg')
+      def scoped(x):
+        return x + 1
+
+      s = Stream([1, 2], name='s')
+      return _Pair(scoped(s), s + 2)
+
+    g = build_graph(prefix_pytree_prog, optimize=False)
+    svg = visualize.render_svg(g, collapse_automata=True)
+    self.assertIn('⊞ /lead%seg', svg)
+    self.assertNotIn('⊞ %2F', svg)
+    self.assertIn('data-psyre-fsm-box="%2Flead%25seg"', svg)
+    self.assertIn('psyre_out_0', svg)
+    self.assertIn('psyre_out_1', svg)
+
+    # Causality cycle through a reset edge on a large graph (>80 nodes) must
+    # stay direct (not routed via net-ref) and styled red with penwidth=2.0.
+    def large_cycle_reset_prog():
+      x = Stream([1, 2], name='x')
+      cur = x
+      for i in range(85):
+        cur = cur + i
+      with reset(lambda: cyc > 0):
+        cyc = fby(0, x, name='cyc')
+      return cur, cyc
+
+    g_cyc = build_graph(large_cycle_reset_prog, optimize=False)
+    dot_cyc = visualize.build_pydot(g_cyc).to_string()
+    self.assertRegex(
+        dot_cyc,
+        r'xlabel="rst".*color="#DC2626"|color="#DC2626".*xlabel="rst"',
+    )
+    self.assertIn('penwidth=2.0', dot_cyc)
+    self.assertNotIn('ref_85_rst0', dot_cyc)
+
+  def test_large_hierarchical_mesh_stress_and_fast_dot_parity(self):
+    def mesh_stress_prog():
+      ctrl = Stream([True, False], name='ctrl')
+      rst = Stream([False, False], name='rst')
+      rows = []
+      for i in range(4):
+        row = []
+        for j in range(4):
+
+          @psyre_node(f'pe_{i}_{j}')
+          def pe(w, n):
+            with reset(rst):
+              acc = fby(0, ifthenelse(ctrl, w + n, w), name='acc')
+            return acc + 1
+
+          w = Stream([1, 2], name=f'row_{i}') if j == 0 else row[j - 1]
+          n = Stream([3, 4], name=f'col_{j}') if i == 0 else rows[i - 1][j]
+          row.append(pe(w, n))
+        rows.append(row)
+      return tuple(rows[-1])
+
+    g = build_graph(mesh_stress_prog, optimize=False)
+    opts = visualize._LayoutOptions(collapse_automata=True)  # pylint: disable=protected-access
+    ctx = visualize._GraphVizContext(g)  # pylint: disable=protected-access
+    fast_dot = visualize._DotBuilder(  # pylint: disable=protected-access
+        g, ctx, opts, use_pydot=False
+    ).build().to_string()
+    pydot_str = visualize.build_pydot(g, collapse_automata=True).to_string()
+    id_re = re.compile(r'id="(psyre_[^"]+)"')
+    self.assertEqual(
+        set(id_re.findall(fast_dot)), set(id_re.findall(pydot_str))
+    )
+
+    bundle = visualize._build_schematic_bundle(  # pylint: disable=protected-access
+        g, opts, title='Mesh4x4', height_px=480, dot_prog=None
+    )
+    self.assertTrue(bundle.views[bundle.initial_view_key].dot_src)
+    for k, view in bundle.views.items():
+      if k != bundle.initial_view_key:
+        self.assertEqual(view.dot_src, '')
+
+    viz = gui.build_visualization(bundle)
+    self.assertIn('.has-selection', viz.html)
+    self.assertIn('WeakMap', viz.html)
+    self.assertIn('requestAnimationFrame', viz.html)
+    self.assertIn('"Escape"', viz.html)
+    ET.fromstring(viz.svg)
+    m = re.search(r'const gzViews = (\{.*?\});', viz.html)
+    assert m is not None
+    gz_map = json.loads(m.group(1))
+    self.assertNotEmpty(gz_map)
+    sample_svg = gzip.decompress(
+        base64.b64decode(next(iter(gz_map.values())))
+    ).decode('utf-8')
+    ET.fromstring(sample_svg)
+
+  def test_2d_grid_stable_ordering_under_adversarial_fanin_and_partial_expand(
+      self,
+  ):
+    def adv_sys_prog():
+      seed = Stream([1, 2], name='seed')
+      rst = Stream([False, True], name='rst')
+
+      @psyre_node('ctrl')
+      def make_ctrl(s):
+        mode = fby(True, lambda: ~mode, name='mode')
+        load = fby(False, lambda: mode, name='load')
+        # Emit row/col drives in reversed index order to stress BFS ranking.
+        r_drv = [fby(i, s + (3 - i), name=f'rd_{i}') for i in range(4)]
+        c_drv = [fby(j, s * (4 - j), name=f'cd_{j}') for j in range(4)]
+        return mode, load, tuple(reversed(r_drv)), tuple(reversed(c_drv))
+
+      mode, load, rev_rows, rev_cols = make_ctrl(seed)
+
+      @psyre_node('mesh')
+      def make_mesh():
+        rows = []
+        for i in range(4):
+          row = []
+          for j in range(4):
+
+            @psyre_node(f'pe_{i}_{j}')
+            def pe(w, n):
+              with reset(rst):
+                acc = fby(0, ifthenelse(mode, w + n, w), name='acc')
+              return ifthenelse(load, acc, acc + n)
+
+            w = rev_rows[3 - i] if j == 0 else row[j - 1]
+            n = rev_cols[3 - j] if i == 0 else rows[i - 1][j]
+            row.append(pe(w, n))
+          rows.append(row)
+        return tuple(rows[-1])
+
+      return make_mesh()
+
+    g = build_graph(adv_sys_prog, optimize=False)
+    for rankdir in ('LR', 'TB'):
+      for expanded, missing in (
+          (('mesh',), set()),
+          (('ctrl', 'mesh'), set()),
+          (('mesh', 'mesh/pe_0_0'), {(0, 0)}),
+      ):
+        svg = visualize.render_svg(
+            g,
+            rankdir=rankdir,
+            collapse_automata=True,
+            expanded_automata=expanded,
+        )
+        root = ET.fromstring(svg)
+        centers: dict[tuple[int, int], tuple[float, float]] = {}
+        for el in root.iter(f'{_SVG_NS}g'):
+          box = el.get('data-psyre-fsm-box', '')
+          m = re.fullmatch(r'mesh/pe_(\d+)_(\d+)', box)
+          if not m or not el.get('id', '').startswith('psyre_fsm_box_'):
+            continue
+          path = el.find(f'{_SVG_NS}path')
+          assert path is not None
+          pts = [
+              (float(mx), float(my))
+              for mx, my in re.findall(
+                  r'(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)', path.get('d', '')
+              )
+          ]
+          centers[(int(m.group(1)), int(m.group(2)))] = (
+              0.5 * (min(p[0] for p in pts) + max(p[0] for p in pts)),
+              0.5 * (min(p[1] for p in pts) + max(p[1] for p in pts)),
+          )
+        self.assertLen(centers, 16 - len(missing))
+        for i in range(4):
+          row_pts = [centers[(i, j)] for j in range(4) if (i, j) in centers]
+          row_ys = [p[1] for p in row_pts]
+          row_xs = [p[0] for p in row_pts]
+          self.assertAlmostEqual(min(row_ys), max(row_ys), delta=2.0)
+          self.assertEqual(row_xs, sorted(row_xs))
+          self.assertGreater(row_xs[-1], row_xs[0])
+        for j in range(4):
+          col_pts = [centers[(i, j)] for i in range(4) if (i, j) in centers]
+          col_xs = [p[0] for p in col_pts]
+          col_ys = [p[1] for p in col_pts]
+          self.assertAlmostEqual(min(col_xs), max(col_xs), delta=2.0)
+          self.assertEqual(col_ys, sorted(col_ys))
+          self.assertGreater(col_ys[-1], col_ys[0])
+
+  def test_reset_edges_are_low_priority_and_rendered_after_primary_edges(self):
+    def reset_order_prog():
+      x = Stream([1, 2, 3], name='x')
+      r = x > 1
+      with reset(r):
+        acc = psyre_prefix_sum(x, start=0, name='acc')
+      return {'out': acc + x}
+
+    g = build_graph(reset_order_prog)
+    dot_lines = visualize.build_pydot(g, rankdir='LR').to_string().splitlines()
+    edge_lines = [
+        (idx, l.strip()) for idx, l in enumerate(dot_lines) if '->' in l
+    ]
+    rst_dot = [(idx, l) for idx, l in edge_lines if '_rst' in l]
+    non_rst_dot = [(idx, l) for idx, l in edge_lines if '_rst' not in l]
+    self.assertNotEmpty(rst_dot)
+    self.assertNotEmpty(non_rst_dot)
+    for _, line in rst_dot:
+      self.assertIn('constraint=false', line)
+      self.assertIn('xlabel="rst"', line)
+    self.assertGreater(
+        min(idx for idx, _ in rst_dot), max(idx for idx, _ in non_rst_dot)
+    )
+
+    root = ET.fromstring(visualize.render_svg(g, rankdir='LR'))
+    graph_g = root.find(f'{_SVG_NS}g')
+    assert graph_g is not None
+    edge_ids: list[str] = []
+    last_edge_pos = -1
+    first_node_pos = len(graph_g)
+    for pos, ch in enumerate(graph_g):
+      cls = ch.get('class', '')
+      if cls == 'edge':
+        edge_ids.append(ch.get('id', ''))
+        last_edge_pos = pos
+      elif cls == 'node':
+        first_node_pos = min(first_node_pos, pos)
+    rst_svg = [i for i, eid in enumerate(edge_ids) if '_rst' in eid]
+    non_rst_svg = [i for i, eid in enumerate(edge_ids) if '_rst' not in eid]
+    self.assertGreater(min(rst_svg), max(non_rst_svg))
+    self.assertLess(last_edge_pos, first_node_pos)
+
+  def test_2d_grid_inline_static_and_broadcast_stubs_keep_layout_compact(self):
+    def grid_stub_prog():
+      seed = Stream([1, 2], name='seed')
+      static_mode = Stream(True, name='mode')
+      static_rst = Stream([False, True], name='dp_rst')
+
+      @psyre_node('ctrl')
+      def make_ctrl(s):
+        bcast = fby(True, lambda: ~bcast, name='load_weights')
+        r_drv = [fby(i, s + i, name=f'rd_{i}') for i in range(4)]
+        c_drv = [fby(j, s * (j + 1), name=f'cd_{j}') for j in range(4)]
+        return bcast, tuple(r_drv), tuple(c_drv)
+
+      bcast, r_drv, c_drv = make_ctrl(seed)
+
+      @psyre_node('mesh')
+      def make_mesh():
+        rows = []
+        for i in range(4):
+          row = []
+          for j in range(4):
+
+            @psyre_node(f'pe_{i}_{j}')
+            def pe(w, n):
+              with reset(static_rst):
+                acc = fby(0, ifthenelse(static_mode, w + n, w), name='acc')
+              return ifthenelse(bcast, acc, acc + n)
+
+            w = r_drv[i] if j == 0 else row[j - 1]
+            n = c_drv[j] if i == 0 else rows[i - 1][j]
+            row.append(pe(w, n))
+          rows.append(row)
+        return tuple(rows[-1])
+
+      @psyre_node('drain')
+      def make_drain(outs):
+        return sum(outs[1:], outs[0])
+
+      return {'y': make_drain(make_mesh())}
+
+    g = build_graph(grid_stub_prog, optimize=False)
+    svg = visualize.render_svg(
+        g, collapse_automata=True, expanded_automata=('mesh',)
+    )
+    root = ET.fromstring(svg)
+    vb_parts = [float(v) for v in root.get('viewBox', '').split()]
+    self.assertLen(vb_parts, 4)
+    self.assertLess(vb_parts[3], 1500.0)
+
+    pe_boxes: dict[tuple[int, int], tuple[float, float, float, float]] = {}
+    drain_y: tuple[float, float] | None = None
+    stubs: list[tuple[float, float, str, str]] = []
+    for el in root.iter(f'{_SVG_NS}g'):
+      gid = el.get('id', '')
+      if gid.startswith('psyre_fsm_box_'):
+        path = el.find(f'{_SVG_NS}path')
+        assert path is not None
+        pts = [
+            (float(mx), float(my))
+            for mx, my in re.findall(
+                r'(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)', path.get('d', '')
+            )
+        ]
+        xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+        bname = el.get('data-psyre-fsm-box', '')
+        if m := re.fullmatch(r'mesh/pe_(\d+)_(\d+)', bname):
+          pe_boxes[(int(m.group(1)), int(m.group(2)))] = (
+              min(xs), min(ys), max(xs), max(ys),
+          )
+        elif bname == 'drain':
+          drain_y = (min(ys), max(ys))
+      elif el.get('data-psyre-kind') == 'static_stream':
+        tel = el.find(f'{_SVG_NS}text')
+        if tel is not None:
+          stubs.append((
+              float(tel.get('x', '0')),
+              float(tel.get('y', '0')),
+              ''.join(tel.itertext()).strip(),
+              el.get('data-psyre-net', ''),
+          ))
+
+    self.assertLen(pe_boxes, 16)
+    assert drain_y is not None
+    mesh_bottom = max(b[3] for b in pe_boxes.values())
+    self.assertLess(drain_y[0] - mesh_bottom, 500.0)
+    self.assertTrue(
+        any(lbl == '↪ load_weights' and net for _, _, lbl, net in stubs)
+    )
+    self.assertTrue(any(lbl == 'mode' for _, _, lbl, _ in stubs))
+    for i in range(4):
+      row_yc = [
+          0.5 * (pe_boxes[(i, j)][1] + pe_boxes[(i, j)][3]) for j in range(4)
+      ]
+      self.assertAlmostEqual(min(row_yc), max(row_yc), delta=2.0)
+    for tx, ty, txt, _ in stubs:
+      est_left = tx - 5.6 * len(txt)
+      for _, (_, y0, x1, y1) in pe_boxes.items():
+        if y0 <= ty <= y1 and tx > x1:
+          self.assertGreaterEqual(est_left, x1)
+
+  def test_collapsed_box_parallel_direct_edges_bundle_into_bus(self):
+    def bus_prog():
+      s = Stream([1, 2, 3], name='s')
+
+      @psyre_node('src_blk')
+      def make_src(x):
+        return (x + 1, x + 2, x + 3)
+
+      @psyre_node('dst_blk')
+      def make_dst(a, b, c):
+        return a + b + c
+
+      return {'y': make_dst(*make_src(s))}
+
+    g = build_graph(bus_prog, optimize=False)
+    dot_src = visualize.build_pydot(g, collapse_automata=True).to_string()
+    bus_lines = [l.strip() for l in dot_src.splitlines() if '×3' in l]
+    self.assertLen(bus_lines, 1)
+    self.assertIn('penwidth=2.0', bus_lines[0])
+    svg = visualize.render_svg(g, collapse_automata=True)
+    self.assertIn('bus (×3) -&gt; dst_blk', svg)
+
+  def test_counted_stateful_labels_and_static_superscripts(self):
+    def counted_prog():
+      x = Stream([1, 2, 3, 4, 5], name='x')
+      y = Stream([10, 20, 30, 40, 50], name='y')
+      return (
+          fby(0, x, n=5, name='prev_params'),
+          fby(0, x, n=1, name='unit_fby'),
+          pre(x, n=2),
+          post(x, n=4),
+          morph(x, y, n=3),
+      )
+
+    counted_svg = visualize.render_svg(build_graph(counted_prog))
+    self.assertNotIn('dy="0.25em"', counted_svg)
+    for expected_lbl, expected_n in (
+        ('prev_params (n=5)', 'n=5'),
+        ('pre (n=2)', 'n=2'),
+        ('post (n=4)', 'n=4'),
+        ('morph (n=3)', 'n=3'),
+    ):
+      self.assertIn(expected_lbl, counted_svg)
+      self.assertIn(expected_n, counted_svg)
+    self.assertNotIn('unit_fby (n=1)', counted_svg)
+
+    # Static streams rewrite `*k` and `*ω` into SVG `<tspan>` superscripts on
+    # inline `static_stream` labels and materialized `static_stream_node`s
+    # while keeping plain-text `*k` / `*ω` in DOT.
+    def static_prog():
+      p = Stream.once(4)
+      with reset(Stream([False, True])):
+        r = Stream.once(2)
+      return p + 1, r
+
+    sg = build_graph(static_prog)
+    static_dot = visualize.build_pydot(sg).to_string()
+    self.assertIn('[False]*4+[True]+[False]*ω', static_dot)
+    s_root = ET.fromstring(visualize.render_svg(sg))
+    for kind, expected_exps in (
+        ('static_stream', ['ω', '4', 'ω']),
+        ('static_stream_node', ['2', 'ω']),
+    ):
+      matched = [
+          el
+          for el in s_root.iter(f'{_SVG_NS}g')
+          if el.get('data-psyre-kind') == kind
+      ]
+      sup_texts = []
+      has_reset = False
+      for el in matched:
+        for t in el.findall(f'.//{_SVG_NS}text'):
+          if t.get('class') in ('psyre-static-badge', 'psyre-port-pin'):
+            continue
+          raw = ''.join(t.itertext())
+          self.assertNotIn('*ω', raw)
+          self.assertNotIn('*4', raw)
+          self.assertNotIn('*2', raw)
+          for sp in t.findall(f'{_SVG_NS}tspan'):
+            if sp.get('dy') == '-0.36em':
+              sup_texts.append(sp.text)
+            elif sp.get('dy') == '0.27em':
+              has_reset = True
+      self.assertCountEqual(sup_texts, expected_exps)
+      self.assertTrue(has_reset)
 
 
 if __name__ == '__main__':
