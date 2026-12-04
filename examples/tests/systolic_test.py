@@ -176,15 +176,12 @@ class SystolicTest(absltest.TestCase):
       ]
       in_valid = Stream([4 <= t < 8 for t in range(horizon)])
       skewed_rows = mod.skew(row_lanes, prefix='row_skew')
-      skewed_valid = mod.skew(
-          [in_valid] * 4, pad=Stream(False), prefix='valid_skew'
-      )
       hw = mod.systolic_array(
           skewed_rows,
           col_lanes,
           mode=Stream(mod.SystolicMode.WS),
           load_weights=Stream([t < 4 for t in range(horizon)]),
-          valid_inputs=skewed_valid,
+          valid_inputs=in_valid,
       )
       return (
           mod.deskew(hw.col_outputs, valid=hw.output_valid, prefix='deskew'),
@@ -216,10 +213,10 @@ class SystolicTest(absltest.TestCase):
     for pin in (
         sys_out.ctrl.control.mode,
         sys_out.ctrl.control.load_weights,
+        sys_out.ctrl.input_valid,
         sys_out.hw.output_valid,
         *sys_out.feed.row_inputs,
         *sys_out.feed.col_inputs,
-        *sys_out.feed.valid_inputs,
         *sys_out.hw.col_outputs,
     ):
       self.assertEqual(clocks.stream_clock(pin), BASE_CLOCK)
@@ -274,12 +271,12 @@ class SystolicTest(absltest.TestCase):
         for s in (
             *sys_out.feed.row_inputs,
             *sys_out.feed.col_inputs,
-            *sys_out.feed.valid_inputs,
+            sys_out.ctrl.input_valid,
         )
     }
     row_in_ids = {s.id for s in sys_out.feed.row_inputs}
     col_in_ids = {s.id for s in sys_out.feed.col_inputs}
-    valid_in_ids = {s.id for s in sys_out.feed.valid_inputs}
+    valid_in_ids = {sys_out.ctrl.input_valid.id}
     for n in g.nodes:
       if not n.name.startswith('systolic_array/pe_'):
         continue
@@ -452,7 +449,7 @@ class SystolicTest(absltest.TestCase):
             ),
             mode=ctrl.control.mode,
             load_weights=ctrl.control.load_weights,
-            valid_inputs=feed.valid_inputs,
+            valid_inputs=ctrl.input_valid,
         )
         drain = mod.software_drain(hw.col_outputs, hw.output_valid)
         verified = mod.host_verify(

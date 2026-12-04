@@ -22,17 +22,18 @@ static synchronous clocks:
   (`row_reg`, `col_reg`, merged stationary weight/accumulator `acc_reg`, and
   countdown `phase_reg` where `0` = idle, `1` = WS active, and `3 -> 2 -> 1` =
   remaining OS accumulation steps). The array accepts pre-skewed West/North
-  data and wavefront `valid_inputs` lanes and emits skewed South `col_outputs`
-  plus `col_valid` / `output_valid`.
+  data and a scalar corner `valid_inputs` wavefront (propagated South along
+  column 0 via `wave_north` and East across every row via `wave_west`) and
+  emits skewed South `col_outputs` plus `col_valid` / `output_valid`.
 - **Software (`delay_padded`, `skew`, `deskew`, `software_controller`,
   `software_feed`, `software_drain`)**: controls the systolic array on slow
-  subclocks (`software_controller`), serializes and diagonally skews rows,
-  OS-only columns, and the `input_valid` wavefront via `fby(..., n=k)`
-  (`software_feed`), deskews South outputs onto `. on output_valid` and
-  collects 4 consecutive rows into a 4x4 matrix (`actual_matrix`) with
-  `matrix_ready` (`software_drain`), automatically reuses loaded WS weights
-  when consecutive WS jobs share `rhs`, and drains/reloads otherwise (including
-  whenever returning from OS mode, which shares `acc_reg`).
+  subclocks (`software_controller`), serializes and diagonally skews rows and
+  OS-only columns via `fby(..., n=k)` (`software_feed`), deskews South outputs
+  onto `. on output_valid` and collects 4 consecutive rows into a 4x4 matrix
+  (`actual_matrix`) with `matrix_ready` (`software_drain`), automatically
+  reuses loaded WS weights when consecutive WS jobs share `rhs`, and
+  drains/reloads otherwise (including whenever returning from OS mode, which
+  shares `acc_reg`).
 - **Host boilerplate (`host_job_source`, `host_verify`)** and top-level
   **`systolic_system`**: keeps workload construction and golden-reference
   checking outside the systolic array's own software control:
@@ -72,6 +73,7 @@ from psyre.common import (
     psyre_node,
     reset,
     switch,
+    to_bool,
     to_float,
     unpack_stream,
     when,
@@ -160,7 +162,6 @@ class SoftwareFeedOutputs(NamedTuple):
 
   row_inputs: StreamRow
   col_inputs: StreamRow
-  valid_inputs: StreamRow
   fetched_mode: Stream
   same_rhs: Stream
 
@@ -341,21 +342,26 @@ def systolic_array(
 ) -> SystolicOutputs:
   """Pure 4x4 hardware systolic PE mesh (boundary skew/deskew live in SW).
 
-  Data and wavefront inputs enter strictly through the West (`j == 0`) and
-  North (`i == 0`) edges (`row_inputs`, `col_inputs`, `valid_inputs`), while
-  broadcast scalar control pins (`mode`, `load_weights`) drive all PEs
-  synchronously on `.`. Outputs (`col_outputs`, `col_valid`, `output_valid`)
-  exit strictly from the South edge (`i == 3`).
+  Data inputs enter strictly through the West (`j == 0`) and North (`i == 0`)
+  edges (`row_inputs`, `col_inputs`). A scalar `valid_inputs` stream enters the
+  Northwest corner (`pe_0_0`) and propagates South along column 0 (`wave_north`)
+  and East across every row (`wave_west`) via each PE's `phase_reg` (an explicit
+  4-lane sequence is also accepted). Broadcast scalar control pins (`mode`,
+  `load_weights`) drive all PEs synchronously on `.`, and outputs
+  (`col_outputs`, `col_valid`, `output_valid`) exit from the South edge.
   """
   build_pe = systolic_pe if pe_fn is None else pe_fn
   mode_s = Stream(SystolicMode.WS) if mode is None else mode
   load_s = Stream(False) if load_weights is None else load_weights
   if valid_inputs is None:
-    mesh_valid: StreamRow = (Stream(True),) * ARRAY_SIZE
+    mesh_valid: StreamRow | None = (Stream(True),) * ARRAY_SIZE
+    corner_valid: Stream | None = None
   elif isinstance(valid_inputs, Stream):
-    mesh_valid = (valid_inputs,) * ARRAY_SIZE
+    mesh_valid = None
+    corner_valid = valid_inputs
   else:
     mesh_valid = tuple(valid_inputs)
+    corner_valid = None
   rst_s = Stream(False) if reset_stream is None else reset_stream
 
   with reset(rst_s):
@@ -363,13 +369,22 @@ def systolic_array(
     for i in range(ARRAY_SIZE):
       pe_row: list[PEOutputs] = []
       for j in range(ARRAY_SIZE):
+        if j > 0:
+          w_west, w_north = pe_row[j - 1].wave_out, None
+        elif mesh_valid is not None:
+          w_west, w_north = mesh_valid[i], None
+        elif i == 0:
+          w_west, w_north = corner_valid, None
+        else:
+          w_west, w_north = None, pe_grid[i - 1][0].wave_out
         pe_row.append(
             build_pe(
                 row_inputs[i] if j == 0 else pe_row[j - 1].row_out,
                 col_inputs[j] if i == 0 else pe_grid[i - 1][j].col_out,
                 mode=mode_s,
                 load_weights=load_s,
-                wave_west=mesh_valid[i] if j == 0 else pe_row[j - 1].wave_out,
+                wave_west=w_west,
+                wave_north=w_north,
                 ps_in=None if i == 0 else pe_grid[i - 1][j].ps_out,
                 valid_in=None if i == 0 else pe_grid[i - 1][j].valid,
                 is_top_row=(i == 0),
@@ -462,11 +477,21 @@ def host_job_source(
   `with reset(...)` rewinds both cleanly) and gating `expected_matrix` onto
   `. on job_launch` outside the systolic array's own `software_controller`.
   """
-  norm_jobs = [
-      MatmulJob(j.mode, _normalize_matrix(j.lhs), _normalize_matrix(j.rhs))
+  raw_jobs = [
+      (j.mode, _normalize_matrix(j.lhs), _normalize_matrix(j.rhs))
       for j in jobs
   ]
-  expected_mats = [reference_matmul(j.lhs, j.rhs) for j in norm_jobs]
+  expected_mats = [reference_matmul(lhs, rhs) for _, lhs, rhs in raw_jobs]
+  # Store `lhs` in step-major order (rows for WS, transposed columns for OS)
+  # so `software_feed` slices `active_lhs[step]` uniformly in both modes.
+  norm_jobs = [
+      MatmulJob(
+          mode,
+          tuple(zip(*lhs)) if mode == SystolicMode.OS else lhs,
+          rhs,
+      )
+      for mode, lhs, rhs in raw_jobs
+  ]
   if norm_jobs:
     fetch_sub_rst = when(fetch_job, Stream(False), name='fetch_sub_rst')
     with reset(fetch_sub_rst):
@@ -508,7 +533,6 @@ def software_feed(
   slicing, and diagonal `fby` skew, exporting only scalar `(fetched_mode,
   same_rhs)` metadata to `software_controller`.
   """
-  is_start = Stream.once(0, name='is_start')
   fetched_raw = current(
       fetch_job, fetched_job, default=None, name='fetched_raw'
   )
@@ -529,52 +553,30 @@ def software_feed(
       else ifthenelse(input_valid, True, False, name='input_valid')
   )
   drive = load_s | valid_s
-  step = fby(
-      0,
-      lambda: ifthenelse(drive, ifthenelse(step_last, 0, step + 1), 0),
-      name='step',
-  )
-  step_last = step == ARRAY_SIZE - 1
-  active_job_reg = fby(
-      _EMPTY_JOB,
-      lambda: ifthenelse(valid_s & step_last, fetched_base, active_job),
-      name='active_job_reg',
-  )
-  active_job = ifthenelse(
-      is_start, fetched_base, active_job_reg, name='active_job'
-  )
+  # Active phases (`WS_LOAD`, `FEED`) always run in multiples of `ARRAY_SIZE`,
+  # so `step` wraps to 0 before `DRAIN`/`IDLE` and holds 0 while `drive=False`.
+  step = counter(0, tick=drive, mod_val=ARRAY_SIZE, name='step')
+  # `fetched_base` advances on tick 0 and on the final `FEED` cycle (`step==3`),
+  # one tick before the next job starts, so a self-seeded 1-tick `fby` holds the
+  # active job across every active tick without an internal feedback loop.
+  active_job = fby(fetched_base, fetched_base, name='active_job')
   fetched_mode = fetched_base.__getitem__(_JOB_MODE, name='fetched_mode')
   fetched_rhs = fetched_base.__getitem__(_JOB_RHS, name='fetched_rhs')
   active_lhs = active_job.__getitem__(_JOB_LHS, name='active_lhs')
   active_rhs = active_job.__getitem__(_JOB_RHS, name='active_rhs')
-  same_rhs = active_rhs == fetched_rhs
-  same_rhs.name = 'same_rhs'
+  same_rhs = to_bool(active_rhs == fetched_rhs, name='same_rhs')
 
   is_ws = is_(mode, SystolicMode.WS, name='is_ws')
-  ws_lhs_row = active_lhs.__getitem__(step, name='ws_lhs_row')
-  lhs_rows = unpack_stream(active_lhs, ARRAY_SIZE, name='active_lhs_row')
-  os_lhs_row = pack_stream(
-      tuple(
-          lhs_rows[i].__getitem__(step, name=f'os_lhs_{i}')
-          for i in range(ARRAY_SIZE)
-      ),
-      name='os_lhs_row',
-  )
-  lhs_row = ifthenelse(is_ws, ws_lhs_row, os_lhs_row, name='lhs_row')
+  lhs_row = active_lhs.__getitem__(step, name='lhs_row')
   row_vec = ifthenelse(valid_s, lhs_row, _ZERO_ROW, name='row_vec')
   raw_rows = unpack_stream(row_vec, ARRAY_SIZE, name='raw_row')
   col_idx = ifthenelse(load_s, (ARRAY_SIZE - 1) - step, step, name='col_idx')
-  col_active = load_s | (valid_s & ~is_ws)
+  col_active = ifthenelse(is_ws, load_s, valid_s, name='col_active')
   rhs_row = active_rhs.__getitem__(col_idx, name='rhs_row')
   col_vec = ifthenelse(col_active, rhs_row, _ZERO_ROW, name='col_vec')
   raw_cols = unpack_stream(col_vec, ARRAY_SIZE, name='raw_col')
   row_inputs = skew(raw_rows, prefix='row_skew')
   skewed_cols = skew(raw_cols, prefix='col_skew')
-  valid_inputs = skew(
-      [valid_s] * ARRAY_SIZE,
-      pad=Stream(False),
-      prefix='valid_skew',
-  )
   col_inputs = (
       raw_cols[0],
       *(
@@ -585,7 +587,6 @@ def software_feed(
   return SoftwareFeedOutputs(
       row_inputs=row_inputs,
       col_inputs=col_inputs,
-      valid_inputs=valid_inputs,
       fetched_mode=fetched_mode,
       same_rhs=same_rhs,
   )
@@ -603,31 +604,21 @@ def software_controller(
   `input_valid`, and `fetch_job`.
   """
   is_start = Stream.once(0, name='is_start')
-  fetch_job = fby(
-      True,
-      lambda: input_valid & (step == ARRAY_SIZE - 2),
-      name='fetch_job',
-  )
-  # Shared phase counter and mode latch outside `sw_ctrl`; keeping every state
-  # stateless lets the compiler elide `pnr`/`state_r`/`state_nr`, and reading
-  # `ctrl.state` directly avoids a redundant merged phase output.
-  step = fby(0, lambda: ifthenelse(step_reset, 0, step + 1), name='step')
-  step_last = step == ARRAY_SIZE - 1
-  drain_done = step == DRAIN_CYCLES - 1
-  active_mode_reg = fby(
-      None,
-      lambda: ifthenelse(input_valid & step_last, fetched_mode, active_mode),
-      name='active_mode_reg',
-  )
-  active_mode = ifthenelse(
-      is_start, fetched_mode, active_mode_reg, name='active_mode'
-  )
-  is_os_job = is_(active_mode, SystolicMode.OS)
   launch_phase = switch(
-      active_mode,
+      fetched_mode,
       {SystolicMode.WS: _SwPhase.WS_LOAD, SystolicMode.OS: _SwPhase.FEED},
       default=_SwPhase.IDLE,
   )
+  # Shared resettable `counter(0)` and single mode latch outside `sw_ctrl`:
+  # keeping every state stateless lets the compiler elide `pnr`/`state_r`/
+  # `state_nr`, and `step_start` (1-tick-delayed `step_reset`) both avoids a
+  # combinational counter-reset loop and doubles as the `mode` latch strobe.
+  prev_mode = fby(SystolicMode.WS, lambda: mode, name='prev_mode')
+  step_start = fby(True, lambda: step_reset, name='step_start')
+  with reset(step_start):
+    step = counter(0, name='step')
+  step_last = step == ARRAY_SIZE - 1
+  drain_done = step == DRAIN_CYCLES - 1
 
   with automaton(init=_SwPhase.IDLE, name='sw_ctrl') as ctrl:
     with state(_SwPhase.IDLE, unless(is_start, launch_phase)):
@@ -637,7 +628,11 @@ def software_controller(
       until(step_last, _SwPhase.FEED)
 
     with state(_SwPhase.FEED):
-      can_pipe = is_(fetched_mode, active_mode) & (is_os_job | same_rhs)
+      # At `step_last`, `fetched_mode` already holds the prefetched next job
+      # while `prev_mode` still holds the currently running job's mode.
+      can_pipe = is_(fetched_mode, prev_mode) & (
+          is_(prev_mode, SystolicMode.OS) | same_rhs
+      )
       until(step_last & ~can_pipe, _SwPhase.DRAIN)
 
     with state(_SwPhase.DRAIN):
@@ -648,14 +643,24 @@ def software_controller(
   load_weights.name = 'load_weights'
   input_valid = phase == _SwPhase.FEED
   input_valid.name = 'input_valid'
-  active_drive = load_weights | input_valid
+  # Prefetch one tick early so `fetch_job` is registered (breaks the tick-0
+  # cycle through `IDLE`'s `unless(is_start, launch_phase)`).
+  fetch_job = fby(
+      True,
+      lambda: input_valid & (step == ARRAY_SIZE - 2),
+      name='fetch_job',
+  )
   step_reset = switch(
       phase,
       {_SwPhase.DRAIN: drain_done, _SwPhase.IDLE: True},
       default=step_last,
   )
-  prev_mode = fby(SystolicMode.WS, lambda: mode, name='prev_mode')
-  mode = ifthenelse(active_drive, active_mode, prev_mode, name='mode')
+  mode = ifthenelse(
+      (load_weights | input_valid) & step_start,
+      fetched_mode,
+      prev_mode,
+      name='mode',
+  )
   return SoftwareControlOutputs(
       control=HardwareControl(mode=mode, load_weights=load_weights),
       input_valid=input_valid,
@@ -740,7 +745,7 @@ def systolic_system(
         feed.col_inputs,
         mode=ctrl.control.mode,
         load_weights=ctrl.control.load_weights,
-        valid_inputs=feed.valid_inputs,
+        valid_inputs=ctrl.input_valid,
         pe_fn=pe_fn,
     )
     # Software drain.
