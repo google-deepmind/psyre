@@ -18,12 +18,13 @@ elision) under both `Semantics.SYNC` and `Semantics.KAHN`.
 from psyre import automaton as pauto, last, state, unless, until
 
 with pauto.automaton(init='IDLE', name='ctrl') as a:
+  a.out = 0  # optional block-level default inherited by states that omit it
   with state('IDLE', unless(go, 'RUN', reset=True)):
-    a.out = 0
+    pass
   with state('RUN'):
     a.out = last(lambda: a.out, 0) + 1
     until(done, 'IDLE', reset=False)
-result = a.out
+active_state, result = a.state, a.out
 ```
 
 > **Static vs. Base-Clock Waveforms Inside States:** An unpinned static stream
@@ -106,9 +107,14 @@ two-phase Moore/Mealy encoding:
      produce `ns_stream` (`state_ns`) and `nr_stream` (`state_nr`).
    - When no `until()` clauses exist, `ns_stream = s_stream` directly (skipping
      `state_ns` / `state_nr` nodes).
-5. **Named output merging**: Finalized via `match.finalize_named_outputs(ctx,
-   s_stream, arms)`, enforcing identical output names and matching tuple shapes
-   across all states.
+5. **Named output merging & `handle.state`**: Finalized via
+   `match.finalize_named_outputs(ctx, s_stream, arms)`, supporting optional
+   block-level default outputs assigned on `handle` before the first `state()`
+   and enforcing consistent output names and matching shapes across all states
+   (zero-output control automata are also valid). Once finalized, read-only
+   `handle.state` exposes the active-tick state stream `s_stream` (`state_s`);
+   `'state'` is reserved against assignment on `automaton()` handles and is
+   excluded from `Mapping` iteration (`handle.keys()`).
 
 ### Constant Folding, Priority & Scope Preservation
 

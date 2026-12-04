@@ -1294,10 +1294,10 @@ def _inference_streams(
   x_word, y_word = dataset_words(dataset, dimension=dimension)
 
   with automaton(name='infer') as infer:
+    infer.loss = 0.0
+    infer.emit_loss = False
     with state(InferenceState.INIT):
       until(pass_final(dimension), InferenceState.EVAL)
-      infer.loss = 0.0
-      infer.emit_loss = False
     with state(InferenceState.EVAL):
       sample_x = Stream.periodic(x_word, [0.0])
       sample_y = Stream.periodic(y_word, [0.0])
@@ -1357,6 +1357,8 @@ def _training_streams(
   x_word, y_word = dataset_words(train_dataset, dimension=dimension)
 
   with automaton(init=init_state.name, name='train') as train:
+    train.loss = 0.0
+    train.emit_loss = False
     prev = delay_pass(
         lambda: train.params,
         init=_ZERO_CHAINED_PARAMS,
@@ -1365,8 +1367,6 @@ def _training_streams(
     with state(init_state.name):
       until(pass_final(dimension), TrainingState.GRAD_DESCENT.name)
       train.params = _init_train_params(init_state, params, dimension)
-      train.loss = 0.0
-      train.emit_loss = False
     with state(TrainingState.GRAD_DESCENT.name):
       active_step = Stream.periodic(
           repeat(True, (hyperparams.max_steps + 2) * dimension), [False]
@@ -1424,8 +1424,6 @@ def _hierarchical_control(
     train_init_state: TrainingState,
     hyperparams: HyperParams,
     dimension: int,
-    prev_params: Stream,
-    has_trained: Stream,
 ) -> Any:
   """Top-level `Mode` automaton driving a single shared GMoE core."""
   eval_x, eval_y = dataset_words(dataset, dimension=dimension)
@@ -1435,15 +1433,18 @@ def _hierarchical_control(
   )
 
   with automaton(init=initial_mode, name='top') as top:
-    with state(Mode.TRAINING) as mode:
+    top.update = False
+    with state(Mode.TRAINING):
       until(switch_mode, Mode.INFERENCE)
       with automaton(init=train_init_state.name, name='train') as train:
+        train.run = train.update = train.emit_loss = False
+        train.x = train.y = 0.0
+        train.init_params = Stream(_ZERO_CHAINED_PARAMS)
         with state(train_init_state.name):
           until(pass_final(dimension), TrainingState.GRAD_DESCENT.name)
-          train.run = train.update = train.emit_loss = False
-          train.x = train.y = 0.0
-          init_params = _init_train_params(train_init_state, params, dimension)
-          train.params = ifthenelse(has_trained, prev_params, init_params)
+          train.init_params = _init_train_params(
+              train_init_state, params, dimension
+          )
         with state(TrainingState.GRAD_DESCENT.name):
           train.run = True
           train.update = Stream.periodic(
@@ -1452,12 +1453,11 @@ def _hierarchical_control(
           train.x = Stream.periodic([], train_x)
           train.y = Stream.periodic([], train_y)
           train.emit_loss = _emit_schedule(dimension, hyperparams.max_steps)
-          train.params = prev_params
-      top.mode, top.run, top.update = mode, train.run, train.update
+      top.run, top.update = train.run, train.update
       top.x, top.y, top.emit_loss = train.x, train.y, train.emit_loss
-      top.cur_params = train.params
+      top.init_params = train.init_params
 
-    with state(Mode.INFERENCE) as mode:
+    with state(Mode.INFERENCE):
       until(switch_mode, Mode.TRAINING)
       eval_init = (
           Stream(_ZERO_CHAINED_PARAMS)
@@ -1465,18 +1465,18 @@ def _hierarchical_control(
           else periodic_chained_param_stream(params, dimension=dimension)
       )
       with automaton(name='infer') as infer:
+        infer.run = infer.emit_loss = False
+        infer.x = infer.y = 0.0
         with state(InferenceState.INIT):
           until(pass_final(dimension), InferenceState.EVAL)
-          infer.run = infer.emit_loss = False
-          infer.x = infer.y = 0.0
         with state(InferenceState.EVAL):
           infer.run = True
           infer.x = Stream.periodic(eval_x, [0.0])
           infer.y = Stream.periodic(eval_y, [0.0])
           infer.emit_loss = _emit_schedule(dimension, len(dataset))
-      top.mode, top.run, top.update = mode, infer.run, False
+      top.run = infer.run
       top.x, top.y, top.emit_loss = infer.x, infer.y, infer.emit_loss
-      top.cur_params = ifthenelse(has_trained, prev_params, eval_init)
+      top.init_params = eval_init
 
   return top
 
@@ -1484,6 +1484,7 @@ def _hierarchical_control(
 @psyre_node('gmoe_core')
 def _shared_gmoe_step(
     top: Any,
+    cur_params: Stream,
     *,
     lr: float,
     dimension: int,
@@ -1492,24 +1493,23 @@ def _shared_gmoe_step(
   """Runs one shared causal GMoE core gated by `top.run`."""
   enter_run = top.run & ~fby(False, top.run)
   with match(top.run) as step:
+    step.loss = 0.0
+    step.updated = Stream(_ZERO_CHAINED_PARAMS)
     with case(True):
       with reset(enter_run):
         grad_out = grad_chained_gmoe(
             top.x,
             top.y,
-            top.cur_params,
+            cur_params,
             dimension=dimension,
             pass_reset=Stream.periodic([], pass_reset_word(dimension)),
             pass_end=Stream.periodic([], pass_end_word(dimension)),
             rtrl_fn=rtrl_fn,
         )
         step.loss = grad_out.loss
-        step.updated = apply_chained_gmoe_grads(
-            top.cur_params, grad_out.grads, lr
-        )
+        step.updated = apply_chained_gmoe_grads(cur_params, grad_out.grads, lr)
     with case(False):
-      step.loss = 0.0
-      step.updated = Stream(_ZERO_CHAINED_PARAMS)
+      pass
   return step.loss, step.updated
 
 
@@ -1586,16 +1586,15 @@ def hierarchical_model(
       train_init_state=train_init_state,
       hyperparams=hyperparams,
       dimension=dimension,
-      prev_params=prev_params,
-      has_trained=has_trained,
   )
-  is_training = top.mode == Mode.TRAINING
+  is_training = top.state == Mode.TRAINING
+  cur_params = ifthenelse(has_trained, prev_params, top.init_params)
   step_loss, step_updated = _shared_gmoe_step(
-      top, lr=hyperparams.lr, dimension=dimension, rtrl_fn=rtrl_fn
+      top, cur_params, lr=hyperparams.lr, dimension=dimension, rtrl_fn=rtrl_fn
   )
-  next_params = ifthenelse(top.update, step_updated, top.cur_params)
+  next_params = ifthenelse(top.update, step_updated, cur_params)
   return HierarchicalOutput(
-      mode=top.mode,
+      mode=top.state,
       params=when(is_training, next_params, name='params'),
       train_loss=when(
           is_training & top.emit_loss, step_loss, name='train_loss'

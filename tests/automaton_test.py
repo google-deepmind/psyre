@@ -1550,6 +1550,105 @@ class AutomatonTest(absltest.TestCase):
             [10, 99, 10, 11],
         )
 
+  def test_automaton_state_property_zero_outputs_and_defaults(self):
+    # 1. Zero-output automaton exposing active state via `handle.state`.
+    def zero_output_fsm():
+      go = Stream.on_base([False, True, False, False, False])
+      stop = Stream.on_base([False, False, False, True, False])
+      with automaton(init='IDLE', name='z') as fsm:
+        with state('IDLE', unless(go, 'RUN')):
+          pass
+        with state('RUN'):
+          until(stop, 'IDLE')
+      return fsm.state
+
+    for sem in (Semantics.SYNC, Semantics.KAHN):
+      with self.subTest(zero_out_sem=sem):
+        self.assertEqual(
+            Scheduler.run(zero_output_fsm, horizon=5, semantics=sem),
+            ['IDLE', 'RUN', 'RUN', 'RUN', 'IDLE'],
+        )
+
+    # 2. Block-level defaults before first `state()` + `handle.state` +
+    # forward `lambda: fsm.state` reference + Mapping excludes `'state'`.
+    mapping_keys: list[str] = []
+
+    def defaults_and_state():
+      go = Stream.on_base([False, True, False, False, False])
+      stop = Stream.on_base([False, False, False, True, False])
+      with automaton(init='OFF', name='cc') as fsm:
+        fsm.out = 0
+        prev_st = last(lambda: fsm.state, 'INIT')
+        with state('OFF', unless(go, 'ON')):
+          pass
+        with state('ON'):
+          fsm.out = counter(start=1)
+          until(stop, 'OFF')
+      mapping_keys[:] = list(fsm.keys())
+      return fsm.state, prev_st, fsm.out
+
+    for sem in (Semantics.SYNC, Semantics.KAHN):
+      with self.subTest(defaults_sem=sem):
+        self.assertEqual(
+            Scheduler.run(defaults_and_state, horizon=5, semantics=sem),
+            (
+                ['OFF', 'ON', 'ON', 'ON', 'OFF'],
+                ['INIT', 'OFF', 'ON', 'ON', 'ON'],
+                [0, 1, 2, 3, 0],
+            ),
+        )
+        self.assertEqual(mapping_keys, ['out'])
+
+    # 3. Non-1-periodic list default inherits per-state reset scope (must NOT
+    # be misclassified as stateless by reset elision!).
+    def list_default_reset():
+      flip = Stream.on_base([False, True, True, False, True, False])
+      with automaton(init='A', name='lst') as fsm:
+        fsm.y = [10, 20, 30]
+        with state('A'):
+          until(flip, 'B', reset=True)
+        with state('B'):
+          fsm.y = 0
+          until(flip, 'A', reset=True)
+      return fsm.y
+
+    for sem in (Semantics.SYNC, Semantics.KAHN):
+      with self.subTest(list_default_sem=sem):
+        self.assertEqual(
+            Scheduler.run(list_default_reset, horizon=6, semantics=sem),
+            [10, 20, 0, 10, 20, 0],
+        )
+
+    # 4. Guard errors: assigning `fsm.state`, reading `fsm.state` eagerly
+    # before exit, and assigning an output after the first `state()`.
+    def assign_reserved_state():
+      with automaton(init='A') as fsm:
+        with state('A'):
+          fsm.state = 'A'
+
+    def read_state_early():
+      with automaton(init='A') as fsm:
+        _ = fsm.state
+        with state('A'):
+          pass
+
+    def assign_after_state():
+      with automaton(init='A') as fsm:
+        with state('A'):
+          fsm.y = 1
+        fsm.y = 2
+
+    self._assert_psyre_error(
+        assign_reserved_state, AttributeError, "'state' is reserved"
+    )
+    self._assert_psyre_error(
+        read_state_early, AttributeError, "'state' stream is not finalized"
+    )
+    self._assert_psyre_error(
+        assign_after_state,
+        RuntimeError,
+        'must be assigned inside a state\\(\\)',
+    )
 
 if __name__ == '__main__':
   absltest.main()

@@ -28,9 +28,10 @@ core synchronous dataflow operators (`fby`, `switch`, `merge`, `when`, `reset`):
     Pesin & Pouzet (*ACM TECS*, 2023).
 """
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 import contextlib
 import dataclasses
+import types
 from typing import Any
 
 # pylint: disable=g-importing-member,g-multiple-import
@@ -240,9 +241,18 @@ def _is_dont_care_reset(
     return False
 
 
-def _arm_extra_values(rec: ArmRecord) -> tuple[Any, ...]:
-  """Collects output and weak-transition expressions bound inside `rec`."""
+def _arm_extra_values(
+    rec: ArmRecord,
+    default_outputs: Mapping[str, Any] = types.MappingProxyType({}),
+) -> tuple[Any, ...]:
+  """Collects output, inherited default, and weak-transition expressions."""
+  # Include un-overridden block defaults so a non-1-periodic list/thunk default
+  # (which materializes a stateful `static_stream` or deferred node in this
+  # arm) never gets misclassified as stateless by reset elision.
   values: list[Any] = list(rec.outputs.values())
+  for key, val in default_outputs.items():
+    if key not in rec.outputs:
+      values.append(val)
   for trans in rec.weak_transitions:
     values.extend((trans.cond, trans.target, trans.reset))
   return tuple(values)
@@ -441,7 +451,7 @@ def automaton(
         for rec in ctx.arm_records
         if curr_builder.arm_is_stateless(
             rec.arm_scope,
-            extra_values=_arm_extra_values(rec),
+            extra_values=_arm_extra_values(rec, ctx.default_outputs),
         )
     )
     non_reenterable_tags = _find_non_reenterable_tags(ctx.arm_records)
@@ -603,6 +613,7 @@ def state(
   try:
     with push_arm(arm_scope):
       with push_reset(reset_thunk):
+        arm_record.arm_env = CapturedEnv.capture()
         yield sampled
   finally:
     ctx.active_arm = None

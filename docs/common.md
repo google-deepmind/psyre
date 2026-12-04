@@ -77,10 +77,12 @@ Stage-1 constructs track lexical nesting via `ContextVar` tuples:
   `eq=False`, storing `cond`, `selector`, `reset_depth`, and `prefixes`).
 - `CapturedEnv.capture()` / `.restore()` snapshots and restores all three stacks
   around deferred Stage-1 thunks and `match`/`automaton` arm outputs.
-- `active_block` + `BlockHandle(Mapping)`: collects named arm outputs during
-  `match`/`automaton` construction (rejecting reads before finalization and
-  reserved `Mapping` attribute names) and exposes read-only merged `Stream`
-  outputs once finalized.
+- `active_block` + `BlockHandle(Mapping)`: collects optional block-level
+  default outputs (before the first arm) and per-arm named outputs during
+  `match`/`automaton` construction (rejecting reads before finalization,
+  post-arm top-level writes, reserved `Mapping` names, and writes to `'state'`
+  on `automaton()` handles), and exposes read-only merged `Stream` outputs
+  (plus read-only `handle.state` on `automaton()` handles) once finalized.
 
 ### Single-Step `LazyThunk` & `force_thunk`
 

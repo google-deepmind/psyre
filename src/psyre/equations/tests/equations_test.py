@@ -792,6 +792,26 @@ class EquationsTest(absltest.TestCase):
           del x
           __output__ = y
 
+  def test_automaton_state_and_block_defaults_in_equations(self):
+    with psyre_equations() as prog:
+
+      class _:
+        go = Stream.on_base([False, True, False, False, False])
+        stop = Stream.on_base([False, False, False, True, False])
+        with automaton(init='OFF', name='eq_fsm') as fsm:
+          fsm.out = 0
+          with state('OFF', unless(go, 'ON')):
+            pass
+          with state('ON'):
+            fsm.out = 7
+            until(stop, 'OFF')
+        __output__ = (fsm.state, fsm.out)
+
+    self.assertEqual(
+        Scheduler.run_graph(prog.graph, horizon=5),
+        (['OFF', 'ON', 'ON', 'ON', 'OFF'], [0, 7, 7, 7, 0]),
+    )
+
 
 if __name__ == '__main__':
   absltest.main()

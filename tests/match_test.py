@@ -316,12 +316,22 @@ class MatchTest(absltest.TestCase):
         inconsistent_outputs, ValueError, 'Inconsistent match\\(\\) outputs'
     )
 
-    def assign_outside_arm():
+    def assign_after_arm():
+      with match(Stream(True)) as m:
+        with case(True):
+          m.out = 1
+        m.out = 2
+
+    self._assert_psyre_error(
+        assign_after_arm, RuntimeError, 'must be assigned inside a case\\(\\)'
+    )
+
+    def default_without_arms():
       with match(Stream(True)) as m:
         m.out = 1
 
     self._assert_psyre_error(
-        assign_outside_arm, RuntimeError, 'must be assigned inside a case\\(\\)'
+        default_without_arms, ValueError, 'requires at least one case'
     )
 
     def last_outside_scope():
@@ -719,6 +729,61 @@ class MatchTest(absltest.TestCase):
     for bad_dup in (partial_overlap_case, intra_arm_dup_case):
       with self.assertRaisesRegex(ValueError, 'Duplicate'):
         build_graph(bad_dup)
+
+  def test_block_level_default_outputs(self):
+    def prog():
+      sel = Stream.on_base(['A', 'B', 'C', 'A', 'B'])
+      base_val = Stream.on_base([10, 20, 30, 40, 50])
+      with match(sel) as m:
+        m.y = 0
+        m.tag = base_val
+        with case('A'):
+          m.y = base_val + 1
+          m.extra = 100
+        with case('B'):
+          m.extra = 200
+        with default():
+          m.tag = -1
+          m.extra = 300
+      return m.y, m.tag, m.extra
+
+    for sem in (Semantics.SYNC, Semantics.KAHN):
+      with self.subTest(sem=sem):
+        self.assertEqual(
+            Scheduler.run(prog, horizon=5, semantics=sem),
+            (
+                [11, 0, 0, 41, 0],
+                [10, 20, -1, 40, 50],
+                [100, 200, 300, 100, 200],
+            ),
+        )
+
+    # Non-default output still enforces consistency across all arms.
+    def missing_non_default():
+      with match(Stream(True)) as m:
+        m.y = 0
+        with case(True):
+          m.extra = 1
+        with case(False):
+          pass
+
+    self._assert_psyre_error(
+        missing_non_default, ValueError, 'Inconsistent match\\(\\) outputs'
+    )
+
+    # `state` is NOT reserved on plain `match()` handles.
+    def match_allows_state_output():
+      with match(Stream([True, False])) as m:
+        m.state = 0
+        with case(True):
+          m.state = 1
+        with case(False):
+          pass
+      return m.state
+
+    self.assertEqual(
+        Scheduler.run(match_allows_state_output, horizon=2), [1, 0]
+    )
 
 
 if __name__ == '__main__':

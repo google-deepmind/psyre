@@ -926,6 +926,7 @@ class ArmRecord:
   weak_transitions: list[Any] = dataclasses.field(default_factory=list)
   outputs: dict[str, Any] = dataclasses.field(default_factory=dict)
   output_envs: dict[str, CapturedEnv] = dataclasses.field(default_factory=dict)
+  arm_env: CapturedEnv | None = None
   reset_thunk: Any = None
   reset_stream: Any = None
 
@@ -947,6 +948,10 @@ class BlockContext:
   arm_records: list[ArmRecord] = dataclasses.field(default_factory=list)
   active_arm: ArmRecord | None = None
   unconsumed_unless: list[Any] = dataclasses.field(default_factory=list)
+  default_outputs: dict[str, Any] = dataclasses.field(default_factory=dict)
+  default_output_envs: dict[str, CapturedEnv] = dataclasses.field(
+      default_factory=dict
+  )
   merged_outputs: dict[str, Any] = dataclasses.field(default_factory=dict)
   finalized: bool = False
 
@@ -971,9 +976,16 @@ class BlockHandle(Mapping[str, Any]):
   def __getattr__(self, name: str) -> Any:
     ctx = self._ctx
     if ctx.finalized:
+      if ctx.kind == 'automaton' and name == 'state':
+        return ctx.s_stream
       if name in ctx.merged_outputs:
         return ctx.merged_outputs[name]
       raise AttributeError(f'{ctx.kind}() handle has no output {name!r}.')
+    if ctx.kind == 'automaton' and name == 'state':
+      raise AttributeError(
+          "Automaton 'state' stream is not finalized until the automaton() "
+          'block exits; wrap forward references in lambda: ...'
+      )
     raise AttributeError(
         f'Output {name!r} is not finalized until the {ctx.kind}() block exits; '
         'wrap forward references in lambda: ...'
@@ -984,6 +996,11 @@ class BlockHandle(Mapping[str, Any]):
     if name.startswith('_') or name in _BLOCK_HANDLE_RESERVED_ATTRS:
       raise AttributeError(
           f'Attribute {name!r} is reserved on {ctx.kind}() handles.'
+      )
+    if ctx.kind == 'automaton' and name == 'state':
+      raise AttributeError(
+          "Attribute 'state' is reserved on automaton() handles (read-only "
+          'active state stream).'
       )
     if ctx.finalized:
       raise AttributeError(
@@ -996,9 +1013,13 @@ class BlockHandle(Mapping[str, Any]):
           'from another block.'
       )
     if ctx.active_arm is None:
+      if not ctx.arm_records:
+        ctx.default_outputs[name] = value
+        ctx.default_output_envs[name] = CapturedEnv.capture()
+        return
       raise RuntimeError(
           f'Output {name!r} must be assigned inside a {arm_fn} block of '
-          f'{ctx.kind}().'
+          f'{ctx.kind}() (or before the first {arm_fn} as a block default).'
       )
     ctx.active_arm.outputs[name] = value
     ctx.active_arm.output_envs[name] = CapturedEnv.capture()

@@ -71,6 +71,7 @@ from psyre.common import (
     pack_stream,
     psyre_node,
     reset,
+    switch,
     to_float,
     unpack_stream,
     when,
@@ -608,8 +609,8 @@ def software_controller(
       name='fetch_job',
   )
   # Shared phase counter and mode latch outside `sw_ctrl`; keeping every state
-  # stateless lets the compiler elide `pnr`/`state_r`/`state_nr`, and emitting
-  # only `ctrl.phase` reduces automaton outputs to a single merged stream.
+  # stateless lets the compiler elide `pnr`/`state_r`/`state_nr`, and reading
+  # `ctrl.state` directly avoids a redundant merged phase output.
   step = fby(0, lambda: ifthenelse(step_reset, 0, step + 1), name='step')
   step_last = step == ARRAY_SIZE - 1
   drain_done = step == DRAIN_CYCLES - 1
@@ -621,42 +622,37 @@ def software_controller(
   active_mode = ifthenelse(
       is_start, fetched_mode, active_mode_reg, name='active_mode'
   )
-  is_ws_job = active_mode == SystolicMode.WS
-  is_os_job = active_mode == SystolicMode.OS
+  is_os_job = is_(active_mode, SystolicMode.OS)
+  launch_phase = switch(
+      active_mode,
+      {SystolicMode.WS: _SwPhase.WS_LOAD, SystolicMode.OS: _SwPhase.FEED},
+      default=_SwPhase.IDLE,
+  )
 
   with automaton(init=_SwPhase.IDLE, name='sw_ctrl') as ctrl:
-    with state(
-        _SwPhase.IDLE,
-        unless(is_start & is_ws_job, _SwPhase.WS_LOAD),
-        unless(is_start & is_os_job, _SwPhase.FEED),
-    ):
-      ctrl.phase = _SwPhase.IDLE
+    with state(_SwPhase.IDLE, unless(is_start, launch_phase)):
+      pass
 
     with state(_SwPhase.WS_LOAD):
       until(step_last, _SwPhase.FEED)
-      ctrl.phase = _SwPhase.WS_LOAD
 
     with state(_SwPhase.FEED):
-      can_pipe = (fetched_mode == active_mode) & (is_os_job | same_rhs)
+      can_pipe = is_(fetched_mode, active_mode) & (is_os_job | same_rhs)
       until(step_last & ~can_pipe, _SwPhase.DRAIN)
-      ctrl.phase = _SwPhase.FEED
 
     with state(_SwPhase.DRAIN):
-      until(drain_done & is_ws_job, _SwPhase.WS_LOAD)
-      until(drain_done & is_os_job, _SwPhase.FEED)
-      until(drain_done, _SwPhase.IDLE)
-      ctrl.phase = _SwPhase.DRAIN
+      until(drain_done, launch_phase)
 
-  phase = ctrl.phase
+  phase = ctrl.state
   load_weights = phase == _SwPhase.WS_LOAD
   load_weights.name = 'load_weights'
   input_valid = phase == _SwPhase.FEED
   input_valid.name = 'input_valid'
   active_drive = load_weights | input_valid
-  step_reset = ifthenelse(
-      phase == _SwPhase.DRAIN,
-      drain_done,
-      (phase == _SwPhase.IDLE) | step_last,
+  step_reset = switch(
+      phase,
+      {_SwPhase.DRAIN: drain_done, _SwPhase.IDLE: True},
+      default=step_last,
   )
   prev_mode = fby(SystolicMode.WS, lambda: mode, name='prev_mode')
   mode = ifthenelse(active_drive, active_mode, prev_mode, name='mode')

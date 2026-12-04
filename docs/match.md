@@ -14,10 +14,11 @@ conditional reactive branches without manually threading `when`, `whennot`, and
 from psyre import Stream, case, default, match as pmatch
 
 with pmatch.match(mode) as m:
+  m.y = x * 2  # optional block-level default before the first case()
   with case('A'):
     m.y = x + 1
   with default():
-    m.y = x * 2
+    pass
 out = m.y
 ```
 
@@ -53,12 +54,16 @@ arm-validation, `last()`, and output-merging machinery reused by
 - **Exhaustiveness checking (`validate_exhaustiveness`)**: When no `default()`
   wildcard arm is present and all arm tags belong to a single `Enum` subclass or
   are all `bool`/NumPy `bool_`, missing members raise `ValueError` at Stage 1.
-- **Structured arm outputs (`finalize_named_outputs`)**: Every arm must assign
-  the exact same set of attribute names on the yielded `BlockHandle`. Matching
-  nested `tuple`, `NamedTuple`, and registered custom PyTree structures merge
-  recursively leaf-by-leaf; mixed scalar/container shapes raise `ValueError`
-  (naming arm 0's description), and raw `Stream`/thunk leaves inside non-tuple
-  `list`/`set`/`frozenset`/`Mapping` outputs raise `TypeError`.
+- **Structured arm outputs & block-level defaults (`finalize_named_outputs`)**:
+  Outputs assigned on the yielded `BlockHandle` *before* the first
+  `case()`/`state()` act as block-level defaults inherited by any arm that
+  omits them (assigning outside an arm *after* the first arm still raises
+  `RuntimeError`). Every arm's effective output set (defaults union explicit
+  assignments) must match identically. Matching nested `tuple`, `NamedTuple`,
+  and registered custom PyTree structures merge recursively leaf-by-leaf; mixed
+  scalar/container shapes raise `ValueError` (naming arm 0's description), and
+  raw `Stream`/thunk leaves inside non-tuple `list`/`set`/`frozenset`/`Mapping`
+  outputs raise `TypeError`.
 
 ### Inter-Arm Memory (`last`) & Arm Confinement
 

@@ -755,10 +755,15 @@ def finalize_named_outputs(
     arms: Sequence[MatchArm],
 ) -> None:
   """Validates consistent output names across arms and merges each output."""
-  expected_keys = list(ctx.arm_records[0].outputs.keys())
+  defaults = ctx.default_outputs
+  expected_keys = list(defaults.keys())
   expected_set = set(expected_keys)
+  for key in ctx.arm_records[0].outputs:
+    if key not in expected_set:
+      expected_keys.append(key)
+      expected_set.add(key)
   for rec in ctx.arm_records[1:]:
-    actual_set = set(rec.outputs.keys())
+    actual_set = set(defaults.keys()) | set(rec.outputs.keys())
     if actual_set != expected_set:
       missing = [key for key in expected_keys if key not in actual_set]
       extra = [key for key in rec.outputs if key not in expected_set]
@@ -777,14 +782,26 @@ def finalize_named_outputs(
       )
   arm_scopes = [rec.arm_scope for rec in ctx.arm_records]
   for out_name in expected_keys:
+    arm_vals = [
+        rec.outputs[out_name]
+        if out_name in rec.outputs
+        else defaults[out_name]
+        for rec in ctx.arm_records
+    ]
+    arm_envs = [
+        rec.output_envs[out_name]
+        if out_name in rec.outputs
+        else (rec.arm_env or ctx.default_output_envs[out_name])
+        for rec in ctx.arm_records
+    ]
     ctx.merged_outputs[out_name] = _merge_arm_values(
         out_name,
         selector_stream,
         arms,
-        [rec.outputs[out_name] for rec in ctx.arm_records],
+        arm_vals,
         construct=ctx.kind,
         arm_scopes=arm_scopes,
-        arm_envs=[rec.output_envs[out_name] for rec in ctx.arm_records],
+        arm_envs=arm_envs,
     )
   ctx.finalized = True
 
@@ -859,6 +876,7 @@ def case(*tags: Any) -> Iterator[Stream]:
   ctx.active_arm = arm_record
   try:
     with push_arm(arm_scope):
+      arm_record.arm_env = CapturedEnv.capture()
       yield sampled
   finally:
     ctx.active_arm = None
