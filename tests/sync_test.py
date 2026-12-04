@@ -2448,6 +2448,110 @@ class SyncTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, 'Cyclic container'):
       slice_trace_at(cyc, 0)
 
+  def test_stage_two_sibling_merge_fusion(self):
+    # 1. Independent sibling `merge`s sharing `(sel, lookup)` fuse into one
+    # Stage-2 task (with zero Stage-1 IR changes), including under subclocked
+    # `Absent` propagation.
+    def multi_output_match():
+      outer = Stream.on_base([True, False, True, True, False, True])
+      sel = Stream.on_base(['A', 'B', 'B', 'A', 'A', 'B'])
+      with match(outer) as om:
+        om.x = 0
+        om.y = 0
+        om.z = 0
+        with case(True):
+          with match(sel) as im:
+            with case('A'):
+              im.x = counter(start=1)
+              im.y = counter(start=10)
+              im.z = counter(start=100)
+            with case('B'):
+              im.x = -1
+              im.y = -2
+              im.z = -3
+          om.x, om.y, om.z = im.x, im.y, im.z
+        with case(False):
+          pass
+      return om.x, om.y, om.z
+
+    g = scheduler.build_graph(multi_output_match, semantics=Semantics.SYNC)
+    lowered = scheduler.lower_resets(g, check_clocks(g))
+    order = scheduler.causal_node_order(lowered)
+    groups, member_ids = scheduler._group_sibling_merges(lowered, order)  # pylint: disable=protected-access
+    self.assertLen(groups, 2)
+    self.assertEqual(sorted(len(grp) for grp in groups.values()), [3, 3])
+    self.assertLen(member_ids, 6)
+    self.assertEqual(
+        Scheduler.run_graph(g, horizon=6),
+        (
+            [1, 0, -1, 2, 0, -1],
+            [10, 0, -2, 11, 0, -2],
+            [100, 0, -3, 101, 0, -3],
+        ),
+    )
+
+    # 2. Causality convexity guard: sibling `merge`s with an instantaneous
+    # dependency between them MUST NOT fuse into one task (no deadlock!).
+    def dependent_sibling_merges():
+      sel = Stream.on_base([True, False, True, False])
+      a_t = when(sel, counter(start=1))
+      a_f = whennot(sel, Stream(0))
+      m1 = merge(sel, a_t, a_f)
+      b_t = when(sel, m1 * 10)
+      b_f = whennot(sel, m1 + 5)
+      m2 = merge(sel, b_t, b_f)
+      return m1, m2
+
+    g_dep = scheduler.build_graph(
+        dependent_sibling_merges, semantics=Semantics.SYNC, optimize=False
+    )
+    dep_groups, _ = scheduler._group_sibling_merges(  # pylint: disable=protected-access
+        g_dep, scheduler.causal_node_order(g_dep)
+    )
+    self.assertEmpty(dep_groups)
+    self.assertEqual(
+        Scheduler.run_graph(g_dep, horizon=4),
+        ([1, 0, 3, 0], [10, 5, 30, 5]),
+    )
+    self.assertFalse(Scheduler.deadlocked)
+
+    # 3. `post` EOF isolation: a `merge` with a `post`-truncated arm is
+    # excluded so its early EOF never truncates a non-`post` sibling.
+    def post_sibling_merges():
+      sel = Stream.on_base([True, False, True, False])
+      with match(sel) as m:
+        with case(True):
+          m.full = counter(start=1)
+          m.short = post(counter(start=10), 1)
+        with case(False):
+          m.full = 0
+          m.short = 0
+      return m.full, m.short
+
+    g_post = scheduler.build_graph(
+        post_sibling_merges, semantics=Semantics.SYNC
+    )
+    post_groups, _ = scheduler._group_sibling_merges(  # pylint: disable=protected-access
+        g_post, scheduler.causal_node_order(g_post)
+    )
+    self.assertEmpty(post_groups)
+    full_tr, short_tr = Scheduler.run_graph(g_post, horizon=4)
+    self.assertEqual(full_tr, [1, 0, 2, 0])
+    self.assertEqual(short_tr, [11, 0, Bottom, Bottom])
+
+    # 4. Unhandled discrete tag still raises `KeyError` from fused merges.
+    def missing_tag_merges():
+      sel = Stream.on_base(['A', 'BAD'])
+      m1 = merge(sel, {'A': when(sel, Stream(1), values='A')})
+      m2 = merge(sel, {'A': when(sel, Stream(2), values='A')})
+      return m1, m2
+
+    with self.assertRaises(ExceptionGroup) as cm:
+      Scheduler.run(missing_tag_merges, horizon=2, semantics=Semantics.SYNC)
+    self.assertTrue(
+        any(isinstance(exc, KeyError) for exc in cm.exception.exceptions)
+    )
+
 
 if __name__ == '__main__':
   absltest.main()

@@ -29,7 +29,7 @@ cleans up dynamic runtime buffers in a `finally:` block.
   analysis so subclocked resets, static ports, or `current()` inputs are lowered
   soundly.
 
-### Causal Task Spawning & Synchronous Fast Paths
+### Causal Task Spawning, Sibling-`merge` Fusion & Fast Paths
 
 - Node tasks are spawned in [`causal_node_order(exec_graph)`](analysis.md#causal_node_order)
   so producers run ahead of consumers, maximizing synchronous
@@ -37,6 +37,21 @@ cleans up dynamic runtime buffers in a `finally:` block.
   event loop. On acyclic DAGs, because `try_pull_ready()` never yields, each
   upstream producer runs through all `horizon` ticks before its downstream
   consumers begin tick 0; feedback cycles suspend and resume tick-by-tick.
+- **Stage-2 sibling-`merge` fusion (`_group_sibling_merges`,
+  `_run_fused_merges`)**: When clock analysis is active (always under `SYNC`,
+  and under `KAHN` unless `clock_calculus=False`, so unchecked KAHN deadlock
+  graphs stay unaltered), causally independent primitive `merge` nodes sharing
+  `(selector_id, arity, lookup, bool(arms))` and free of `post`-truncated arms
+  are grouped into a single `asyncio.Task` without modifying the Stage-1
+  `Graph` IR. Grouping runs greedily in `causal_node_order`, requiring that no
+  earlier group member instantaneously reaches a candidate (necessary and
+  sufficient for acyclic supernode contraction) and spawning each fused task at
+  its last member `grp[-1]` so upstream producers run first. Each fused task
+  performs one selector pull (and registers one selector eviction reader) plus
+  one `lookup(tag)` per tick across all member outputs, preserving `Absent`
+  skipping, `KeyError`, EOF cancellation, and sliding-window eviction while
+  cutting task-switching overhead on multi-output `match()` and `automaton()`
+  blocks.
 - `_run_node` drives stateless coroutines and stateful async generators up to
   `self._horizon` iterations:
   - Stateful nodes pull all enclosing `rst_ports` synchronously when ready,

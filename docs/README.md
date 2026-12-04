@@ -142,7 +142,7 @@ their respective submodules.)*
 | `psyre.builder` | [builder.md](builder.md) | Stage-1 `GraphBuilder`, `build_graph`, `lower_resets`, `requires_clock_analysis` |
 | `psyre.match` | [match.md](match.md) | Clocked pattern matching (`match`/`case`/`default`), `last`, arm confinement & lowering |
 | `psyre.automaton` | [automaton.md](automaton.md) | Hierarchical mode automata (`automaton`/`state`/`until`/`unless`) |
-| `psyre.scheduler` | [scheduler.md](scheduler.md) | Stage-2 `asyncio` `Scheduler`, EOF/deadlock handling, eviction, trace extraction |
+| `psyre.scheduler` | [scheduler.md](scheduler.md) | Stage-2 `asyncio` `Scheduler`, sibling-`merge` fusion, EOF/deadlock handling, eviction, trace extraction |
 
 ### Visualization & Experimental Equations
 

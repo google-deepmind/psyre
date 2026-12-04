@@ -22,7 +22,8 @@ Lustre-style cycle stepping; Halbwachs et al., *Proc. IEEE* 1991) and
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Callable, Iterable
+import collections
+from collections.abc import AsyncGenerator, Callable, Iterable, Sequence
 import inspect
 import logging
 from typing import Any
@@ -44,6 +45,7 @@ from psyre.clock import (
 )
 from psyre.common import (
     Absent,
+    MergeSelector,
     Semantics,
     UNREADY,
     active_builder,
@@ -89,6 +91,127 @@ def _normalize_streams_arg(
         'streams must be an iterable of stream names, not a bare str.'
     )
   return tuple(streams)
+
+
+def _post_eof_stream_ids(graph: Graph) -> frozenset[int]:
+  """Returns stream IDs in the transitive forward cone of any `post` node."""
+  queue: collections.deque[Stream] = collections.deque(
+      node.output for node in graph.nodes if node.is_primitive('post')
+  )
+  if not queue:
+    return frozenset()
+  seen: set[int] = {s.id for s in queue}
+  while queue:
+    stream = queue.popleft()
+    for consumer in graph.consumers(stream):
+      if consumer.output.id not in seen:
+        seen.add(consumer.output.id)
+        queue.append(consumer.output)
+  return frozenset(seen)
+
+
+def _group_sibling_merges(
+    graph: Graph,
+    ordered_nodes: Sequence[Node],
+) -> tuple[dict[int, tuple[Node, ...]], frozenset[int]]:
+  """Groups causally independent sibling `merge` nodes sharing `(sel, lookup)`.
+
+  A subset of `merge` nodes sharing `(selector_id, arity, lookup, bool(arms))`
+  (and free of `post`-truncated arms) can execute in one Stage-2 task without
+  changing the Stage-1 IR whenever no member can reach another member through
+  instantaneous dependencies (DAG contraction convexity).
+
+  Args:
+    graph: Lowered finalized `Graph` about to execute in Stage 2.
+    ordered_nodes: Nodes of `graph` in valid `causal_node_order`.
+
+  Returns:
+    `(fused_by_spawn_id, fused_member_ids)` mapping the last member's `Node.id`
+    (the task spawn point) to the full fused `tuple[Node, ...]`, plus the set
+    of all member `Node.id`s belonging to any fused group.
+  """
+  eof_ids = _post_eof_stream_ids(graph)
+  buckets: dict[Any, list[Node]] = {}
+  for node in ordered_nodes:
+    if (
+        node.is_stateful
+        or node.resets
+        or not node.is_primitive('merge')
+        or len(node.inputs) < 2
+    ):
+      continue
+    lookup = node.kwargs.get('lookup')
+    if not isinstance(lookup, MergeSelector):
+      continue
+    # Exclude merges with any `post`-derived arm: an arm hitting early EOF in
+    # a shared task would cancel sibling outputs that have no `post` lookahead.
+    if eof_ids and any(s.id in eof_ids for s in node.inputs[1:]):
+      continue
+    # Include `bool(node.arms)` so every member shares the same KAHN EOF
+    # classification in `_is_waiting_on_completed_producer`.
+    key = (
+        node.inputs[0].id,
+        len(node.inputs),
+        lookup.is_boolean,
+        lookup.default_index,
+        frozenset(lookup.arms.items()),
+        bool(node.arms),
+    )
+    buckets.setdefault(key, []).append(node)
+
+  multi_buckets = [b for b in buckets.values() if len(b) >= 2]
+  if not multi_buckets:
+    return {}, frozenset()
+
+  inst_succ: dict[int, list[Node]] = {}
+  for node in graph.nodes:
+    for s in node.instantaneous_input_streams():
+      prod = graph.producer(s)
+      if prod is not None:
+        inst_succ.setdefault(prod.id, []).append(node)
+
+  reach_cache: dict[int, frozenset[int]] = {}
+
+  def inst_reach(start_id: int) -> frozenset[int]:
+    cached = reach_cache.get(start_id)
+    if cached is not None:
+      return cached
+    visited: set[int] = set()
+    stack = list(inst_succ.get(start_id, ()))
+    while stack:
+      curr = stack.pop()
+      if curr.id not in visited:
+        visited.add(curr.id)
+        stack.extend(inst_succ.get(curr.id, ()))
+    res = frozenset(visited)
+    reach_cache[start_id] = res
+    return res
+
+  # DAG contraction acyclicity: because `bucket` is in `causal_node_order`,
+  # later `cand` cannot reach any earlier `member` instantaneously; checking
+  # `cand.id not in inst_reach(member.id)` is therefore both necessary and
+  # sufficient so the contracted supernode stays acyclic. Spawning at `grp[-1]`
+  # guarantees every instantaneous producer of every member has already run.
+  fused_by_spawn_id: dict[int, tuple[Node, ...]] = {}
+  fused_members: set[int] = set()
+  for bucket in multi_buckets:
+    groups: list[list[Node]] = []
+    for cand in bucket:
+      placed = False
+      for grp in groups:
+        if all(cand.id not in inst_reach(member.id) for member in grp):
+          grp.append(cand)
+          placed = True
+          break
+      if not placed:
+        groups.append([cand])
+    for grp in groups:
+      if len(grp) >= 2:
+        grp_tuple = tuple(grp)
+        fused_by_spawn_id[grp_tuple[-1].id] = grp_tuple
+        for member in grp_tuple:
+          fused_members.add(member.id)
+  return fused_by_spawn_id, frozenset(fused_members)
 
 
 _DEFAULT_HORIZON = 4
@@ -338,6 +461,14 @@ class Scheduler:
       exec_graph = self._graph
 
     ordered_nodes = causal_node_order(exec_graph)
+    # Skip fusion when KAHN runs with `clock_calculus=False` so unchecked,
+    # intentionally starved sibling merges preserve exact deadlock behavior.
+    if self._semantics == Semantics.SYNC or clocks is not None:
+      fused_by_spawn_id, fused_member_ids = _group_sibling_merges(
+          exec_graph, ordered_nodes
+      )
+    else:
+      fused_by_spawn_id, fused_member_ids = {}, frozenset()
     if named is not None:
       retained_ids = {
           self._graph.resolve_stream(s).id for s in named.values()
@@ -356,8 +487,18 @@ class Scheduler:
             list[tuple[Stream, Any]],
         ],
     ] = {}
+    fused_ports: dict[
+        int,
+        tuple[
+            StreamPort,
+            tuple[tuple[StreamPort, tuple[StreamPort, ...]], ...],
+            list[tuple[Stream, Any]],
+        ],
+    ] = {}
     readers_by_stream: dict[int, list[Any]] = {}
     for node in ordered_nodes:
+      if node.id in fused_member_ids:
+        continue
       o_port = StreamPort(node.output)
       in_ports = tuple(StreamPort(s) for s in node.inputs)
       rst_ports = tuple(StreamPort(s) for s in node.resets)
@@ -380,10 +521,44 @@ class Scheduler:
         cleanups.append((rs, r_port))
       node_ports[node.id] = (o_port, in_ports, rst_ports, cleanups)
 
+    for spawn_id, grp in fused_by_spawn_id.items():
+      sel_port = StreamPort(grp[0].inputs[0])
+      cleanups = []
+      if not sel_port.stream.static:
+        readers_by_stream.setdefault(sel_port.stream.id, []).append(sel_port)
+        cleanups.append((sel_port.stream, sel_port))
+      members: list[tuple[StreamPort, tuple[StreamPort, ...]]] = []
+      for node in grp:
+        o_port = StreamPort(node.output)
+        arm_ports = tuple(StreamPort(s) for s in node.inputs[1:])
+        for arm_port in arm_ports:
+          if not arm_port.stream.static:
+            readers_by_stream.setdefault(arm_port.stream.id, []).append(
+                arm_port
+            )
+            cleanups.append((arm_port.stream, arm_port))
+        members.append((o_port, arm_ports))
+      fused_ports[spawn_id] = (sel_port, tuple(members), cleanups)
+
     async def inner() -> None:
       try:
         async with asyncio.TaskGroup() as tg:
           for node in ordered_nodes:
+            if node.id in fused_member_ids:
+              grp = fused_by_spawn_id.get(node.id)
+              if grp is None:
+                continue
+              sel_port, members, cleanups = fused_ports[node.id]
+              sel_label = grp[0].inputs[0].name or 'sel'
+              task = tg.create_task(
+                  self._run_fused_merges(grp, sel_port, members, cleanups),
+                  name=f'fused_merge({sel_label}:{len(grp)})',
+              )
+              self._tasks.add(task)
+              self._task_nodes[task] = grp[0]
+              for m_node in grp:
+                self._producer_tasks[m_node.output.id] = task
+              continue
             o_port, in_ports, rst_ports, cleanups = node_ports[node.id]
             task = tg.create_task(
                 self._run_node(node, o_port, in_ports, rst_ports, cleanups),
@@ -613,3 +788,51 @@ class Scheduler:
         for stream, entry in reader_cleanups:
           stream.remove_reader(entry)
         self._complete_task()
+
+  async def _run_fused_merges(
+      self,
+      group: tuple[Node, ...],
+      sel_port: StreamPort,
+      members: tuple[tuple[StreamPort, tuple[StreamPort, ...]], ...],
+      reader_cleanups: list[tuple[Stream, Any]],
+  ) -> None:
+    """Executes causally independent sibling `merge` nodes in one task."""
+    # Pulls the shared selector and evaluates `lookup(tag)` once per tick across
+    # all member outputs; under `SYNC`, `Absent` selector ticks propagate
+    # `Absent` and advance every inactive arm cursor via `skip_absent()`.
+    lookup = group[0].kwargs['lookup']
+    is_sync = self._semantics == Semantics.SYNC
+    try:
+      for _ in range(self._horizon):
+        try:
+          tag = sel_port.try_pull_ready()
+          if tag is UNREADY:
+            tag = await self.pull(sel_port)
+          sel = None if (is_sync and tag is Absent) else lookup(tag)
+          for o_port, arm_ports in members:
+            if sel is None:
+              o_port.push(Absent)
+            else:
+              arm_port = arm_ports[sel]
+              val = arm_port.try_pull_ready()
+              if val is UNREADY:
+                val = await self.pull(arm_port)
+              o_port.push(val)
+            if is_sync:
+              for idx, arm_port in enumerate(arm_ports):
+                if idx != sel:
+                  arm_port.skip_absent()
+        except asyncio.CancelledError:
+          if not self._handle_eof_cancel():
+            raise
+          for node in group:
+            self._eof_streams.add(node.output.id)
+          break
+    except BaseException as exc:
+      if not isinstance(exc, asyncio.CancelledError):
+        self._failed = True
+      raise
+    finally:
+      for stream, entry in reader_cleanups:
+        stream.remove_reader(entry)
+      self._complete_task()

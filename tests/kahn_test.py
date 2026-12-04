@@ -22,6 +22,7 @@ from unittest import mock
 from absl.testing import absltest
 
 # pylint: disable=g-importing-member,g-multiple-import
+from psyre import scheduler as scheduler_lib
 from psyre.automaton import (
     automaton,
     state,
@@ -1533,6 +1534,60 @@ class KahnTest(absltest.TestCase):
         eof_post_subclock, horizon=4, semantics=Semantics.SYNC
     )
     self._assert_absent_bottom_elision(sync_eof, kahn_eof)
+
+  def test_stage_two_sibling_merge_fusion_kahn_matches_sync(self):
+    def multi_output_fsm():
+      sel = Stream.on_base([True, False, True, True, False, True])
+      with match(sel) as m:
+        with case(True):
+          c = counter(start=1)
+          m.a = c
+          m.b = c * 10
+          m.c = c + 100
+        with case(False):
+          m.a = 0
+          m.b = -1
+          m.c = -2
+      return m.a, m.b, m.c
+
+    g_kahn = scheduler_lib.build_graph(
+        multi_output_fsm, semantics=Semantics.KAHN
+    )
+    clks = scheduler_lib.check_clocks(g_kahn)
+    lowered = scheduler_lib.lower_resets(g_kahn, clks)
+    groups, _ = scheduler_lib._group_sibling_merges(  # pylint: disable=protected-access
+        lowered, scheduler_lib.causal_node_order(lowered)
+    )
+    self.assertLen(groups, 1)
+    self.assertLen(next(iter(groups.values())), 3)
+
+    sync_out = Scheduler.run(
+        multi_output_fsm, horizon=6, semantics=Semantics.SYNC
+    )
+    kahn_out = Scheduler.run_graph(g_kahn, horizon=6, clocks=clks)
+    self.assertFalse(Scheduler.deadlocked)
+    self.assertEqual(kahn_out, sync_out)
+    self.assertEqual(
+        kahn_out,
+        (
+            [1, 0, 2, 3, 0, 4],
+            [10, -1, 20, 30, -1, 40],
+            [101, -2, 102, 103, -2, 104],
+        ),
+    )
+
+    # Unhandled discrete tag raises `KeyError` under KAHN fused merges too.
+    def missing_tag():
+      sel = Stream.on_base(['A', 'BAD'])
+      m1 = merge(sel, {'A': when(sel, Stream(1), values='A')})
+      m2 = merge(sel, {'A': when(sel, Stream(2), values='A')})
+      return m1, m2
+
+    with self.assertRaises(ExceptionGroup) as cm:
+      Scheduler.run(missing_tag, horizon=2, semantics=Semantics.KAHN)
+    self.assertTrue(
+        any(isinstance(exc, KeyError) for exc in cm.exception.exceptions)
+    )
 
 
 if __name__ == '__main__':
