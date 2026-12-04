@@ -1700,6 +1700,14 @@ class _DotBuilder:
       src_spec = self.shape_specs.get(f'psyre_{base_src}')
       if src_spec is not None and src_spec.kind in _LOGIC_GATE_KINDS:
         src_ep = f'{base_src}:{self.out_port}'
+      elif (
+          not is_inline
+          and ':' not in src_ep
+          and (reverse_in_dot or style == 'dashed')
+      ):
+        # Anchor back-edge sources on the output side (`:e` in LR, `:s` in TB)
+        # so dashed feedback wires leave nodes/boxes like ordinary edges.
+        src_ep = f'{base_src}:{self.out_port}'
       if is_inline:
         self.static_edge_to_node[e_dom] = f'psyre_{src_ep}'
     attrs: dict[str, Any] = {

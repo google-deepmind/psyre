@@ -172,12 +172,13 @@ chord-aligned routing and tracks a constrained-edge DAG during emission:
   (`when`/`merge` trapezoids, `fby`/`post` squares), and omits Graphviz's
   `newrank="true"` attribute to avoid `dot` `init_rank` failures on deeply
   nested automaton/subclock cluster trees.
-- **Chord-aligned outgoing edges**: Non-gate producer endpoints omit forced
-  `:e`/`:s` tail compass points so Graphviz clips each wire naturally along the
-  chord direction while keeping left-side input ports (`:w` / `:in{idx}:w`) and
-  top selector ports (`:n` in LR, `:w` in TB) on forward consumers. IEEE logic
-  gates (`and_gate`, `or_gate`, `not_gate`) pin outgoing tails to `:e` (`LR`)
-  or `:s` (`TB`) so wires exit directly from the gate tip.
+- **Chord-aligned outgoing edges**: Forward non-gate producer endpoints omit
+  forced `:e`/`:s` tail compass points so Graphviz clips each wire naturally
+  along the chord direction while keeping left-side input ports
+  (`:w` / `:in{idx}:w`) and top selector ports (`:n` in LR, `:w` in TB) on
+  forward consumers. IEEE logic gates (`and_gate`, `or_gate`, `not_gate`) and
+  dashed feedback back-edges pin outgoing tails to `:e` (`LR`) or `:s` (`TB`)
+  so they exit from the output side of nodes, glyphs, and collapsed boxes.
 - Each visible `fby`/`pre` node designates its lowest-ID forward same-cluster
   consumer as its primary immediate successor (`weight=10`, always kept direct).
 - Direct delayed feedback edges (`fby` port `>= 1` and `pre`, excluding
@@ -186,9 +187,10 @@ chord-aligned routing and tracks a constrained-edge DAG during emission:
   from downstream producers (`is_box_back_edge`, keeping forward instantaneous
   exits solid while reversing delayed or disjoint feedback paths when acyclic)—
   are emitted **reversed** in DOT with `dir="back"`,
-  `constraint="true"`, `weight="2"`, dashed purple styling (`#7C3AED`), and
-  **plain node endpoints** (no `:w`/`:e` compass constraints) to avoid hairpin
-  U-turns around either endpoint.
+  `constraint="true"`, `weight="2"`, dashed purple styling (`#7C3AED`), an
+  output-side source port (`:e` in `LR`, `:s` in `TB`) unless an intra-rank
+  grid compass port already applies, and a **plain destination endpoint** (no
+  `:w`/`:n` compass constraint) to avoid hairpin U-turns around the target.
 - Reversed edge DOM IDs are recorded in `SchematicView.reversed_edge_ids` so
   [`gui.render_view_svg`](gui.md) restores the true producer-to-consumer
   `data-psyre-src` / `data-psyre-dst` attributes for interactive highlighting.

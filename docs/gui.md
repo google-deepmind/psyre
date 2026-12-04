@@ -133,6 +133,16 @@ pass:
   4. Cluster (`g.cluster[data-psyre-fsm-cluster]`): collapses that hierarchy
      prefix and its descendants.
   5. Background: clears selection.
+- **Hover & scroll stability**: The footer stacks a single-line, fixed-height
+  `.psyre-viz-info` bar (`height: 18px`, `white-space: nowrap`,
+  `text-overflow: ellipsis`, `contain: layout style`, with full text mirrored
+  in `title`) above `.psyre-viz-legend` so hovering nodes or edges never
+  reflows footer height or shifts surrounding notebook/page scroll. The stage
+  uses `overflow: clip`, `overflow-anchor: none`, a scroll-reset fallback, and
+  an absolutely positioned `.psyre-viz-canvas` so unscaled SVG bounds never
+  create an internal scroll range. `ResizeObserver` re-fits only when the
+  stage's dimensions change by more than 1px, and `pointermove` / `window.blur`
+  guards clear stale mouse drag state when `pointerup` occurs outside the frame.
 - **Navigation controls**: Focusable, keyboard-accessible logarithmic vertical
   zoom slider (`tabindex="0"`, `ArrowUp`/`ArrowRight`/`+`,
   `ArrowDown`/`ArrowLeft`/`-`, `PageUp`/`PageDown`, `Home`/`End`, `0`, `Escape`)

@@ -146,7 +146,8 @@ _LEGEND_ITEMS: tuple[tuple[str, str], ...] = (
 _VIEWER_CSS = (
     '__R__.psyre-viz-card{font-family:__FONT__;border:1px solid #CBD5E1;'
     'border-radius:10px;background:#FFF;color:#0F172A;overflow:hidden;'
-    'box-shadow:0 1px 3px rgba(15,23,42,.06);margin:8px 0;user-select:none}'
+    'overflow-anchor:none;box-shadow:0 1px 3px rgba(15,23,42,.06);'
+    'margin:8px 0;user-select:none}'
     '__R__ .psyre-viz-toolbar{display:flex;align-items:center;'
     'justify-content:space-between;gap:8px;padding:8px 12px;'
     'background:#F8FAFC;border-bottom:1px solid #E2E8F0;font-size:12.5px}'
@@ -162,7 +163,8 @@ _VIEWER_CSS = (
     '__R__ .psyre-viz-zoom-label{min-width:46px;text-align:center;'
     'font-variant-numeric:tabular-nums;color:#475569;font-size:11.5px}'
     '__R__ .psyre-viz-stage{position:relative;width:100%;height:__H__px;'
-    'overflow:hidden;cursor:grab;background-color:#FFF;'
+    'overflow:hidden;overflow:clip;overflow-anchor:none;cursor:grab;'
+    'background-color:#FFF;'
     'background-image:radial-gradient(#E2E8F0 1px,transparent 1px);'
     'background-size:18px 18px;touch-action:none}'
     '__R__ .psyre-viz-stage.dragging{cursor:grabbing}'
@@ -195,8 +197,8 @@ _VIEWER_CSS = (
     '__R__ .psyre-viz-zoom-readout{font-size:10px;'
     'font-variant-numeric:tabular-nums;color:#475569;line-height:1.2;'
     'min-width:32px;text-align:center}'
-    '__R__ .psyre-viz-canvas{transform-origin:0 0;display:inline-block;'
-    'will-change:transform}'
+    '__R__ .psyre-viz-canvas{position:absolute;left:0;top:0;'
+    'transform-origin:0 0;will-change:transform}'
     '__R__ .psyre-viz-view{display:none}'
     '__R__ .psyre-viz-view.active{display:block}'
     '__R__ .psyre-viz-view svg{display:block;overflow:visible}'
@@ -210,11 +212,13 @@ _VIEWER_CSS = (
     '__R__.has-selection g.node,__R__.has-selection g.edge{opacity:.22}'
     '__R__.has-selection g.node.selected,'
     '__R__.has-selection g.edge.selected{opacity:1}'
-    '__R__ .psyre-viz-footer{display:flex;align-items:center;'
-    'justify-content:space-between;gap:12px;padding:6px 12px;'
+    '__R__ .psyre-viz-footer{display:flex;flex-direction:column;'
+    'align-items:stretch;gap:5px;padding:6px 12px;'
     'background:#F8FAFC;border-top:1px solid #E2E8F0;font-size:11.5px;'
-    'color:#475569;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;'
-    'min-height:20px}'
+    'color:#475569;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}'
+    '__R__ .psyre-viz-info{height:18px;line-height:18px;min-width:0;'
+    'white-space:nowrap;overflow:hidden;text-overflow:ellipsis;'
+    'contain:layout style}'
     '__R__ .psyre-viz-legend{display:flex;flex-wrap: wrap;'
     'align-items:center;gap:10px;font-family:__FONT__;white-space:nowrap;'
     'color:#64748B}'
@@ -262,7 +266,14 @@ let logMin = Math.log(minScale), logSpan = LOG_MAX - logMin;
 let dragging = false, moved = false, startX = 0, startY = 0;
 let userMoved = false, lockedEl = null, lockedInfo = null, hoverG = null;
 let selectedEls = [], trackH = 140, tickDirty = true;
-let rafId = 0, dirtyScale = false;
+let rafId = 0, dirtyScale = false, lastStageW = 0, lastStageH = 0;
+// Update the fixed-height info bar without causing outer layout reflow.
+const setInfo = (msg) => {
+  const text = msg || defaultMsg;
+  if (infoEl.textContent === text) return;
+  infoEl.textContent = text;
+  infoEl.title = text;
+};
 const setMinScale = (v) => {
   if (v === minScale) return;
   minScale = v; logMin = Math.log(v); logSpan = LOG_MAX - logMin;
@@ -318,6 +329,7 @@ const refreshTrackH = () => {
 const fitToStage = () => {
   refreshTrackH();
   const sw = stage.clientWidth || 640, sh = stage.clientHeight || __H__;
+  lastStageW = sw; lastStageH = sh;
   const { w, h } = svgNaturalSize();
   const fit = Math.min((sw - 28) / w, (sh - 28) / h);
   setMinScale(Math.min(0.03, Math.max(0.002, fit * 0.5)));
@@ -351,7 +363,7 @@ const clearSelection = () => {
   root.classList.remove("has-selection");
   for (const el of selectedEls) el.classList.remove("selected");
   selectedEls = [];
-  infoEl.textContent = defaultMsg;
+  setInfo(defaultMsg);
 };
 const applySelection = (els, targetEl, info) => {
   for (const el of selectedEls) el.classList.remove("selected");
@@ -359,7 +371,7 @@ const applySelection = (els, targetEl, info) => {
   for (const el of els) el.classList.add("selected");
   lockedEl = targetEl; lockedInfo = info;
   root.classList.add("has-selection");
-  infoEl.textContent = info;
+  setInfo(info);
 };
 const getSvgIndex = (svg) => {
   let idx = svgIndexCache.get(svg);
@@ -402,7 +414,7 @@ const ensureViewEl = (key) => {
   if (inflight) return inflight;
   const b64 = gzViews[key];
   if (!b64) return Promise.resolve(null);
-  infoEl.textContent = "Decompressing view...";
+  setInfo("Decompressing view...");
   const p = decodeGzSvg(b64).then((svgMarkup) => {
     const div = document.createElement("div");
     div.className = "psyre-viz-view";
@@ -421,7 +433,7 @@ const switchView = async (nextKey, statusMsg) => {
   const seq = ++switchSeq;
   let targetEl;
   try { targetEl = await ensureViewEl(nextKey); } catch (err) {
-    if (seq === switchSeq) infoEl.textContent = `Failed to render view: ${err}`;
+    if (seq === switchSeq) setInfo(`Failed to render view: ${err}`);
     return;
   }
   if (seq !== switchSeq || !targetEl) return;
@@ -434,7 +446,7 @@ const switchView = async (nextKey, statusMsg) => {
   targetEl.classList.add("active");
   curViewEl = targetEl; curSvg = targetEl.querySelector("svg"); hoverG = null;
   clearSelection();
-  if (statusMsg) infoEl.textContent = statusMsg;
+  if (statusMsg) setInfo(statusMsg);
   userMoved = false; fitToStage();
 };
 const ancestorPrefixes = (pfx, includeSelf) => {
@@ -535,6 +547,9 @@ if (zoomTrack && zoomThumb) {
   });
   zoomTrack.addEventListener("pointermove", (ev) => {
     if (!cursorDragging) return;
+    if (ev.pointerType === "mouse" && !(ev.buttons & 1)) {
+      endCursorDrag(ev); return;
+    }
     ev.preventDefault(); applyCursorY(ev.clientY);
   });
   const endCursorDrag = (ev) => {
@@ -583,6 +598,9 @@ stage.addEventListener("pointermove", (ev) => {
     return;
   }
   if (!dragging) return;
+  if (ev.pointerType === "mouse" && !(ev.buttons & 1)) {
+    endDrag(ev); return;
+  }
   if (!moved && Math.hypot(ev.clientX - downX, ev.clientY - downY) > 4) {
     moved = true; userMoved = true; stage.classList.add("dragging");
     try { stage.setPointerCapture(ev.pointerId); } catch (_) {}
@@ -606,6 +624,15 @@ const endDrag = (ev) => {
 for (const e of ["pointerup", "pointercancel", "lostpointercapture"]) {
   stage.addEventListener(e, endDrag);
 }
+window.addEventListener("blur", () => {
+  activePointers.clear(); prevPinchDist = 0;
+  if (dragging) { dragging = false; stage.classList.remove("dragging"); }
+});
+stage.addEventListener("scroll", () => {
+  if (stage.scrollLeft || stage.scrollTop) {
+    stage.scrollLeft = 0; stage.scrollTop = 0;
+  }
+});
 stage.addEventListener("dblclick", fitToStage);
 root.addEventListener("keydown", (ev) => {
   if (ev.key === "Escape" && lockedEl) clearSelection();
@@ -625,18 +652,18 @@ for (const btn of root.querySelectorAll(".psyre-viz-btn")) {
 const infoTarget = (t) =>
   t && t.closest ? t.closest("g[data-psyre-info]") : null;
 canvas.addEventListener("mouseover", (ev) => {
-  if (lockedInfo) return;
+  if (lockedInfo || dragging) return;
   const g = infoTarget(ev.target);
   if (g === hoverG) return;
   hoverG = g;
-  infoEl.textContent = g ? g.getAttribute("data-psyre-info") : defaultMsg;
+  setInfo(g ? g.getAttribute("data-psyre-info") : defaultMsg);
 });
 canvas.addEventListener("mouseout", (ev) => {
-  if (lockedInfo || !hoverG) return;
+  if (lockedInfo || dragging || !hoverG) return;
   const next = infoTarget(ev.relatedTarget);
   if (next === hoverG) return;
   hoverG = next;
-  infoEl.textContent = next ? next.getAttribute("data-psyre-info") : defaultMsg;
+  setInfo(next ? next.getAttribute("data-psyre-info") : defaultMsg);
 });
 stage.addEventListener("click", (ev) => {
   if (moved) return;
@@ -709,9 +736,13 @@ stage.addEventListener("click", (ev) => {
 });
 if (typeof ResizeObserver !== "undefined") {
   new ResizeObserver((entries) => {
-    const w = entries[0] && entries[0].contentRect.width;
+    const cr = entries[0] && entries[0].contentRect;
+    const w = cr ? cr.width : 0, h = cr ? cr.height : 0;
     refreshTrackH();
-    if (w > 4 && !userMoved) fitToStage();
+    if (w > 4 && !userMoved &&
+        (Math.abs(w - lastStageW) > 1 || Math.abs(h - lastStageH) > 1)) {
+      fitToStage();
+    }
   }).observe(stage);
 }
 if ((stage.clientWidth || 0) > 4) fitToStage();
@@ -2129,7 +2160,8 @@ def _wrap_interactive_html(
       f'<div class="psyre-viz-canvas" id="{uid}_canvas">'
       f'{"".join(view_divs)}</div></div>'
       '<div class="psyre-viz-footer">'
-      f'<div id="{uid}_info">{default_hint}</div>'
+      f'<div class="psyre-viz-info" id="{uid}_info" '
+      f'title="{html.escape(default_hint, quote=True)}">{default_hint}</div>'
       f'<div class="psyre-viz-legend">{legend_html}</div>'
       f'</div><script>{js}</script></div>'
   )

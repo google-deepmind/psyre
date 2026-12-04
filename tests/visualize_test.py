@@ -740,29 +740,24 @@ class VisualizeTest(absltest.TestCase):
     dot_src = visualize.build_pydot(g, collapse_automata=False).to_string()
     self.assertIn('splines=true', dot_src)
     self.assertIn('outputorder=edgesfirst', dot_src)
-    # Forward non-gate sources omit forced `:e` tail compass, and `dir="back"`
-    # edges use plain endpoints except logic-gate producers pinned to `:e`.
+    # Forward non-gate sources omit forced `:e` tail compass, while `dir="back"`
+    # edges pin their source (`rhs`) to `:e` and keep a plain destination `lhs`.
     gate_keys = {f'n_{n.id}' for n in g.nodes if n.op == '__invert__'}
     edge_lines = [line.strip() for line in dot_src.splitlines() if '->' in line]
     for line in edge_lines:
       lhs = line.split('->', 1)[0].strip()
-      if lhs.split(':', 1)[0] in gate_keys:
-        self.assertTrue(lhs.endswith(':e'), f'Expected :e on gate src: {line}')
+      if 'dir="back"' in line:
+        rhs = line.split('->', 1)[1].split('[', 1)[0].strip()
+        self.assertNotIn(':', lhs, f'Expected plain dst on back-edge: {line}')
+        self.assertTrue(
+            rhs.endswith(':e'), f'Expected :e on back-edge src: {line}'
+        )
+      elif lhs.split(':', 1)[0] in gate_keys or 'style="dashed"' in line:
+        self.assertTrue(lhs.endswith(':e'), f'Expected :e on src: {line}')
       else:
         self.assertNotIn(
             ':e', lhs, f'Unexpected forced :e tail compass: {line}'
         )
-      if 'dir="back"' in line:
-        rhs = line.split('->', 1)[1].split('[', 1)[0].strip()
-        self.assertNotIn(':', lhs, f'Expected plain dst on back-edge: {line}')
-        if rhs.split(':', 1)[0] in gate_keys:
-          self.assertTrue(
-              rhs.endswith(':e'), f'Expected :e on gate back-edge: {line}'
-          )
-        else:
-          self.assertNotIn(
-              ':', rhs, f'Expected plain src on back-edge: {line}'
-          )
       if 'xlabel="rst"' in line:
         self.assertIn('constraint=false', line)
         rhs = line.split('->', 1)[1].split('[', 1)[0].strip()
@@ -1900,6 +1895,124 @@ class VisualizeTest(absltest.TestCase):
             frozenset({'big', *leaves_25}),
         ],
     )
+
+  def test_gui_hover_layout_containment_and_scroll_stability(self):
+    def simple_prog():
+      x = Stream([1, 2, 3], name='x')
+      return fby(0, x + 1, name='very_long_stateful_node_name_for_hover_check')
+
+    viz = visualize.visualize_graph(build_graph(simple_prog))
+    html_out = viz.html
+    # Fixed-height contained single-line info row decoupled from legend.
+    self.assertIn(
+        '.psyre-viz-footer{display:flex;flex-direction:column;', html_out
+    )
+    self.assertIn(
+        '.psyre-viz-info{height:18px;line-height:18px;min-width:0;'
+        'white-space:nowrap;overflow:hidden;text-overflow:ellipsis;'
+        'contain:layout style}',
+        html_out,
+    )
+    self.assertIn('class="psyre-viz-info"', html_out)
+    # Stage clipping, scroll-anchor suppression, and out-of-flow canvas.
+    self.assertIn(
+        'overflow:hidden;overflow:clip;overflow-anchor:none;', html_out
+    )
+    self.assertIn(
+        '.psyre-viz-canvas{position:absolute;left:0;top:0;', html_out
+    )
+    # Dimension-delta ResizeObserver guard and stuck-drag recovery.
+    self.assertIn('Math.abs(w - lastStageW) > 1', html_out)
+    self.assertIn('ev.pointerType === "mouse" && !(ev.buttons & 1)', html_out)
+    self.assertIn('window.addEventListener("blur"', html_out)
+    self.assertIn('stage.addEventListener("scroll"', html_out)
+
+  def test_backedges_start_from_output_side_of_nodes_and_boxes(self):
+    def feedback_prog():
+      x = Stream([0, 1, 2, 0], name='x')
+      s_loop: Stream
+      a_reg: Stream
+      b_reg: Stream
+      m_reg: Stream
+      s_loop = fby(0, lambda: s_loop, name='self_loop')
+      a_reg = fby(0, lambda: a_reg + 1, name='add_fby')
+      b_reg = fby(0, lambda: ifthenelse(x == 1, b_reg + a_reg, 0), name='ite_f')
+      m_reg = fby(
+          0, lambda: switch(x, {0: m_reg + 1, 1: a_reg}, default=0), name='sw_f'
+      )
+      return s_loop, a_reg, b_reg, m_reg
+
+    def box_feedback_prog():
+      @psyre_node('box_a')
+      def make_a():
+        return fby(0, lambda: out_b, name='a_reg')
+
+      @psyre_node('box_b')
+      def make_b(inp):
+        return inp + 1
+
+      out_a = make_a()
+      out_b = make_b(out_a)
+      return out_a, out_b
+
+    def assert_backedge_tails(svg: str, rankdir: str, min_edges: int) -> None:
+      root = ET.fromstring(svg)
+      node_bounds: dict[str, tuple[float, float, float, float]] = {}
+      for grp in root.iter(f'{_SVG_NS}g'):
+        if grp.get('class') != 'node':
+          continue
+        key = grp.get('data-psyre-key', '')
+        pts: list[tuple[float, float]] = []
+        for poly in grp.findall(f'.//{_SVG_NS}polygon'):
+          pts.extend(gui._parse_polygon_points(poly.get('points', '')))
+        for path_el in grp.findall(f'.//{_SVG_NS}path'):
+          pts.extend(gui._extract_path_coords(path_el.get('d', '')))
+        if pts and key:
+          node_bounds[key] = gui._points_bounds(pts)
+
+      checked = 0
+      for grp in root.iter(f'{_SVG_NS}g'):
+        if grp.get('class') != 'edge':
+          continue
+        path = grp.find(f'.//{_SVG_NS}path')
+        if path is None or path.get('stroke', '').lower() != '#7c3aed':
+          continue
+        src = grp.get('data-psyre-src', '')
+        self.assertIn(src, node_bounds)
+        pts = gui._extract_path_coords(path.get('d', ''))
+        poly = grp.find(f'.//{_SVG_NS}polygon')
+        self.assertIsNotNone(poly)
+        ppts = gui._parse_polygon_points(poly.get('points', ''))
+        ax = sum(px for px, _ in ppts) / len(ppts)
+        ay = sum(py for _, py in ppts) / len(ppts)
+        d0 = (pts[0][0] - ax) ** 2 + (pts[0][1] - ay) ** 2
+        d1 = (pts[-1][0] - ax) ** 2 + (pts[-1][1] - ay) ** 2
+        tail_x, tail_y = pts[-1] if d0 < d1 else pts[0]
+        _, _, x1, y1 = node_bounds[src]
+        if rankdir == 'LR':
+          self.assertAlmostEqual(
+              tail_x, x1, delta=4.5, msg=f'{grp.get("id")} src={src}'
+          )
+        else:
+          self.assertAlmostEqual(
+              tail_y, y1, delta=4.5, msg=f'{grp.get("id")} src={src}'
+          )
+        checked += 1
+      self.assertGreaterEqual(checked, min_edges)
+
+    for rankdir in ('LR', 'TB'):
+      with self.subTest(case='nodes', rankdir=rankdir):
+        g = build_graph(feedback_prog)
+        assert_backedge_tails(
+            visualize.render_svg(g, rankdir=rankdir), rankdir, min_edges=4
+        )
+      with self.subTest(case='collapsed_boxes', rankdir=rankdir):
+        g = build_graph(box_feedback_prog)
+        assert_backedge_tails(
+            visualize.render_svg(g, rankdir=rankdir, collapse_automata=True),
+            rankdir,
+            min_edges=1,
+        )
 
 
 if __name__ == '__main__':
