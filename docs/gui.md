@@ -46,6 +46,12 @@ pass:
      (`psyre-current-inner`, or `peripheries=2` `invtrapezium` in `TB`) for
      `current`.
    - `ifthenelse`: Symmetric diamond.
+   - `and_gate` / `or_gate` / `not_gate`: IEEE-style logic gates (`and-gate`
+     D-shape, `or-gate` concave-back shield with port lead-in stubs in `LR`,
+     and `not-gate` triangle with `psyre-not-bubble` output inversion circle)
+     retaining the `∧`, `∨`, and `¬` glyphs inside (supporting `LR` and `TB`),
+     with outgoing wire tails snapped directly onto the exact gate tip
+     (`(x1, cy)` in `LR`, `(cx, y1)` in `TB`).
    - `sigma`: Highlighted summation box (`Σ` for `prefix_sum`).
    - `fifo`: Open-ended 3-sided shift-register frame with 3 internal slot
      dividers (for `buffer`), with the node's display name (`psyre-fifo-label`)

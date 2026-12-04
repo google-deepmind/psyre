@@ -26,7 +26,6 @@ from psyre.common import (
     fby,
     ifthenelse,
     psyre_node,
-    reset,
 )
 from psyre.equations import psyre_equations
 from psyre.stream import Stream
@@ -43,6 +42,7 @@ try:
       Matrix,
       MatrixTuple,
       PEOutputs,
+      SoftwareControlOutputs,
       SoftwareFeedOutputs,
       StreamRow,
       SystemOutputs,
@@ -50,11 +50,13 @@ try:
       SystolicOutputs,
       delay_padded,
       deskew,
+      host_job_source,
+      host_verify,
       reference_matmul,
       skew,
       software_controller,
-      software_drain_and_verify,
-      software_job_source,
+      software_drain,
+      software_feed,
       workload_horizon,
   )
 except ModuleNotFoundError as _err:
@@ -79,6 +81,7 @@ __all__ = (
     'Matrix',
     'MatrixTuple',
     'PEOutputs',
+    'SoftwareControlOutputs',
     'SoftwareFeedOutputs',
     'StreamRow',
     'SystemOutputs',
@@ -86,11 +89,13 @@ __all__ = (
     'SystolicOutputs',
     'delay_padded',
     'deskew',
+    'host_job_source',
+    'host_verify',
     'reference_matmul',
     'skew',
     'software_controller',
-    'software_drain_and_verify',
-    'software_job_source',
+    'software_drain',
+    'software_feed',
     'systolic_array',
     'systolic_pe',
     'systolic_system',
@@ -105,17 +110,16 @@ def systolic_pe(
     *,
     mode: Stream | None = None,
     load_weights: Stream | None = None,
-    datapath_reset: Stream | None = None,
     wave_west: Stream | None = None,
     wave_north: Stream | None = None,
     ps_in: Stream | None = None,
     valid_in: Stream | None = None,
     is_top_row: bool = False,
+    is_right_col: bool = False,
 ) -> PEOutputs:
   """Instantiates one 4-register PE (`row_reg`, `col_reg`, `acc_reg`, `phase_reg`)."""
-  mode_s = Stream(SystolicMode.WEIGHT_STATIONARY) if mode is None else mode
+  mode_s = Stream(SystolicMode.WS) if mode is None else mode
   load_s = Stream(False) if load_weights is None else load_weights
-  dp_rst_s = Stream(False) if datapath_reset is None else datapath_reset
   ww_s = Stream(True) if wave_west is None else wave_west
   wn_s = Stream(True) if wave_north is None else wave_north
   with psyre_equations() as eq:
@@ -123,40 +127,37 @@ def systolic_pe(
     class _:
       """PE local phase counter and MAC datapath equations."""
 
-      is_ws = mode_s == SystolicMode.WEIGHT_STATIONARY
+      is_ws = mode_s == SystolicMode.WS
       wave_in = ww_s & wn_s
       ws_active = ifthenelse(load_s, False, wave_in)
 
-      with reset(dp_rst_s):
-        # pylint: disable-next=undefined-variable,used-before-assignment
-        phase_reg = fby(0, next_phase)  # pyrefly: ignore[unknown-name]
-        wave_out = phase_reg != 0
-        os_start_next = ifthenelse(wave_in, ARRAY_SIZE - 1, 0)
-        os_next = ifthenelse(wave_out, phase_reg - 1, os_start_next)
-        ws_next = ifthenelse(ws_active, 1, 0)
-        next_phase = ifthenelse(is_ws, ws_next, os_next)
+      # pylint: disable-next=undefined-variable,used-before-assignment
+      phase_reg = fby(0, next_phase)  # pyrefly: ignore[unknown-name]
+      wave_out = phase_reg != 0
+      os_start_next = ifthenelse(wave_in, ARRAY_SIZE - 1, 0)
+      os_next = ifthenelse(wave_out, phase_reg - 1, os_start_next)
+      ws_next = 0 if is_right_col else ifthenelse(ws_active, 1, 0)
+      next_phase = ifthenelse(is_ws, ws_next, os_next)
 
       pe_valid = ifthenelse(is_ws, ws_active, phase_reg == 1)
 
       # pylint: disable-next=undefined-variable,used-before-assignment
       acc_reg = fby(0.0, acc_curr)  # pyrefly: ignore[unknown-name]
-
-      with reset(dp_rst_s):
-        row_reg = fby(0.0, row_in)
-        prod = row_in * ifthenelse(is_ws, acc_reg, col_in)
-        os_base = ifthenelse(wave_out, acc_reg, 0.0)
-        base = ifthenelse(is_ws, 0.0 if is_top_row else col_in, os_base)
-        mac_out = base + prod
-        acc_curr = ifthenelse(
-            is_ws,
-            ifthenelse(load_s, col_in, acc_reg),
-            mac_out,
-            name='mode_acc_mux',
-        )
-        col_reg = fby(
-            0.0,
-            ifthenelse(is_ws, ifthenelse(load_s, col_in, mac_out), col_in),
-        )
+      row_reg = fby(0.0, row_in)
+      prod = row_in * ifthenelse(is_ws, acc_reg, col_in)
+      os_base = ifthenelse(wave_out, acc_reg, 0.0)
+      base = ifthenelse(is_ws, 0.0 if is_top_row else col_in, os_base)
+      mac_out = base + prod
+      acc_curr = ifthenelse(
+          is_ws,
+          ifthenelse(load_s, col_in, acc_reg),
+          mac_out,
+          name='mode_acc_mux',
+      )
+      col_reg = fby(
+          0.0,
+          ifthenelse(is_ws, ifthenelse(load_s, col_in, mac_out), col_in),
+      )
 
       ps_out = (
           mac_out
@@ -188,7 +189,6 @@ def systolic_array(
     *,
     mode: Stream | None = None,
     load_weights: Stream | None = None,
-    datapath_reset: Stream | None = None,
     valid_inputs: Sequence[Stream] | Stream | None = None,
     reset_stream: Stream | None = None,
 ) -> SystolicOutputs:
@@ -198,7 +198,6 @@ def systolic_array(
       col_inputs,
       mode=mode,
       load_weights=load_weights,
-      datapath_reset=datapath_reset,
       valid_inputs=valid_inputs,
       reset_stream=reset_stream,
       pe_fn=systolic_pe,

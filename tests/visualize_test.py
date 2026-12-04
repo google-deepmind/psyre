@@ -740,16 +740,29 @@ class VisualizeTest(absltest.TestCase):
     dot_src = visualize.build_pydot(g, collapse_automata=False).to_string()
     self.assertIn('splines=true', dot_src)
     self.assertIn('outputorder=edgesfirst', dot_src)
-    # Forward sources omit forced `:e` tail compass, and `dir="back"` edges
-    # use plain node endpoints without `:w`/`:e` hairpin compasses.
+    # Forward non-gate sources omit forced `:e` tail compass, and `dir="back"`
+    # edges use plain endpoints except logic-gate producers pinned to `:e`.
+    gate_keys = {f'n_{n.id}' for n in g.nodes if n.op == '__invert__'}
     edge_lines = [line.strip() for line in dot_src.splitlines() if '->' in line]
     for line in edge_lines:
       lhs = line.split('->', 1)[0].strip()
-      self.assertNotIn(':e', lhs, f'Unexpected forced :e tail compass: {line}')
+      if lhs.split(':', 1)[0] in gate_keys:
+        self.assertTrue(lhs.endswith(':e'), f'Expected :e on gate src: {line}')
+      else:
+        self.assertNotIn(
+            ':e', lhs, f'Unexpected forced :e tail compass: {line}'
+        )
       if 'dir="back"' in line:
         rhs = line.split('->', 1)[1].split('[', 1)[0].strip()
         self.assertNotIn(':', lhs, f'Expected plain dst on back-edge: {line}')
-        self.assertNotIn(':', rhs, f'Expected plain src on back-edge: {line}')
+        if rhs.split(':', 1)[0] in gate_keys:
+          self.assertTrue(
+              rhs.endswith(':e'), f'Expected :e on gate back-edge: {line}'
+          )
+        else:
+          self.assertNotIn(
+              ':', rhs, f'Expected plain src on back-edge: {line}'
+          )
       if 'xlabel="rst"' in line:
         self.assertIn('constraint=false', line)
         rhs = line.split('->', 1)[1].split('[', 1)[0].strip()
@@ -1366,6 +1379,7 @@ class VisualizeTest(absltest.TestCase):
         g, opts, title='Mesh4x4', height_px=480, dot_prog=None
     )
     self.assertTrue(bundle.views[bundle.initial_view_key].dot_src)
+    self.assertIn('pe_1_2', bundle.views)
     for k, view in bundle.views.items():
       if k != bundle.initial_view_key:
         self.assertEqual(view.dot_src, '')
@@ -1699,6 +1713,193 @@ class VisualizeTest(absltest.TestCase):
               has_reset = True
       self.assertCountEqual(sup_texts, expected_exps)
       self.assertTrue(has_reset)
+
+  def test_boolean_logic_gate_shapes_preserve_symbols(self):
+    def gate_prog():
+      a = Stream([True, False], name='a')
+      b = Stream([False, True], name='b')
+      and_ab = a & b
+      or_ab = a | b
+      not_a = ~a
+      # Multi-fanout diagonal exits plus a delayed feedback exit from NOT.
+      fb = fby(False, lambda: ~fb, name='fb')
+      return (
+          and_ab,
+          or_ab,
+          not_a,
+          a & True,
+          and_ab | or_ab,
+          not_a & or_ab,
+          fb,
+      )
+
+    def gate_tip_coords(
+        grp: ET.Element, kind: str, rankdir: str
+    ) -> tuple[float, float]:
+      if kind == 'not_gate':
+        bubble = next(
+            c
+            for c in grp.findall(f'.//{_SVG_NS}circle')
+            if c.get('class') == 'psyre-not-bubble'
+        )
+        bx = float(bubble.get('cx', '0'))
+        by = float(bubble.get('cy', '0'))
+        br = float(bubble.get('r', '0'))
+        return (bx + br, by) if rankdir == 'LR' else (bx, by + br)
+      path_el = next(
+          p
+          for p in grp.findall(f'.//{_SVG_NS}path')
+          if p.get('data-psyre-shape') in ('and-gate', 'or-gate')
+      )
+      d_str = path_el.get('d', '')
+      if kind == 'and_gate':
+        m = re.search(
+            r'A\s*(-?[\d.]+),(-?[\d.]+)\s+0\s+0\s+1\s+(-?[\d.]+),(-?[\d.]+)',
+            d_str,
+        )
+        assert m is not None
+        rx, ry, ex, ey = (float(v) for v in m.groups())
+        if rankdir == 'LR':
+          return (ex + rx, ey - ry)
+        return (ex + rx, ey + ry)
+      coords = [
+          (float(x), float(y))
+          for x, y in re.findall(r'(-?[\d.]+),(-?[\d.]+)', d_str)
+      ]
+      return (
+          max(coords, key=lambda pt: pt[0])
+          if rankdir == 'LR'
+          else max(coords, key=lambda pt: pt[1])
+      )
+
+    g = build_graph(gate_prog, optimize=False)
+    for rankdir in ('LR', 'TB'):
+      out_port = ':e' if rankdir == 'LR' else ':s'
+      dot_src = visualize.build_pydot(g, rankdir=rankdir).to_string()
+      for splines in ('spline', 'rounded'):
+        svg = visualize.render_svg(g, rankdir=rankdir, splines=splines)
+        root = ET.fromstring(svg)
+        expected = {
+            'and_gate': ('and-gate', '∧', 3),
+            'or_gate': ('or-gate', '∨', 2),
+            'not_gate': ('not-gate', '¬', 2),
+        }
+        tips_by_key: dict[str, tuple[float, float]] = {}
+        for kind, (shape, glyph, count) in expected.items():
+          groups = [
+              el
+              for el in root.iter(f'{_SVG_NS}g')
+              if el.get('data-psyre-kind') == kind
+          ]
+          self.assertLen(groups, count, f'{kind} in {rankdir}/{splines}')
+          for grp in groups:
+            paths = [
+                p
+                for p in grp.findall(f'.//{_SVG_NS}path')
+                if p.get('data-psyre-shape') == shape
+            ]
+            self.assertLen(paths, 1, f'{shape} path in {rankdir}/{splines}')
+            texts = [
+                ''.join(t.itertext()) for t in grp.findall(f'.//{_SVG_NS}text')
+            ]
+            self.assertIn(glyph, texts)
+            if kind == 'not_gate':
+              bubbles = [
+                  c
+                  for c in grp.findall(f'.//{_SVG_NS}circle')
+                  if c.get('class') == 'psyre-not-bubble'
+              ]
+              self.assertLen(bubbles, 1)
+            key = grp.get('data-psyre-key', '')
+            self.assertTrue(key)
+            tips_by_key[key] = gate_tip_coords(grp, kind, rankdir)
+
+        checked_edges = 0
+        for edge_g in root.iter(f'{_SVG_NS}g'):
+          if edge_g.get('class') != 'edge':
+            continue
+          src_key = edge_g.get('data-psyre-src', '')
+          if src_key not in tips_by_key:
+            continue
+          checked_edges += 1
+          tip_x, tip_y = tips_by_key[src_key]
+          path_el = edge_g.find(f'.//{_SVG_NS}path')
+          assert path_el is not None
+          coords = [
+              (float(x), float(y))
+              for x, y in re.findall(
+                  r'(-?[\d.]+),(-?[\d.]+)', path_el.get('d', '')
+              )
+          ]
+          poly_el = edge_g.find(f'.//{_SVG_NS}polygon')
+          assert poly_el is not None
+          arrow_pts = [
+              (float(x), float(y))
+              for x, y in re.findall(
+                  r'(-?[\d.]+),(-?[\d.]+)', poly_el.get('points', '')
+              )
+          ]
+          ax = sum(p[0] for p in arrow_pts) / len(arrow_pts)
+          ay = sum(p[1] for p in arrow_pts) / len(arrow_pts)
+          d0 = (coords[0][0] - ax) ** 2 + (coords[0][1] - ay) ** 2
+          d1 = (coords[-1][0] - ax) ** 2 + (coords[-1][1] - ay) ** 2
+          # Tail is the endpoint farthest from the arrowhead polygon.
+          tail_x, tail_y = coords[-1] if d0 < d1 else coords[0]
+          self.assertAlmostEqual(
+              tail_x, tip_x, delta=0.05, msg=f'{src_key} x {rankdir}/{splines}'
+          )
+          self.assertAlmostEqual(
+              tail_y, tip_y, delta=0.05, msg=f'{src_key} y {rankdir}/{splines}'
+          )
+        self.assertGreaterEqual(checked_edges, 9)
+        if splines == 'spline':
+          for line in dot_src.splitlines():
+            if '->' not in line:
+              continue
+            lhs, rest = line.split('->', 1)
+            rhs = rest.split('[', 1)[0].strip()
+            ep = rhs if 'dir="back"' in line else lhs.strip()
+            if ep.split(':', 1)[0] in tips_by_key:
+              self.assertTrue(
+                  ep.endswith(out_port), f'Expected {out_port} in: {line}'
+              )
+
+  def test_valid_expansion_states_singleton_leaves_capped_at_24(self):
+    valid_states = visualize._valid_expansion_states  # pylint: disable=protected-access
+
+    leaves_16 = [f'arr/pe_{i}' for i in range(16)]
+    states_16 = valid_states(['ctrl', 'arr', *leaves_16])
+    self.assertIn(frozenset(), states_16)
+    self.assertIn(frozenset({'ctrl'}), states_16)
+    self.assertIn(frozenset({'arr'}), states_16)
+    for leaf in leaves_16:
+      self.assertIn(frozenset({'arr', leaf}), states_16)
+    self.assertIn(frozenset({'arr', *leaves_16}), states_16)
+    self.assertIn(frozenset({'ctrl', 'arr', *leaves_16}), states_16)
+    self.assertNotIn(frozenset({'arr', 'arr/pe_0', 'arr/pe_1'}), states_16)
+
+    leaves_24 = [f'arr/pe_{i}' for i in range(24)]
+    states_24 = valid_states(['arr', *leaves_24])
+    self.assertEqual(
+        states_24,
+        [
+            frozenset(),
+            frozenset({'arr'}),
+            *(frozenset({'arr', leaf}) for leaf in leaves_24),
+            frozenset({'arr', *leaves_24}),
+        ],
+    )
+
+    leaves_25 = [f'big/pe_{i}' for i in range(25)]
+    states_25 = valid_states(['big', *leaves_25])
+    self.assertEqual(
+        states_25,
+        [
+            frozenset(),
+            frozenset({'big'}),
+            frozenset({'big', *leaves_25}),
+        ],
+    )
 
 
 if __name__ == '__main__':

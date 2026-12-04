@@ -117,18 +117,22 @@ class SystolicTest(absltest.TestCase):
         [[10.0 + j, 20.0 + j, 30.0 + j, 40.0 + j] for j in range(4)],
     )
 
-  def test_pe_phase_register_idle_return_and_datapath_reset(self):
+  def test_pe_phase_register_idle_return_and_reset(self):
     mod = self.MOD
 
     def program():
-      pe = mod.systolic_pe(
-          Stream([2.0, 4.0, 1.5, 2.0, 9.0, 3.0, 1.0, 2.0]),
-          Stream([3.0, 5.0, 2.0, 0.5, 9.0, 3.0, 2.0, 4.0]),
-          mode=Stream(mod.SystolicMode.OUTPUT_STATIONARY),
-          datapath_reset=Stream([t == 5 for t in range(8)]),
-          wave_west=Stream([t in (0, 1, 2, 3, 5) for t in range(8)]),
-          name='unit_pe',
-      )
+      row_in = Stream([2.0, 4.0, 1.5, 2.0, 9.0, 3.0, 1.0, 2.0])
+      col_in = Stream([3.0, 5.0, 2.0, 0.5, 9.0, 3.0, 2.0, 4.0])
+      mode = Stream(mod.SystolicMode.OS)
+      wave_west = Stream([t in (0, 1, 2, 3, 5) for t in range(8)])
+      with reset(Stream([t == 5 for t in range(8)])):
+        pe = mod.systolic_pe(
+            row_in,
+            col_in,
+            mode=mode,
+            wave_west=wave_west,
+            name='unit_pe',
+        )
       return pe.acc, pe.row_out, pe.col_out, pe.phase, pe.valid
 
     acc_tr, row_tr, col_tr, phase_tr, valid_tr = Scheduler.run(
@@ -155,7 +159,6 @@ class SystolicTest(absltest.TestCase):
     horizon = 4 + 4 + mod.DRAIN_CYCLES + 3
 
     def hw_only():
-      dp_rst = Stream([t in (0, 4) for t in range(horizon)])
       row_lanes = [
           Stream(
               [0.0] * 4
@@ -172,17 +175,15 @@ class SystolicTest(absltest.TestCase):
           for j in range(4)
       ]
       in_valid = Stream([4 <= t < 8 for t in range(horizon)])
-      with reset(dp_rst):
-        skewed_rows = mod.skew(row_lanes, prefix='row_skew')
-        skewed_valid = mod.skew(
-            [in_valid] * 4, pad=Stream(False), prefix='valid_skew'
-        )
+      skewed_rows = mod.skew(row_lanes, prefix='row_skew')
+      skewed_valid = mod.skew(
+          [in_valid] * 4, pad=Stream(False), prefix='valid_skew'
+      )
       hw = mod.systolic_array(
           skewed_rows,
           col_lanes,
-          mode=Stream(mod.SystolicMode.WEIGHT_STATIONARY),
+          mode=Stream(mod.SystolicMode.WS),
           load_weights=Stream([t < 4 for t in range(horizon)]),
-          datapath_reset=dp_rst,
           valid_inputs=skewed_valid,
       )
       return (
@@ -206,20 +207,19 @@ class SystolicTest(absltest.TestCase):
     mod = self.MOD
     g = build_graph(
         lambda: mod.systolic_system(
-            [mod.MatmulJob(mod.SystolicMode.OUTPUT_STATIONARY, _A0, _B0)]
+            [mod.MatmulJob(mod.SystolicMode.OS, _A0, _B0)]
         )
     )
     clocks = check_clocks(g)
     sys_out: systolic.SystemOutputs = g.output
 
     for pin in (
-        sys_out.sw.control.mode,
-        sys_out.sw.control.load_weights,
-        sys_out.sw.control.datapath_reset,
+        sys_out.ctrl.control.mode,
+        sys_out.ctrl.control.load_weights,
         sys_out.hw.output_valid,
-        *sys_out.sw.row_inputs,
-        *sys_out.sw.col_inputs,
-        *sys_out.sw.valid_inputs,
+        *sys_out.feed.row_inputs,
+        *sys_out.feed.col_inputs,
+        *sys_out.feed.valid_inputs,
         *sys_out.hw.col_outputs,
     ):
       self.assertEqual(clocks.stream_clock(pin), BASE_CLOCK)
@@ -232,7 +232,7 @@ class SystolicTest(absltest.TestCase):
     )
     mat_clk = clocks.stream_clock(sys_out.drain.actual_matrix)
     self.assertIn('matrix_ready', str(mat_clk))
-    self.assertEqual(clocks.stream_clock(sys_out.drain.verified), mat_clk)
+    self.assertEqual(clocks.stream_clock(sys_out.verified), mat_clk)
     hw_names = [
         n.name for n in g.nodes if n.name.startswith('systolic_array/')
     ]
@@ -245,12 +245,23 @@ class SystolicTest(absltest.TestCase):
     self.assertFalse(hasattr(systolic, '_orient_job'))
     self.assertFalse(hasattr(systolic, '_job_expected'))
     sw_ctrl_ops = {
-        n.op for n in g.nodes if n.name.startswith('sw_controller/')
+        n.op for n in g.nodes if n.name.startswith('software_controller/')
     }
     self.assertNotIn('static_stream', sw_ctrl_ops)
-    self.assertTrue(
-        any(n.name.startswith('sw_job_source/') for n in g.nodes)
-    )
+    self.assertNotIn('__getitem__', sw_ctrl_ops)
+    self.assertNotIn('current', sw_ctrl_ops)
+    for scope in (
+        'host_job_source/',
+        'software_controller/',
+        'software_feed/',
+        'systolic_array/',
+        'software_drain/',
+        'host_verify/',
+    ):
+      self.assertTrue(
+          any(n.name.startswith(scope) for n in g.nodes),
+          f'Missing @psyre_node scope {scope!r}',
+      )
     # Verify strict nearest-neighbor systolic topology: no nodes outside PEs,
     # data/wavefront inputs enter only row 0 / col 0, and outputs exit only
     # from the South edge (row 3).
@@ -261,14 +272,14 @@ class SystolicTest(absltest.TestCase):
     boundary_in_ids = {
         s.id
         for s in (
-            *sys_out.sw.row_inputs,
-            *sys_out.sw.col_inputs,
-            *sys_out.sw.valid_inputs,
+            *sys_out.feed.row_inputs,
+            *sys_out.feed.col_inputs,
+            *sys_out.feed.valid_inputs,
         )
     }
-    row_in_ids = {s.id for s in sys_out.sw.row_inputs}
-    col_in_ids = {s.id for s in sys_out.sw.col_inputs}
-    valid_in_ids = {s.id for s in sys_out.sw.valid_inputs}
+    row_in_ids = {s.id for s in sys_out.feed.row_inputs}
+    col_in_ids = {s.id for s in sys_out.feed.col_inputs}
+    valid_in_ids = {s.id for s in sys_out.feed.valid_inputs}
     for n in g.nodes:
       if not n.name.startswith('systolic_array/pe_'):
         continue
@@ -318,13 +329,13 @@ class SystolicTest(absltest.TestCase):
       with self.assertRaises(ValueError):
         build_graph(
             lambda m=bad: mod.systolic_system(
-                [mod.MatmulJob(mod.SystolicMode.WEIGHT_STATIONARY, m, m)]
+                [mod.MatmulJob(mod.SystolicMode.WS, m, m)]
             )
         )
 
   def test_weight_stationary_pipelined_products_and_weight_reload(self):
     mod = self.MOD
-    ws = mod.SystolicMode.WEIGHT_STATIONARY
+    ws = mod.SystolicMode.WS
     # Equal list copy of `_W0` verifies value-based zero-bubble weight reuse.
     w0_list = [list(row) for row in _W0]
     jobs = [
@@ -340,8 +351,8 @@ class SystolicTest(absltest.TestCase):
       s = mod.systolic_system(jobs)
       return (
           s.drain.actual_matrix,
-          s.drain.verified,
-          s.sw.control.load_weights,
+          s.verified,
+          s.ctrl.control.load_weights,
           s.hw.output_valid,
           s.drain.matrix_ready,
       )
@@ -361,7 +372,7 @@ class SystolicTest(absltest.TestCase):
 
   def test_output_stationary_pipelined_products(self):
     mod = self.MOD
-    os_mode = mod.SystolicMode.OUTPUT_STATIONARY
+    os_mode = mod.SystolicMode.OS
     jobs = [
         mod.MatmulJob(os_mode, _A0, _B0),
         mod.MatmulJob(os_mode, _A1, _B1),
@@ -373,7 +384,7 @@ class SystolicTest(absltest.TestCase):
     actual_tr, verified_tr = Scheduler.run(
         lambda: (
             (s := mod.systolic_system(jobs)).drain.actual_matrix,
-            s.drain.verified,
+            s.verified,
         ),
         horizon=horizon + 4,
     )
@@ -385,8 +396,8 @@ class SystolicTest(absltest.TestCase):
 
   def test_mode_switching_ws_os_ws_in_single_run(self):
     mod = self.MOD
-    ws = mod.SystolicMode.WEIGHT_STATIONARY
-    os_mode = mod.SystolicMode.OUTPUT_STATIONARY
+    ws = mod.SystolicMode.WS
+    os_mode = mod.SystolicMode.OS
     # Returning to WS with `_W0` after OS reloads weights automatically, while
     # the consecutive WS job with `_W0` pipelines with zero bubbles.
     jobs = [
@@ -398,8 +409,8 @@ class SystolicTest(absltest.TestCase):
     actual_tr, verified_tr, mode_tr = Scheduler.run(
         lambda: (
             (s := mod.systolic_system(jobs)).drain.actual_matrix,
-            s.drain.verified,
-            s.sw.control.mode,
+            s.verified,
+            s.ctrl.control.mode,
         ),
         horizon=mod.workload_horizon(jobs),
     )
@@ -412,7 +423,7 @@ class SystolicTest(absltest.TestCase):
 
   def test_global_single_cycle_reset_aborts_and_restarts_cleanly(self):
     mod = self.MOD
-    jobs = [mod.MatmulJob(mod.SystolicMode.WEIGHT_STATIONARY, _A0, _W0)]
+    jobs = [mod.MatmulJob(mod.SystolicMode.WS, _A0, _W0)]
     abort_ticks = 6
 
     def program():
@@ -421,32 +432,39 @@ class SystolicTest(absltest.TestCase):
       restarted = fby(False, lambda: restarted | rst)
       clean = restarted | rst
       with reset(rst):
-        sw = mod.software_controller(lambda: source.fetched_job)
-        source = mod.software_job_source(jobs, sw.fetch_job)
+        source = mod.host_job_source(jobs, lambda: ctrl.fetch_job)
+        feed = mod.software_feed(
+            source.fetched_job,
+            lambda: ctrl.fetch_job,
+            lambda: ctrl.control.mode,
+            lambda: ctrl.control.load_weights,
+            lambda: ctrl.input_valid,
+        )
+        ctrl = mod.software_controller(feed.fetched_mode, feed.same_rhs)
         hw = mod.systolic_array(
             tuple(
-                ifthenelse(clean, sw.row_inputs[i], Stream(99.0))
+                ifthenelse(clean, feed.row_inputs[i], Stream(99.0))
                 for i in range(4)
             ),
             tuple(
-                ifthenelse(clean, sw.col_inputs[j], Stream(77.0))
+                ifthenelse(clean, feed.col_inputs[j], Stream(77.0))
                 for j in range(4)
             ),
-            mode=sw.control.mode,
-            load_weights=sw.control.load_weights,
-            datapath_reset=sw.control.datapath_reset,
-            valid_inputs=sw.valid_inputs,
+            mode=ctrl.control.mode,
+            load_weights=ctrl.control.load_weights,
+            valid_inputs=feed.valid_inputs,
         )
-        drain = mod.software_drain_and_verify(
-            hw.col_outputs,
-            hw.output_valid,
+        drain = mod.software_drain(hw.col_outputs, hw.output_valid)
+        verified = mod.host_verify(
+            drain.actual_matrix,
+            drain.matrix_ready,
             source.expected_matrix,
             source.job_launch,
         )
       return (
           drain.actual_matrix,
-          drain.verified,
-          sw.control.load_weights,
+          verified,
+          ctrl.control.load_weights,
           hw.output_valid,
       )
 
@@ -465,14 +483,14 @@ class SystolicTest(absltest.TestCase):
   def test_kahn_semantics_matches_sync_results(self):
     mod = self.MOD
     jobs = (
-        mod.MatmulJob(mod.SystolicMode.WEIGHT_STATIONARY, _A0, _W0),
-        mod.MatmulJob(mod.SystolicMode.OUTPUT_STATIONARY, _A1, _W1),
+        mod.MatmulJob(mod.SystolicMode.WS, _A0, _W0),
+        mod.MatmulJob(mod.SystolicMode.OS, _A1, _W1),
     )
     horizon = mod.workload_horizon(jobs)
 
     def prog():
       sys_out = mod.systolic_system(jobs)
-      return sys_out.drain.actual_matrix, sys_out.drain.verified
+      return sys_out.drain.actual_matrix, sys_out.verified
 
     sync_act, sync_ver = Scheduler.run(
         prog, horizon=horizon, semantics=Semantics.SYNC

@@ -85,11 +85,13 @@ hierarchy expansion states so users can expand and collapse automata/subgraphs
 without a live Python kernel:
 
 - **Combinatorial pruning**: For each hierarchy node, sibling combinations take
-  a Cartesian product only while the total product is `<= 8`. Parents with more
-  than 4 leaf children group those leaves into a single toggle, and larger
-  branching factors fall back to a linear union (`empty`, individual child
-  states, and `all direct children`). Both fully collapsed (`""`) and fully
-  expanded states are always included.
+  a Cartesian product only while the total product is `<= 8`. Parents with `5`
+  to `24` leaf children pre-render collapsed, single-leaf (`{c}`), and
+  all-leaves states so clicking one leaf (e.g. a single systolic PE) expands
+  only that block; parents with more than `24` leaf children group those leaves
+  into a single all-or-nothing toggle. Larger branching factors fall back to a
+  linear union (`empty`, individual child states, and `all direct children`).
+  Both fully collapsed (`""`) and fully expanded states are always included.
 - **Ancestor closure**: In `visualize_graph` / `render_html`, explicitly
   requested `expanded_automata` prefixes are automatically ancestor-closed and
   guaranteed to be included in the rendered view set. In direct single-view
@@ -115,9 +117,10 @@ without a live Python kernel:
   right-hand side of their label (and `n=k` to tooltips). Primitive
   operators emit `gui.NodeShapeSpec` metadata for custom SVG shapes (`fby`/
   `pre`, `post`, `when`, `whennot`, `merge`/`switch`, double-bordered `current`,
-  `ifthenelse`, `prefix_sum`, `buffer`, `counter`, boxless inline
-  `static_stream`, and single-bordered white `static_stream_node` with upper-
-  right `u(v)ω`). Aggregate hierarchies use light pink (`STYLE_AGGREGATE` /
+  `ifthenelse`, `prefix_sum`, `buffer`, `counter`, IEEE logic gates for
+  `__and__` (`and_gate`), `__or__` (`or_gate`), and `__invert__` (`not_gate`)
+  retaining `∧`/`∨`/`¬` inside, boxless inline `static_stream`, and
+  single-bordered white `static_stream_node` with upper-right `u(v)ω`). Aggregate hierarchies use light pink (`STYLE_AGGREGATE` /
   `STYLE_AGGREGATE_CLUSTER`). Primitive identity is checked via
   `node.is_primitive(...)` rather than `node.op` string comparison so user
   functions sharing built-in names are not misstyled.
@@ -169,10 +172,12 @@ chord-aligned routing and tracks a constrained-edge DAG during emission:
   (`when`/`merge` trapezoids, `fby`/`post` squares), and omits Graphviz's
   `newrank="true"` attribute to avoid `dot` `init_rank` failures on deeply
   nested automaton/subclock cluster trees.
-- **Chord-aligned outgoing edges**: Producer endpoints omit forced `:e`/`:s`
-  tail compass points so Graphviz clips each wire naturally along the chord
-  direction while keeping left-side input ports (`:w` / `:in{idx}:w`) and top
-  selector ports (`:n` in LR, `:w` in TB) on forward consumers.
+- **Chord-aligned outgoing edges**: Non-gate producer endpoints omit forced
+  `:e`/`:s` tail compass points so Graphviz clips each wire naturally along the
+  chord direction while keeping left-side input ports (`:w` / `:in{idx}:w`) and
+  top selector ports (`:n` in LR, `:w` in TB) on forward consumers. IEEE logic
+  gates (`and_gate`, `or_gate`, `not_gate`) pin outgoing tails to `:e` (`LR`)
+  or `:s` (`TB`) so wires exit directly from the gate tip.
 - Each visible `fby`/`pre` node designates its lowest-ID forward same-cluster
   consumer as its primary immediate successor (`weight=10`, always kept direct).
 - Direct delayed feedback edges (`fby` port `>= 1` and `pre`, excluding

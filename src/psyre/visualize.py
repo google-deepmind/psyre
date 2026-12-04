@@ -64,6 +64,7 @@ _COUNTER_PORT_LABELS: Mapping[int, str] = {
 }
 _NET_REF_THRESHOLD = 80
 _BROADCAST_FANOUT_THRESHOLD = 8
+_MAX_SINGLETON_LEAVES = 24
 _FONT = '"Helvetica"'
 _SLUG_RE = re.compile(r'[^A-Za-z0-9_]+')
 _GRID_NAME_RE = re.compile(r'^(?P<stem>.+)_(?P<row>\d+)_(?P<col>\d+)$')
@@ -99,6 +100,14 @@ _DUNDER_OP_GLYPHS: Mapping[str, str] = {
     '__ge__': '≥',
 }
 _DUNDER_GLYPH_SET = frozenset(_DUNDER_OP_GLYPHS.values())
+_LOGIC_GATE_OPS: Mapping[str, gui.NodeKind] = {
+    '__and__': 'and_gate',
+    '__rand__': 'and_gate',
+    '__or__': 'or_gate',
+    '__ror__': 'or_gate',
+    '__invert__': 'not_gate',
+}
+_LOGIC_GATE_KINDS = frozenset(_LOGIC_GATE_OPS.values())
 
 _DEFAULT_NODE_LOCAL_NAMES = frozenset({
     'case',
@@ -749,6 +758,24 @@ def _make_op_node_attrs(
       set_wh = True
     else:
       min_w_in, min_h_in = 0.62, max(0.42, min_left_h)
+  elif (
+      gate_kind := _LOGIC_GATE_OPS.get(node.op)
+  ) is not None and common.is_step_of(
+      stream_lib.Stream, node.op, node.step_func
+  ):
+    kind = gate_kind
+    is_glyph = disp_name in _DUNDER_GLYPH_SET
+    if is_glyph:
+      attrs['fontsize'] = '13'
+    attrs['margin'] = _quote_dot('0.10,0.06')
+    if kind == 'not_gate':
+      min_w_in, min_h_in, pad_pt = 0.56, max(0.38, min_left_h), 5
+    else:
+      min_w_in, min_h_in, pad_pt = 0.58, max(0.42, min_left_h), 6
+    if not is_glyph:
+      _, max_len = _label_line_metrics(display_label)
+      min_w_in = max(min_w_in, 0.10 * max_len + 0.34)
+    set_wh = True
   elif disp_name in _DUNDER_GLYPH_SET:
     attrs['style'] = _quote_dot('rounded,filled')
     attrs['fontsize'] = '13'
@@ -832,7 +859,10 @@ def _valid_expansion_states(
     branches = [c for c in direct if children.get(c)]
     if len(leaves) > 4:
       child_lists = [subtree_states(c) for c in branches]
-      child_lists.append([frozenset(), frozenset(leaves)])
+      leaf_opts = [frozenset(), frozenset(leaves)]
+      if len(leaves) <= _MAX_SINGLETON_LEAVES:
+        leaf_opts[1:1] = (frozenset({c}) for c in leaves)
+      child_lists.append(leaf_opts)
     else:
       child_lists = [subtree_states(c) for c in direct]
     if math.prod(max(1, len(opts)) for opts in child_lists) <= 8:
@@ -1183,6 +1213,7 @@ class _DotBuilder:
     self.opts = opts
     self.use_pydot = use_pydot
     self.in_port = 'w' if opts.rankdir == 'LR' else 'n'
+    self.out_port = 'e' if opts.rankdir == 'LR' else 's'
     self.sel_port = 'n' if opts.rankdir == 'LR' else 'w'
 
     if opts.expanded_automata is not None:
@@ -1664,8 +1695,13 @@ class _DotBuilder:
     if stub_node:
       self.static_edge_to_node[e_dom] = f'psyre_{stub_node}'
       src_ep, constraint = dst_ep, 'false'
-    elif is_inline:
-      self.static_edge_to_node[e_dom] = f'psyre_{src_ep}'
+    else:
+      base_src = src_ep.split(':', 1)[0]
+      src_spec = self.shape_specs.get(f'psyre_{base_src}')
+      if src_spec is not None and src_spec.kind in _LOGIC_GATE_KINDS:
+        src_ep = f'{base_src}:{self.out_port}'
+      if is_inline:
+        self.static_edge_to_node[e_dom] = f'psyre_{src_ep}'
     attrs: dict[str, Any] = {
         'id': _quote_dot(e_dom),
         'color': _quote_dot(color),

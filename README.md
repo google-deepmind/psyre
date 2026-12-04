@@ -84,10 +84,12 @@ in [docs/README.md](docs/README.md).
   inspection, and interactive SVG visualization.
 - **Examples** (`examples/src/`):
   - *Systolic Array*: Decoupled hardware/software 4x4 weight- and
-    output-stationary tiled matrix multiplication in pure Psyre: a scalar
-    hardware array (`systolic_pe`, `systolic_array`) synchronized through static
-    subclocks with a software host controller (`fby`-based skew/deskew), matrix
-    drain, and bounded-`buffer` in-graph verifier.
+    output-stationary (`WS` / `OS`) tiled matrix multiplication in pure Psyre: a
+    scalar hardware array (`systolic_pe`, `systolic_array`) synchronized through
+    static subclocks with software array control (`software_controller`,
+    `software_feed`, and `software_drain` with `fby`-based skew/deskew) and
+    separate host boilerplate (`host_job_source`, bounded-`buffer`
+    `host_verify`).
   - *Sparsely-Gated Mixture of Experts*: Dynamic subclock dispatch of sparse
     top-2 experts—the fixed-gate Fig. 12 demo and a trainable chained
     configuration whose 3 experts each run a single self-referential `fby` RNN

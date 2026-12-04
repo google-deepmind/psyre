@@ -60,6 +60,9 @@ NodeKind = Literal[
     'sigma',
     'fifo',
     'counter',
+    'and_gate',
+    'or_gate',
+    'not_gate',
     'static_stream',
     'static_stream_node',
     'other',
@@ -104,6 +107,11 @@ _TRAP_SHAPES = {
     'merge': 'mux-trapezoid',
     'when': 'selector-trapezoid',
     'whennot': 'selector-trapezoid',
+}
+_LOGIC_GATE_SHAPES = {
+    'and_gate': 'and-gate',
+    'or_gate': 'or-gate',
+    'not_gate': 'not-gate',
 }
 
 _NUM = r'-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?'
@@ -994,10 +1002,129 @@ def _shift_texts_right(
     text_el.set('x', f'{label_cx:.2f}')
 
 
+def _build_logic_gate(
+    kind: NodeKind,
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+    rankdir: RankDir,
+    *,
+    fill: str,
+    stroke: str,
+    stroke_width: str,
+) -> tuple[ET.Element, list[ET.Element], float | None, float]:
+  """Builds an IEEE AND/OR/NOT gate `<path>`, extra marks, and label offsets."""
+  cx, cy = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+  w, h = x1 - x0, y1 - y0
+  extra: list[ET.Element] = []
+  text_x: float | None = None
+  text_dy = 0.0
+  if kind == 'and_gate':
+    if rankdir == 'LR':
+      rx, ry = min(0.5 * h, 0.55 * w), 0.5 * h
+      ax = x1 - rx
+      d = (
+          f'M {x0:.2f},{y0:.2f} L {ax:.2f},{y0:.2f} '
+          f'A {rx:.2f},{ry:.2f} 0 0 1 {ax:.2f},{y1:.2f} '
+          f'L {x0:.2f},{y1:.2f} Z'
+      )
+      text_x = x0 + 0.44 * w
+    else:
+      rx, ry = 0.5 * w, min(0.5 * w, 0.55 * h)
+      ay = y1 - ry
+      d = (
+          f'M {x0:.2f},{y0:.2f} L {x1:.2f},{y0:.2f} L {x1:.2f},{ay:.2f} '
+          f'A {rx:.2f},{ry:.2f} 0 0 1 {x0:.2f},{ay:.2f} Z'
+      )
+      text_dy = -0.06 * h
+  elif kind == 'or_gate':
+    if rankdir == 'LR':
+      curve = min(0.22 * w, 0.28 * h)
+      d = (
+          f'M {x0:.2f},{y0:.2f} L {x0 + 0.28 * w:.2f},{y0:.2f} '
+          f'C {x0 + 0.66 * w:.2f},{y0:.2f} '
+          f'{x0 + 0.88 * w:.2f},{y0 + 0.22 * h:.2f} {x1:.2f},{cy:.2f} '
+          f'C {x0 + 0.88 * w:.2f},{y1 - 0.22 * h:.2f} '
+          f'{x0 + 0.66 * w:.2f},{y1:.2f} {x0 + 0.28 * w:.2f},{y1:.2f} '
+          f'L {x0:.2f},{y1:.2f} '
+          f'Q {x0 + curve:.2f},{cy:.2f} {x0:.2f},{y0:.2f} Z'
+      )
+      stub_x = x0 + 0.375 * curve
+      for frac in (0.25, 0.75):
+        py = y0 + frac * h
+        extra.append(
+            _svg_el(
+                'line',
+                {
+                    'class': 'psyre-or-lead',
+                    'x1': f'{x0:.2f}',
+                    'y1': f'{py:.2f}',
+                    'x2': f'{stub_x:.2f}',
+                    'y2': f'{py:.2f}',
+                    'stroke': stroke,
+                    'stroke-width': stroke_width,
+                },
+            )
+        )
+      text_x = x0 + 0.48 * w
+    else:
+      curve = min(0.22 * h, 0.28 * w)
+      d = (
+          f'M {x0:.2f},{y0:.2f} L {x0:.2f},{y0 + 0.28 * h:.2f} '
+          f'C {x0:.2f},{y0 + 0.66 * h:.2f} '
+          f'{x0 + 0.22 * w:.2f},{y0 + 0.88 * h:.2f} {cx:.2f},{y1:.2f} '
+          f'C {x1 - 0.22 * w:.2f},{y0 + 0.88 * h:.2f} '
+          f'{x1:.2f},{y0 + 0.66 * h:.2f} {x1:.2f},{y0 + 0.28 * h:.2f} '
+          f'L {x1:.2f},{y0:.2f} '
+          f'Q {cx:.2f},{y0 + curve:.2f} {x0:.2f},{y0:.2f} Z'
+      )
+      text_dy = -0.04 * h
+  else:  # not_gate
+    if rankdir == 'LR':
+      br = min(3.4, 0.14 * h, 0.12 * w)
+      tip_x = x1 - 2.0 * br
+      d = f'M {x0:.2f},{y0:.2f} L {tip_x:.2f},{cy:.2f} L {x0:.2f},{y1:.2f} Z'
+      bx, by = x1 - br, cy
+      text_x = x0 + 0.35 * (tip_x - x0)
+    else:
+      br = min(3.4, 0.14 * w, 0.12 * h)
+      tip_y = y1 - 2.0 * br
+      d = f'M {x0:.2f},{y0:.2f} L {x1:.2f},{y0:.2f} L {cx:.2f},{tip_y:.2f} Z'
+      bx, by = cx, y1 - br
+      text_dy = -0.14 * h
+    extra.append(
+        _svg_el(
+            'circle',
+            {
+                'class': 'psyre-not-bubble',
+                'cx': f'{bx:.2f}',
+                'cy': f'{by:.2f}',
+                'r': f'{br:.2f}',
+                'fill': '#FFFFFF',
+                'stroke': stroke,
+                'stroke-width': '1.5',
+            },
+        )
+    )
+  path_el = _svg_el(
+      'path',
+      {
+          'data-psyre-shape': _LOGIC_GATE_SHAPES[kind],
+          'd': d,
+          'fill': fill,
+          'stroke': stroke,
+          'stroke-width': stroke_width,
+          'stroke-linejoin': 'round',
+      },
+  )
+  return path_el, extra, text_x, text_dy
+
+
 def _apply_custom_glyph(
     group: ET.Element, spec: NodeShapeSpec, rankdir: RankDir
-) -> None:
-  """Transforms a Graphviz SVG `<g class="node">` into its schematic glyph."""
+) -> tuple[float, float] | None:
+  """Rewrites `<g class="node">` into its glyph, returning logic-gate tip."""
   if spec.kind == 'static_stream':
     for parent in group.iter():
       for child in list(parent):
@@ -1005,7 +1132,7 @@ def _apply_custom_glyph(
           parent.remove(child)
         elif child.tag == _TAG_TEXT:
           _format_static_stream_text(child)
-    return
+    return None
 
   has_pins = any(spec.port_labels)
   found = (
@@ -1014,11 +1141,11 @@ def _apply_custom_glyph(
       else _find_first_polygon(group)
   )
   if found is None:
-    return
+    return None
   poly_parent, poly_index, poly = found
   orig_pts = _parse_polygon_points(poly.get('points', ''))
   if not orig_pts:
-    return
+    return None
   x0, y0, x1, y1 = _points_bounds(orig_pts)
   cx, cy = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
   width, height = x1 - x0, y1 - y0
@@ -1188,6 +1315,26 @@ def _apply_custom_glyph(
         'points', _format_pts(((cx, y0), (x1, cy), (cx, y1), (x0, cy)))
     )
     poly.set('data-psyre-shape', 'ifthenelse-diamond')
+  elif spec.kind in _LOGIC_GATE_SHAPES:
+    gate_path, elems, text_x, text_dy = _build_logic_gate(
+        spec.kind,
+        x0,
+        y0,
+        x1,
+        y1,
+        rankdir,
+        fill=poly.get('fill') or STYLE_COMB[0],
+        stroke=poly.get('stroke') or spec.border_color,
+        stroke_width=poly.get('stroke-width') or '1.6',
+    )
+    poly_parent[poly_index] = gate_path
+    for text_el in group.findall(f'.//{_TAG_TEXT}'):
+      if text_x is not None:
+        text_el.set('text-anchor', 'middle')
+        text_el.set('x', f'{text_x:.2f}')
+      if text_dy:
+        old_y = float(text_el.get('y', f'{cy:.2f}'))
+        text_el.set('y', f'{old_y + text_dy:.2f}')
   elif spec.kind == 'sigma':
     poly.set('data-psyre-shape', 'sigma-box')
     if has_pins:
@@ -1275,6 +1422,9 @@ def _apply_custom_glyph(
 
   if elems:
     poly_parent[poly_index + 1 : poly_index + 1] = elems
+  if spec.kind in _LOGIC_GATE_SHAPES:
+    return (x1, cy) if rankdir == 'LR' else (cx, y1)
+  return None
 
 
 def _is_collinear_ctrl(
@@ -1729,6 +1879,40 @@ def _unwrap_svg_anchors(root: ET.Element) -> None:
         idx += 1
 
 
+def _snap_edge_tail_to_tip(
+    path_el: ET.Element,
+    tip_x: float,
+    tip_y: float,
+    *,
+    reversed_in_dot: bool,
+) -> None:
+  """Snaps an outgoing edge `<path>` tail endpoint onto `(tip_x, tip_y)`."""
+  d_attr = path_el.get('d', '')
+  if not d_attr:
+    return
+  if reversed_in_dot:
+    matches = list(_PATH_COORD_RE.finditer(d_attr))
+    if not matches:
+      return
+    match = matches[-1]
+  else:
+    match = _PATH_COORD_RE.search(d_attr)
+    if match is None:
+      return
+  px, py = float(match.group(1)), float(match.group(2))
+  tip_str = f'{tip_x:.2f},{tip_y:.2f}'
+  if math.hypot(px - tip_x, py - tip_y) <= 4.0:
+    new_d = f'{d_attr[:match.start()]}{tip_str}{d_attr[match.end():]}'
+  elif reversed_in_dot:
+    new_d = f'{d_attr} L{tip_str}'
+  else:
+    new_d = (
+        f'{d_attr[:match.start()]}{tip_str} L{px:.2f},{py:.2f}'
+        f'{d_attr[match.end():]}'
+    )
+  path_el.set('d', new_d)
+
+
 def render_view_svg(view: SchematicView) -> str:
   """Post-processes a `SchematicView` into custom schematic SVG markup."""
   root = ET.fromstring(view.raw_svg)
@@ -1738,6 +1922,8 @@ def render_view_svg(view: SchematicView) -> str:
   group_by_id: dict[str, ET.Element] = {}
   node_by_key: dict[str, ET.Element] = {}
   cluster_shapes: list[tuple[ET.Element, list[float]]] = []
+  gate_tips: dict[str, tuple[float, float]] = {}
+  edge_groups: list[tuple[str, ET.Element]] = []
   attr_maps = (
       ('data-psyre-fsm-box', view.fsm_box_by_dom_id),
       ('data-psyre-fsm-cluster', view.fsm_cluster_by_dom_id),
@@ -1778,6 +1964,8 @@ def render_view_svg(view: SchematicView) -> str:
         group.set('data-psyre-dst', dst_raw.split(':', 1)[0].strip())
         if ':' in dst_raw:
           group.set('data-psyre-dst-port', dst_raw.split(':', 1)[1].strip())
+      if dom_id not in view.static_edge_to_node:
+        edge_groups.append((dom_id, group))
       if view.round_edge_corners and dom_id not in view.static_edge_to_node:
         edge_path = group.find(_TAG_PATH)
         if edge_path is None:
@@ -1793,10 +1981,26 @@ def render_view_svg(view: SchematicView) -> str:
         title_el.text = info
     if (spec := view.shape_specs.get(dom_id)) is not None:
       group.set('data-psyre-kind', spec.kind)
-      _apply_custom_glyph(group, spec, view.rankdir)
+      tip = _apply_custom_glyph(group, spec, view.rankdir)
+      if tip is not None and (g_key := group.get('data-psyre-key')):
+        gate_tips[g_key] = tip
     elif group_cls == 'node' and dom_id in view.net_by_dom_id:
       for text_el in group.findall(f'.//{_TAG_TEXT}'):
         _format_static_stream_text(text_el)
+  if gate_tips:
+    for e_dom_id, edge_g in edge_groups:
+      if (tip := gate_tips.get(edge_g.get('data-psyre-src', ''))) is None:
+        continue
+      edge_path = edge_g.find(_TAG_PATH)
+      if edge_path is None:
+        edge_path = edge_g.find(f'.//{_TAG_PATH}')
+      if edge_path is not None:
+        _snap_edge_tail_to_tip(
+            edge_path,
+            tip[0],
+            tip[1],
+            reversed_in_dot=e_dom_id in view.reversed_edge_ids,
+        )
   graph_g = root.find(_TAG_G)
   if collect_static:
     _shorten_static_stream_edges(
