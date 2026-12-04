@@ -40,6 +40,7 @@ from psyre.builder import build_graph
 from psyre.clock import check_clocks
 from psyre.common import (
     Absent,
+    Bottom,
     Semantics,
     fby,
     ifthenelse,
@@ -389,6 +390,20 @@ class PsyreJaxJitTest(absltest.TestCase):
         Scheduler.run_graph(g_sub, horizon=4)[0],
         4,
     )
+
+    def base_static_post_prog():
+      u = pjax.jnp.sin(Stream([jnp.array(1.0, jnp.float32)]))
+      p = post(Stream([1.0, 2.0, 3.0, 4.0]), 2)
+      return u, pjax.jnp.add(u, p)
+
+    g_base = build_graph(base_static_post_prog, semantics=Semantics.SYNC)
+    u_base_got, s_base_got = Scheduler.run_graph(
+        pjax.jit_graph(g_base), horizon=4
+    )
+    u_base_ref, s_base_ref = Scheduler.run_graph(g_base, horizon=4)
+    assert_close(u_base_got, u_base_ref, 4)
+    assert_close(s_base_got, s_base_ref, 2)
+    self.assertEqual(s_base_got[2:], [Bottom, Bottom])
 
     # 3. Host scalar `Stream` ops (1-hop and multi-hop) feeding `match()`,
     #    `when()`, `is_()`, or `__getitem__` index stay Python scalars, and

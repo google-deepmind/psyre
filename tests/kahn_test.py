@@ -453,10 +453,40 @@ class KahnTest(absltest.TestCase):
     p, p_pre, pn, pn_pre = Scheduler.run(
         inner, horizon=4, semantics=Semantics.KAHN
     )
-    self.assertEqual(p, [20, 30, 40, 40])
+    self.assertEqual(p, [20, 30, 40])
     self.assertEqual(p_pre, [10, 20, 30])
-    self.assertEqual(pn, [30, 40, 40, 40])
+    self.assertEqual(pn, [30, 40])
     self.assertEqual(pn_pre, [10, 20])
+
+    # Zero-token `post` (`n >= horizon`) propagates clean EOF transitively to
+    # base-clock, un-reset downstream consumers without false deadlock, while
+    # `when(False, counter()) + 1` still reports deadlock.
+    chain_out, fby_out = Scheduler.run(
+        lambda: (
+            (post(Stream([10, 20, 30, 40]), 4) + 1) * 2,
+            fby(0, post(Stream([10, 20]), 4)),
+        ),
+        horizon=4,
+        semantics=Semantics.KAHN,
+    )
+    self.assertFalse(Scheduler.deadlocked)
+    self.assertEqual(chain_out, [])
+    self.assertEqual(fby_out, [0])
+
+    fby_h1 = Scheduler.run(
+        lambda: fby(0, post(Stream([10, 20]), 1)),
+        horizon=1,
+        semantics=Semantics.KAHN,
+    )
+    self.assertFalse(Scheduler.deadlocked)
+    self.assertEqual(fby_h1, [0])
+
+    Scheduler.run(
+        lambda: when(False, counter()) + 1,
+        horizon=4,
+        semantics=Semantics.KAHN,
+    )
+    self.assertTrue(Scheduler.deadlocked)
 
   def test_morph(self):
     def inner():
@@ -551,7 +581,7 @@ class KahnTest(absltest.TestCase):
     self.assertEqual(res['scan'], [10, 30, 30, 70, 120])
     self.assertEqual(res['scan_max'], [3, 5, 1, 4, 4])
     self.assertEqual(res['fby'], [100, 1, 300, 3, 4])
-    self.assertEqual(res['post'], [20, 30, 40, 50, 50])
+    self.assertEqual(res['post'], [20, 30, 40, 50])
     self.assertEqual(res['morph'], [100, 2, 300, 4, 5])
     self.assertEqual(res['when_fby'], [100, 300, 4])
 
@@ -1219,11 +1249,32 @@ class KahnTest(absltest.TestCase):
     self.assertEqual(c2_tr, [12, 13, 14])
     self.assertEqual(c3_tr, [13, 14, 15])
 
+    # Zero-token `post` (`lookahead == horizon`) is clean horizon EOF, not a
+    # deadlock, so sibling non-`post` consumers cleanly unwind too.
     ep, ec1, ec2, ec3 = Scheduler.run(
         shared_post_and_comb, 4, horizon=4, semantics=Semantics.KAHN
     )
-    self.assertTrue(Scheduler.deadlocked)
+    self.assertFalse(Scheduler.deadlocked)
     self.assertEqual((ep, ec1, ec2, ec3), ([], [], [], []))
+
+    # On a genuinely starved 0-token `when(False, ...)` stream, cancelling the
+    # `post()` waiter must not cancel sibling non-`post` waiters or hide
+    # deadlock detection.
+    def shared_starved_and_comb():
+      p = when(False, counter(start=10))
+      c1 = post(p)
+      c2 = p + 1
+      c3 = c2 + 1
+      return p, c1, c2, c3
+
+    sp, sc1, sc2, sc3 = Scheduler.run(
+        shared_starved_and_comb,
+        horizon=4,
+        semantics=Semantics.KAHN,
+        clock_calculus=False,
+    )
+    self.assertTrue(Scheduler.deadlocked)
+    self.assertEqual((sp, sc1, sc2, sc3), ([], [], [], []))
 
     def shared_when_arm_and_outer_consumer():
       sel = Stream([True, False, False, False])

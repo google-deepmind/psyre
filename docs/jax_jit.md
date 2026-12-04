@@ -61,10 +61,10 @@ traces = Scheduler.run_graph(fused, horizon=2)
   scalars rather than promoting to unhashable 0-D `jax.Array`s.
 - **Convexity-preserving contraction & `post` EOF-cone partitioning**: Builds
   the instantaneous dependency DAG (excluding delayed `fby`/`pre` back-edges),
-  partitions nodes by dynamic `post` EOF-reachability cones (preventing
-  `fby`+`post` tick-0 deadlocks and exit-trace truncation across dynamic `post`
-  EOF boundaries), and iteratively merges connected eligible clusters sharing
-  identical `node_clock`, `node.arms`, and EOF cone only when a BFS on the
+  partitions nodes by `post` EOF-reachability cones (preventing `fby`+`post`
+  tick-0 deadlocks and exit-trace truncation across `post` EOF boundaries), and
+  iteratively merges connected eligible clusters sharing identical
+  `node_clock`, `node.arms`, and EOF cone only when a BFS on the
   quotient DAG proves no external path bypasses the direct edge
   (`ca -> X ->+ cb`). This guarantees fused islands never introduce
   instantaneous causality cycles across host/control diamonds.

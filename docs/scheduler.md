@@ -55,10 +55,12 @@ cleans up dynamic runtime buffers in a `finally:` block.
   When every active task is blocked and no blocked port is ready (and no prior
   EOF cancellation is mid-unwind):
   - Tasks blocked on a **completed producer** are classified as clean horizon
-    EOF (always under `SYNC`; under `KAHN`, when the consumer is arm-scoped,
-    resettable, a `post` node, or has already consumed `>= 1` token, separating
-    benign finite-horizon truncation from `index == 0` starvation like
-    `when(False, counter()) + 1`). Those tasks receive a targeted EOF
+    EOF (always under `SYNC`; under `KAHN`, when the producer exited via clean
+    EOF in `_eof_streams` or the consumer is arm-scoped, resettable, a `post`
+    node, or has already consumed `>= 1` token, separating benign
+    finite-horizon truncation—including 0-token `post` when `n >= horizon`—from
+    `index == 0` starvation like `when(False, counter()) + 1`). Those tasks
+    receive a targeted EOF
     cancellation; `_handle_eof_cancel()` uses Python 3.12+ `task.uncancel() == 0`
     so concurrent sibling-exception cancellations from `asyncio.TaskGroup` are
     never swallowed.

@@ -348,11 +348,121 @@ class SyncTest(absltest.TestCase):
         semantics=Semantics.SYNC,
         streams=('p_abs', 'pn2_abs'),
     )
-    self.assertEqual(p, [20, 30, 40, 40])
-    self.assertEqual(pp, [30, 40, 40, Bottom])
-    self.assertEqual(pn2, [30, 40, 40, 40])
+    self.assertEqual(p, [20, 30, 40, Bottom])
+    self.assertEqual(pp, [30, 40, Bottom, Bottom])
+    self.assertEqual(pn2, [30, 40, Bottom, Bottom])
     self.assertEqual(abs_res['p_abs'], [Absent, 20, Bottom, Bottom])
     self.assertEqual(abs_res['pn2_abs'], [Absent, 30, Bottom, Bottom])
+
+  def test_post_static_stream_matches_composition_and_bottom_padding(self):
+    horizon = 6
+
+    def compose_post(x: Stream, n: int) -> Stream:
+      cur = x
+      for _ in range(n):
+        cur = post(cur)
+      return cur
+
+    for label, make_src in (
+        ('finite_prefix', lambda: Stream([10, 20, 30, 40, 50, 60])),
+        ('periodic', lambda: Stream.periodic([1], [2, 3])),
+        ('constant', lambda: Stream(7)),
+    ):
+      for n in (1, 2, 3, horizon, horizon + 2):
+        with self.subTest(source=label, n=n):
+          def prog(src_fn=make_src, lookahead=n):
+            xs = src_fn()
+            rst = Stream([False, False, True, False, False, False])
+            cond = Stream([True, False, True, True, False, True])
+            with reset(rst):
+              p_rst = post(xs, lookahead)
+              c_rst = compose_post(xs, lookahead)
+            with match(cond):
+              with case(True):
+                post(xs, lookahead, name='p_sub')
+                compose_post(xs, lookahead).name = 'c_sub'
+              with case(False):
+                pass
+            return (
+                post(xs, lookahead),
+                compose_post(xs, lookahead),
+                post(xs + 0, lookahead),
+                p_rst,
+                c_rst,
+            )
+
+          p_n, p_comp, p_dyn, p_rst, c_rst = Scheduler.run(
+              prog, horizon=horizon, semantics=Semantics.SYNC
+          )
+          sub_res = Scheduler.run(
+              prog,
+              horizon=horizon,
+              semantics=Semantics.SYNC,
+              streams=('p_sub', 'c_sub'),
+          )
+          pad = min(n, horizon)
+          self.assertEqual(p_n, p_comp)
+          self.assertEqual(p_n, p_dyn)
+          self.assertEqual(p_rst, c_rst)
+          self.assertEqual(p_rst, p_n)
+          self.assertEqual(p_n[horizon - pad :], [Bottom] * pad)
+          self.assertTrue(all(v is not Bottom for v in p_n[: horizon - pad]))
+          self.assertEqual(sub_res['p_sub'], sub_res['c_sub'])
+
+          # KAHN matches SYNC under Absent/Bottom elision.
+          def kahn_prog(src_fn=make_src, lookahead=n):
+            xs = src_fn()
+            return post(xs, lookahead), compose_post(xs, lookahead)
+
+          kp_n, kp_comp = Scheduler.run(
+              kahn_prog, horizon=horizon, semantics=Semantics.KAHN
+          )
+          self.assertEqual(kp_n, kp_comp)
+          self.assertLen(kp_n, max(0, horizon - n))
+          self.assertEqual(kp_n, p_n[: horizon - pad])
+
+    # Huge lookahead `n >> horizon` skips in O(1) and pads the whole horizon.
+    huge = Scheduler.run(
+        lambda: post(Stream([10, 20, 30, 40]), 10**9),
+        horizon=4,
+        semantics=Semantics.SYNC,
+    )
+    self.assertEqual(huge, [Bottom, Bottom, Bottom, Bottom])
+
+    # `StopAsyncIteration` is only accepted as clean EOF from primitive `post`:
+    # stateless `@psyre_loop` / `@psyre_comb` and non-`post` stateful loops
+    # must fail rather than truncate silently.
+    @psyre_loop
+    async def bad_stateless_loop(o_stream, i_stream):
+      del o_stream, i_stream
+      raise StopAsyncIteration('unexpected stateless stop')
+
+    @psyre_loop
+    async def bad_stateful_loop(o_stream, i_stream):
+      del o_stream, i_stream
+      yield
+      return
+
+    with self.assertRaises(ExceptionGroup) as stateless_ctx:
+      Scheduler.run(
+          lambda: bad_stateless_loop(Stream([1, 2])),
+          horizon=2,
+          semantics=Semantics.SYNC,
+      )
+    self.assertIsInstance(
+        stateless_ctx.exception.exceptions[0], StopAsyncIteration
+    )
+
+    with self.assertRaises(ExceptionGroup) as stateful_ctx:
+      Scheduler.run(
+          lambda: bad_stateful_loop(Stream([1, 2])),
+          horizon=2,
+          semantics=Semantics.SYNC,
+      )
+    self.assertIsInstance(stateful_ctx.exception.exceptions[0], RuntimeError)
+    self.assertIn(
+        'stopped unexpectedly', str(stateful_ctx.exception.exceptions[0])
+    )
 
   def test_morph_absent(self):
     def inner():
@@ -415,7 +525,7 @@ class SyncTest(absltest.TestCase):
             'super_scan_when',
         ),
     )
-    self.assertEqual(res['post_r'], [20, 30, 40, 50, 50])
+    self.assertEqual(res['post_r'], [20, 30, 40, 50, Bottom])
     self.assertEqual(res['when_fby_r'], [100, Absent, 300, Absent, 4])
     self.assertEqual(res['super_when_fby'], [100, Absent, 200, Absent, 2])
     self.assertEqual(res['super_when_counter'], [1, Absent, 2, Absent, 4])

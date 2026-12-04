@@ -117,6 +117,11 @@ class Scheduler:
   graph = _SchedulerAttr[Graph]()
   semantics = _SchedulerAttr[Semantics]()
 
+  @property
+  def horizon(self) -> int:
+    """Returns the finite execution horizon configured for this Scheduler."""
+    return self._horizon
+
   def __init__(
       self,
       semantics: Semantics = Semantics.SYNC,
@@ -136,6 +141,7 @@ class Scheduler:
     self._producer_tasks: dict[int, asyncio.Task[Any]] = {}
     self._task_nodes: dict[asyncio.Task[Any], Node] = {}
     self._eof_cancelled: set[asyncio.Task[Any]] = set()
+    self._eof_streams: set[int] = set()
 
   @classmethod
   def current(cls) -> Scheduler:
@@ -391,6 +397,7 @@ class Scheduler:
         self._producer_tasks.clear()
         self._task_nodes.clear()
         self._eof_cancelled.clear()
+        self._eof_streams.clear()
 
     def reset_streams() -> None:
       self.reset_runtime_state()
@@ -467,10 +474,12 @@ class Scheduler:
       return True
     # Under KAHN, separate benign horizon-EOF truncation from local starvation
     # (e.g. `when(False, counter()) + 1`, which sits un-reset at `index == 0`):
-    # a blocked consumer is treated as clean EOF iff it is scoped by an arm,
-    # resettable, a lookahead `post`, or has already consumed >= 1 token.
+    # a blocked consumer is treated as clean EOF iff its producer exited via
+    # clean EOF, or the consumer is arm-scoped, resettable, a lookahead `post`,
+    # or has already consumed >= 1 token.
     return bool(
-        node.arms
+        port.stream.id in self._eof_streams
+        or node.arms
         or node.resets
         or node.is_primitive('post')
         or port.index > 0
@@ -573,10 +582,19 @@ class Scheduler:
             else:
               step_start = start
               start = False
-            await agen.asend(step_start)
+            try:
+              await agen.asend(step_start)
+            except StopAsyncIteration as err:
+              if not node.is_primitive('post'):
+                raise RuntimeError(
+                    f'Stateful node {name!r} generator stopped unexpectedly.'
+                ) from err
+              self._eof_streams.add(node.output.id)
+              break
         except asyncio.CancelledError:
           if not self._handle_eof_cancel():
             raise
+          self._eof_streams.add(node.output.id)
           break
     except BaseException as exc:
       if not isinstance(exc, asyncio.CancelledError):

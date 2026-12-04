@@ -32,6 +32,7 @@ from psyre.common import (
     RingBuffer,
     Semantics,
     UNSET,
+    active_scheduler,
     prepare_buffer,
     prepare_counter,
     prepare_current,
@@ -416,11 +417,29 @@ async def post(o_stream, i_stream, *, n: int = 1):
   # ticks. Lookahead crosses reset boundaries without rewinding `i_stream`
   # (rewinding to `o_stream.index` and re-skipping `n` active ticks lands on
   # the exact slot `i_stream` already occupies under both `SYNC` and `KAHN`).
+  sched = active_scheduler.get()
+  static_limit: int | None = None
+  if (
+      i_stream.stream.static
+      and sched is not None
+      and sched.is_executing_tasks()
+  ):
+    static_limit = sched.horizon
   primed = False
   while True:
     start = yield
     if start is Absent:
       o_stream.push(Absent)
+      continue
+    if static_limit is not None:
+      if not primed:
+        primed = True
+        if i_stream.index + n >= static_limit:
+          return
+        i_stream.index += n
+      elif i_stream.index >= static_limit:
+        return
+      o_stream.push(await pull(i_stream))
       continue
     if not primed:
       primed = True

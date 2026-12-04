@@ -84,6 +84,13 @@ branches.
   keeping `i_stream` eligible for fast single-reader sliding-window eviction.
 - On every active tick, pulls forward until the next non-`Absent` element and
   emits it.
+- On unlowered clock-polymorphic static inputs (`i_stream.stream.static`),
+  `post` bounds lookahead by the active [`Scheduler`](scheduler.md) horizon
+  (`i_stream.index >= horizon`), returning cleanly at EOF so `post(x, n)` is
+  equivalent to $n$-fold `post` composition for all $n \ge 1$—padded with
+  $\min(n, \text{horizon})$ trailing `Bottom` slots under `Semantics.SYNC`
+  (and emitting $\max(0, \text{horizon} - n)$ values under `Semantics.KAHN`),
+  matching dynamic and subclocked static inputs uniformly.
 
 ### Rate-Changing & Multiplexing Cursor Discipline
 

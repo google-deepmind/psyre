@@ -321,15 +321,13 @@ def _eof_input_ports(
 
 
 def _eof_cones(
-    graph: Graph, topo_order: tuple[Node, ...], clocks: Any
+    graph: Graph, topo_order: tuple[Node, ...]
 ) -> list[frozenset[int]]:
   """Maps each node ID to `post` EOF barrier IDs reaching it."""
   cones: list[set[int]] = [set() for _ in range(len(graph.nodes))]
   has_post = False
   for node in graph.nodes:
-    if node.is_primitive('post') and (
-        not node.inputs[0].static or not clocks.input_clock(node, 0).is_base
-    ):
+    if node.is_primitive('post'):
       cones[node.id].add(node.id)
       has_post = True
   if not has_post:
@@ -375,7 +373,7 @@ def _find_convex_islands(
   ]
   node_clock = [clocks.node_clock(nd) for nd in graph.nodes]
   node_arms = [nd.arms for nd in graph.nodes]
-  eof_cone = _eof_cones(graph, topo_order, clocks)
+  eof_cone = _eof_cones(graph, topo_order)
 
   rep = list(range(n_nodes))
   members: dict[int, set[int]] = {i: {i} for i in range(n_nodes)}

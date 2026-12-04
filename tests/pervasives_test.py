@@ -877,7 +877,7 @@ class PervasivesTest(absltest.TestCase):
         fby1 = ops.fby(99, xs, 1)
         fby3 = ops.fby(ys * 100, xs, 3)
         post1 = ops.post(xs, 1)
-        post3 = ops.post(xs + 0, 3)
+        post3 = ops.post(xs, 3)
         morph1 = ops.morph(ys * 100, xs, 1)
         morph3 = ops.morph(ys * 100, xs, 3)
         post_fby = ops.post(ops.fby(0, xs, n=3), n=2)
