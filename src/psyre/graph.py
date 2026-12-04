@@ -312,10 +312,18 @@ class Node:
     """Returns True when this node is a builtin `static_stream` emitter."""
     return self.is_stateful and is_static_stream_step(self.step_func)
 
+  def is_reset_latch(self) -> bool:
+    """Returns True when this node is a builtin `reset_latch` emitter."""
+    return self.is_stateful and bool(
+        getattr(self.step_func, '_psyre_reset_latch', False)
+    )
+
   def builtin_op(self) -> str | None:
     """Returns canonical builtin op name (`'static_stream'` or primitive)."""
     if self.is_static_stream():
       return 'static_stream'
+    if self.is_reset_latch():
+      return 'reset_latch'
     if is_builtin_primitive_step(self.op, self.step_func):
       return self.op
     return None
@@ -1139,6 +1147,17 @@ class Graph:
         else is_builtin_scalar_value(arg)
     )
 
+  def is_builtin_scalar_stream(
+      self,
+      stream: Stream,
+      *,
+      strict_builtin: bool = False,
+  ) -> bool:
+    """Returns True when `stream` only emits built-in Python scalar values."""
+    return self._is_builtin_scalar_stream(
+        stream, set(), strict_builtin=strict_builtin
+    )
+
   def _is_builtin_scalar_stream(
       self,
       stream: Stream,
@@ -1231,7 +1250,7 @@ class Graph:
     prod = self._producer.get(s.id)
     if prod is None:
       return False
-    if prod.is_primitive('is_', 'is_not', 'to_bool'):
+    if prod.is_primitive('is_', 'is_not', 'to_bool') or prod.is_reset_latch():
       return True
     raw_args = prod.inputs if args_fn is None else args_fn(prod)
     pos_args = logical_positional_args(prod, raw_args)

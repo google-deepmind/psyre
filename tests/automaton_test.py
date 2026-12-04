@@ -856,9 +856,10 @@ class AutomatonTest(absltest.TestCase):
         g_abro_raw = build_graph(abro_prog, semantics=sem, optimize=False)
         g_abro = build_graph(abro_prog, semantics=sem)
         # Uniform static clock polymorphism avoids `when` wrappers on `a`, `b`;
-        # static folding collapses `abro/state_r` -> `r` and CSE shares
-        # `seen_a | a` and `seen_b | b` (12 nodes total vs 15 unoptimized).
-        self.assertLen(g_abro.nodes, 12)
+        # static folding collapses `abro/state_r` -> `r`, shared-guard
+        # factoring collapses `abro/state_s` to one `ifthenelse`, and CSE
+        # shares `seen_a | a` and `seen_b | b` (11 nodes total vs 15 raw).
+        self.assertLen(g_abro.nodes, 11)
         self.assertNotIn('abro/pnr', {n.name for n in g_abro.nodes})
         self.assertNotIn('abro/state_r', {n.name for n in g_abro.nodes})
         self.assertNotIn('abro/state_nr', {n.name for n in g_abro.nodes})
@@ -1435,6 +1436,119 @@ class AutomatonTest(absltest.TestCase):
         ValueError,
         'Transition target.*does not match any state',
     )
+
+  def test_non_reenterable_and_per_state_reset_elision(self):
+    # 1. Acyclic chain `INIT -> RUN -> DONE`: no state can reach itself in the
+    # transition graph, so `pnr`/`state_nr`/`state_r` are completely elided
+    # even when all states hold local stateful counters.
+    def acyclic_chain():
+      with automaton(init='INIT', name='acyc') as fsm:
+        with state('INIT'):
+          c = counter(start=1)
+          fsm.y = c
+          until(c == 2, 'RUN', reset=True)
+        with state('RUN'):
+          c = counter(start=10)
+          fsm.y = c
+          until(c == 11, 'DONE', reset=True)
+        with state('DONE'):
+          fsm.y = counter(start=100)
+      return fsm.y
+
+    for sem in (Semantics.SYNC, Semantics.KAHN):
+      with self.subTest(acyclic_sem=sem):
+        g = build_graph(acyclic_chain, semantics=sem)
+        names = {n.name for n in g.nodes}
+        self.assertNotIn('acyc/pnr', names)
+        self.assertNotIn('acyc/state_nr', names)
+        self.assertNotIn('acyc/state_r', names)
+        self.assertEqual(
+            Scheduler.run_graph(g, horizon=6, clocks=check_clocks(g)),
+            [1, 2, 10, 11, 100, 101],
+        )
+
+    # 2. Per-state reset binding: state `A` is only ever re-entered with
+    # `reset=False`, while state `B` is re-entered with `reset=True`. `A`'s
+    # local counter resumes its history and carries no `ctx.r_stream` reset,
+    # whereas `B`'s counter resets on every re-entry.
+    def selective_reset():
+      with automaton(init='A', name='sel') as fsm:
+        with state('A'):
+          c_a = counter(start=1, name='c_a')
+          fsm.y = c_a
+          until(True, 'B', reset=True)
+        with state('B'):
+          c_b = counter(start=10, name='c_b')
+          fsm.y = c_b
+          until(c_b == 11, 'A', reset=False)
+      return fsm.y
+
+    for sem in (Semantics.SYNC, Semantics.KAHN):
+      with self.subTest(selective_sem=sem):
+        g_sel = build_graph(selective_reset, semantics=sem)
+        ca_node = next(n for n in g_sel.nodes if n.name.endswith('/c_a'))
+        cb_node = next(n for n in g_sel.nodes if n.name.endswith('/c_b'))
+        # `c_a` has only constant-False resets (no dynamic `r`), while `c_b`
+        # keeps a dynamic reset input.
+        self.assertTrue(
+            all(
+                (val := g_sel.const_bool(g_sel.unwrap_when(r))) is not None
+                and not val
+                for r in ca_node.resets
+            )
+        )
+        self.assertTrue(
+            any(
+                g_sel.const_bool(g_sel.unwrap_when(r)) is None
+                for r in cb_node.resets
+            )
+        )
+        self.assertEqual(
+            Scheduler.run_graph(g_sel, horizon=7, clocks=check_clocks(g_sel)),
+            [1, 10, 11, 2, 10, 11, 3],
+        )
+
+    # 3. Dynamic Stream target disables non-reenterable elision conservatively.
+    def dynamic_target_reentry():
+      tgt = Stream.on_base(['B', 'A', 'B', 'A'])
+      with automaton(init='A', name='dyn') as fsm:
+        with state('A'):
+          fsm.y = counter(start=1)
+          until(True, tgt, reset=True)
+        with state('B'):
+          fsm.y = counter(start=10)
+          until(True, tgt, reset=True)
+      return fsm.y
+
+    for sem in (Semantics.SYNC, Semantics.KAHN):
+      with self.subTest(dyn_target_sem=sem):
+        self.assertEqual(
+            Scheduler.run(dynamic_target_reentry, horizon=4, semantics=sem),
+            [1, 10, 1, 10],
+        )
+
+    # 4. Soundness: a state with unconditional `unless(True, ...)` still runs
+    # its weak `until` transitions when entered strongly from another state, so
+    # cycles and resets through those weak transitions must be preserved.
+    def strong_entry_into_uncond_unless():
+      go_b = Stream.on_base([False, True, False, False])
+      with automaton(init='A', name='su') as fsm:
+        with state('A', unless(go_b, 'B', reset=False)):
+          fsm.y = counter(start=10)
+        with state('B', unless(True, 'C', reset=False)):
+          fsm.y = 99
+          until(True, 'A', reset=True)
+        with state('C'):
+          fsm.y = 0
+      return fsm.y
+
+    for sem in (Semantics.SYNC, Semantics.KAHN):
+      with self.subTest(strong_entry_uncond_sem=sem):
+        g_su = build_graph(strong_entry_into_uncond_unless, semantics=sem)
+        self.assertEqual(
+            Scheduler.run_graph(g_su, horizon=4, clocks=check_clocks(g_su)),
+            [10, 99, 10, 11],
+        )
 
 
 if __name__ == '__main__':

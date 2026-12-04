@@ -131,10 +131,10 @@ Re-exported from top-level `psyre`.
   `merge_arms: tuple[tuple[ArmScope, ...], ...] | None`.
 - **Properties & methods**: `is_resolved`, `resolve(*, inputs, resets=())`,
   `input_streams()`, `rate_inputs()`, `is_primitive(*ops)`,
-  `is_stream_op(*ops)`, `is_static_stream()`,
-  `arms_at_reset(reset_index)`, `prefixes_at_reset(reset_index)`,
-  `value_forward_args(args=None)`, `instantaneous_input_streams()`,
-  `delayed_input_streams()`.
+  `is_stream_op(*ops)`, `is_static_stream()`, `is_reset_latch()`,
+  `builtin_op()`, `arms_at_reset(reset_index)`,
+  `prefixes_at_reset(reset_index)`, `value_forward_args(args=None)`,
+  `instantaneous_input_streams()`, `delayed_input_streams()`.
 
 ### `Graph`
 
@@ -163,7 +163,8 @@ Re-exported from top-level `psyre`.
   `one_periodic_stream(stream)`, `const_bool(stream)`,
   `unwrap_when(stream, *, can_unwrap=None)`, `const_value(stream)`,
   `normalize_when_selector(...)`, `is_always_active_when(...)`,
-  `resolve_clock_selector_step(...)`, `is_bool_stream(...)`.
+  `resolve_clock_selector_step(...)`, `is_builtin_scalar_stream(...)`,
+  `is_bool_stream(...)`.
 
 ## See Also
 

@@ -23,7 +23,14 @@ under Kahn Process Network semantics (`Halbwachs et al.`, *Proc. IEEE* 1991;
 2023, arXiv:2311.16977).
 """
 
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    Callable,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 import contextlib
 import dataclasses
 from typing import Any
@@ -38,24 +45,25 @@ from psyre.clock import (
     ClockStep,
 )
 from psyre.common import (
+    Absent,
     ArmScope,
     CapturedEnv,
     MergeSelector,
     PrepareFn,
     Semantics,
+    UNREADY,
     WhenSelector,
     active_builder,
     active_scheduler,
     arm_stack,
     callable_name,
     emit_when,
-    fby,
     ifthenelse,
     is_stateful_step_func,
     is_thunk,
     merge,
     prefix_stack,
-    push_reset,
+    pull,
     reset_stack,
     switch,
     when_selector_matches_const,
@@ -64,9 +72,51 @@ from psyre.graph import Graph, Node
 from psyre.optimization import optimize_graph
 from psyre.payload import BUILTIN_SCALAR_TYPES, is_array_object
 from psyre.static_stream import StaticSequence, StaticWord, static_stream
-from psyre.stream import Stream, resolve_stream
+from psyre.stream import Stream, StreamPort, resolve_stream
 
 # pylint: enable=g-importing-member,g-multiple-import
+
+
+async def _reset_latch_step(
+    o_stream: StreamPort,
+    curr_stream: StreamPort,
+    sel_stream: StreamPort,
+    *,
+    selector: WhenSelector,
+) -> AsyncGenerator[None, Any]:
+  """Holds an ancestor reset until the next tick matching `selector`."""
+  # Replaces the 4-node expansion (`fby`, `ifthenelse`, `ifthenelse`, predicate)
+  # with one 1-bit stateful register:
+  #   held         = True if curr else pending
+  #   next_pending = False if selector(sel) else held
+  # Marked `_psyre_standard_reader=True` so Stage-2 sliding-window eviction
+  # tracks its monotonic `StreamPort` cursors without retaining full history.
+  pending = False
+  while True:
+    start = yield
+    if start is Absent:
+      curr_stream.skip_absent()
+      sel_stream.skip_absent()
+      o_stream.push(Absent)
+      continue
+    if start:
+      pending = False
+    c_val = curr_stream.try_pull_ready()
+    if c_val is UNREADY:
+      c_val = await pull(curr_stream)
+    s_val = sel_stream.try_pull_ready()
+    if s_val is UNREADY:
+      s_val = await pull(sel_stream)
+    if c_val is Absent or s_val is Absent:
+      o_stream.push(Absent)
+      continue
+    held = True if c_val else pending
+    pending = False if selector(s_val) else held
+    o_stream.push(held)
+
+
+setattr(_reset_latch_step, '_psyre_standard_reader', True)
+setattr(_reset_latch_step, '_psyre_reset_latch', True)
 
 
 def _dedup_mux_arms(
@@ -499,8 +549,10 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
   * Any reset stream whose scope clock (`clocks.reset_clock(node, r_idx)`) is
     a strict prefix of `clocks.node_clock(node)` is lowered across the
     intervening `ClockStep`s: constant `False`/`True` resets become activation
-    `when` chains, and non-constant resets are latched via `fby`/`ifthenelse`/
-    `switch`/`when`/`whennot`.
+    `when` chains, and non-constant resets are latched via a compact stateful
+    `reset_latch` + `when`/`whennot` (bypassing the latch when `sel` is a
+    constant or an `fby` reset directly by `curr` whose initial tag matches the
+    step).
   * Under `Semantics.SYNC`, every subclocked polymorphic static `Stream` input
     or reset on `target_clk != BASE_CLOCK` is lowered to a gated
     `static_stream` emitter producing its dense `prefix`/`period` values on
@@ -763,25 +815,50 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
     return aligned_s
 
   def make_latch(
-      curr: Stream, sel: Stream, step: ClockStep, act_rst: Stream | None
+      curr: Stream,
+      sel: Stream,
+      step: ClockStep,
+      act_rst: Stream | None,
+      curr_clk: Clock,
   ) -> Stream:
     # Compositional 1-step reset latch: holds an ancestor reset firing on an
-    # inactive tick until the very next tick where `step` is active:
-    #   pending = fby(False, if active then False else held)
-    #   held    = curr or pending
-    active = step_predicate(sel, step)
-    with (
-        push_reset(act_rst)
-        if act_rst is not None
-        else contextlib.nullcontext()
+    # inactive tick until the very next tick where `step` is active.
+    selector = step.to_when_selector()
+    if sel.is_one_periodic:
+      return emit_when(sel, curr, selector)
+    # Initial-state bypass: if `sel` is an `fby` reset directly by `curr` whose
+    # constant initial tag matches `selector`, `step` is guaranteed active on
+    # every tick where `curr` fires, so no pending latch register is needed.
+    sel_prod = lowered.producer(sel)
+    if (
+        sel_prod is not None
+        and sel_prod.is_primitive('fby')
+        and sel_prod.inputs
+        and sel_prod.inputs[0].is_one_periodic
+        and any(r is curr for r in sel_prod.resets)
+        and bool(
+            when_selector_matches_const(
+                selector, sel_prod.inputs[0].const_value
+            )
+        )
     ):
-      pending = fby(
-          False,
-          lambda: next_pending,  # pylint: disable=undefined-variable
-      )
-    held = ifthenelse(curr, True, pending)
-    next_pending = ifthenelse(active, False, held)
-    return emit_when(sel, held, step.to_when_selector())
+      return emit_when(sel, curr, selector)
+    held = Stream()
+    latch_node = lowered.add_node(
+        op='reset_latch',
+        name='reset_latch',
+        output=held,
+        step_func=_reset_latch_step,
+        kwargs={'selector': selector},
+        is_stateful=True,
+        arms=clock_arms(curr_clk),
+    )
+    lowered.rewire_node(
+        latch_node,
+        inputs=(curr, sel),
+        resets=(act_rst,) if act_rst is not None else (),
+    )
+    return emit_when(sel, held, selector)
 
   def align(
       src: Stream,
@@ -824,7 +901,7 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
         )
         with CapturedEnv(arms=clock_arms(curr_clk)).restore():
           if latch:
-            out = make_latch(curr, sel, step, act_rst)
+            out = make_latch(curr, sel, step, act_rst, curr_clk)
           else:
             out = emit_when(sel, curr, step.to_when_selector())
         derived[key] = out

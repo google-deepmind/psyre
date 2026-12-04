@@ -67,11 +67,10 @@ Three static invariants guard every rewrite:
   `switch` requires provable exhaustiveness across all nested muxes so runtime
   `KeyError` exceptions are never masked.
 
-### Algebraic, Boolean & Mux Simplifications
+### Algebraic, Boolean, Mux & Reset Simplifications
 
-All rewrites apply exclusively to stateless nodes verified with
-`node.is_primitive(...)` or `node.is_stream_op(...)` (never matching user
-functions by string name):
+All stateless rewrites check `node.is_primitive(...)` or
+`node.is_stream_op(...)` (never matching user functions by string name):
 
 - **`ifthenelse`**: Constant selector → selected branch; identical branches
   (`same_stream_or_const(t, f)`) → `t`; `ifthenelse(bool_c, True, False)` → `c`.
@@ -89,10 +88,61 @@ functions by string name):
   - Non-boolean `merge`/`switch` over a boolean selector (`is_bool_stream`) →
     normalized to `MergeSelector(is_boolean=True)` (guarding single-arm
     duplication and `switch` `post`-EOF arms).
+  - **`merge` → `switch` demotion (`_demote_merge_to_switch`)**: When an
+    exhaustive `merge`'s arms consist solely of 1-periodic constants, matching
+    unnamed `when`/`whennot(sel, payload)` nodes, and single-cone pure total
+    control ops (`ifthenelse`, `is_`, `is_not`, `to_bool`, boolean `&`/`|`/`~`,
+    scalar `==`/`!=`, exhaustive `switch`) without `post`-derived unwrapped
+    leaves, lifts those control ops to the `merge`'s clock and rewrites the
+    `merge` in place to `switch`, letting synthetic `when` wrappers die via DCE.
+  - **Shared-guard factoring (`_factor_switch_guard`)**: When an exhaustive
+    `switch` has exclusive, unnamed `ifthenelse(c, t, f)` arms sharing the same
+    guard `c`, factors `c` outside (`ifthenelse(c, then_val, else_val)`) in
+    place whenever reusable exclusive `ifthenelse` nodes strictly exceed the
+    residual `switch` count (0, 1, or 2 after branch collapse) and `post` EOF
+    truncation is preserved.
 - **Boolean ops (`&`, `|`, `~`)**: Gated on `is_bool_stream` for all operands;
   folds constant `~c` (on `BASE_CLOCK`), double negation `~(~x) -> x`,
   identity (`True` for `&`, `False` for `|`), absorption (`False` for `&`,
   `True` for `|`) symmetrically in operand order, and idempotence (`x & x -> x`).
+- **Pre-lowering stateful reset & `static_stream` simplification**:
+  - **Trailing constant-`False` reset pruning**: Drops trailing `False` or
+    `when(..., False)` resets on stateful nodes (before `lower_resets`) while
+    keeping at least one concrete subclock anchor whenever `node_clock != .`.
+  - **`static_stream` dematerialization**: Replaces a `static_stream` node whose
+    resets are all constant `False` with its underlying polymorphic static
+    `Stream` when every consumer remains clock-anchored (and no cross-clock
+    `current` depends on its subclock cadence).
+
+### In-Place Rewrite & Reset-Pruning Invariants
+
+Because finalized `Graph`s forbid `Graph.add_node()`, structural mux rewrites
+operate strictly in place and enforce five non-obvious soundness conditions:
+
+- **Total-op whitelist**: `_demote_merge_to_switch` speculatively evaluates
+  lifted arm ops on inactive ticks, so it excludes arithmetic (`//`, `/`) and
+  ordering comparisons (`<`, `<=`, `>`, `>=`) that could raise on inactive-arm
+  values, admitting only `ifthenelse` (with `is_bool_stream` guard), `is_`,
+  `is_not`, scalar-gated `to_bool`, boolean `&`/`|`/`^`/`~`, scalar `==`/`!=`
+  (with `is_bool_stream`), and exhaustive/hashable-domain `switch`.
+- **User-name & static-cursor preservation**: Explicitly user-named `when` or
+  control streams are never unwrapped or lifted so `Scheduler.run_graph(...,
+  streams=...)` observes exact subclocked traces, and multi-element polymorphic
+  static arms are never lifted (preserving independent per-arm cursors).
+- **Cost-gated node reuse (`_factor_switch_guard`)**: Requiring
+  `len(reusable) > needed_switches` both guarantees strict node reduction and
+  supplies enough exclusive, unnamed `ifthenelse` nodes to repurpose in place
+  as the 0, 1, or 2 residual `switch` nodes.
+- **Immediate pass restart**: Structural mux rewrites return
+  `restart_pass=True` so `optimize_graph` immediately refreshes `check_clocks`
+  and runs DCE on orphaned `when`/`ifthenelse` nodes before further folding.
+- **Positional reset indices & concrete subclock anchors**:
+  `_prune_trailing_const_false_resets` truncates only *trailing* resets because
+  `Node.arms_at_reset(idx)` indexes `node.resets` positionally. On subclocks,
+  it retains at least one concrete (non-polymorphic) reset and verifies that
+  either `node.arms` spans `node_clock`'s full depth or another retained
+  concrete reset pins `node_clock`, preventing non-arm `reset(when(c, False))`
+  scopes from collapsing to a coarser clock.
 
 ### Cache-Free Pure Combinational CSE
 

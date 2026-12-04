@@ -185,6 +185,8 @@ Immutable query table returned by `check_clocks(graph)`:
   `node.resets[reset_index]`.
 - `arm_prefix_clocks(node: Node) -> tuple[Clock, ...]`: Selector evaluation
   clock for each enclosing `ArmScope` on `node`.
+- `arms_clock(node: Node) -> Clock | None`: Combined subclock implied by
+  `node.arms`, or `None` when `node` has no enclosing arm scopes.
 - `node_activity_clocks(node: Node) -> tuple[Clock, ...]`: All prefix clocks
   from root down to `node_clock(node)`.
 - `stream_clocks(streams=None) -> dict[str, Clock]`: Maps each label in

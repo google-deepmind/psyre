@@ -253,6 +253,7 @@ class ClockAnalysis:
       port_clocks: Mapping[tuple[int, int], Clock] | None = None,
       reset_clocks: Mapping[tuple[int, int], Clock] | None = None,
       arm_prefix_clocks: Mapping[int, tuple[Clock, ...]] | None = None,
+      arm_clocks: Mapping[int, Clock] | None = None,
   ):
     """Initializes ClockAnalysis from inferred clock tables."""
     self._graph = graph
@@ -263,6 +264,7 @@ class ClockAnalysis:
     self._arm_prefix_clocks = (
         {} if arm_prefix_clocks is None else dict(arm_prefix_clocks)
     )
+    self._arm_clocks = {} if arm_clocks is None else dict(arm_clocks)
 
   @property
   def graph(self) -> Graph:
@@ -367,6 +369,11 @@ class ClockAnalysis:
     """Returns the selector evaluation clock for each `ArmScope` on `node`."""
     self._graph.validate_node(node)
     return self._arm_prefix_clocks.get(node.id, ())
+
+  def arms_clock(self, node: Node) -> Clock | None:
+    """Returns the combined subclock implied by `node.arms`, or `None`."""
+    self._graph.validate_node(node)
+    return self._arm_clocks.get(node.id)
 
   def node_activity_clocks(self, node: Node) -> tuple[Clock, ...]:
     """Returns prefix Clocks from base/root up to node's execution Clock."""
@@ -484,6 +491,7 @@ class _ClockAnalyzer:
     self._port_clocks: dict[tuple[int, int], Clock] = {}
     self._reset_clocks: dict[tuple[int, int], Clock] = {}
     self._arm_prefix_clocks: dict[int, tuple[Clock, ...]] = {}
+    self._arm_clocks: dict[int, Clock] = {}
     self._selector_labels: dict[int, str] = self._compute_selector_labels()
 
   def _fresh_var(self) -> _ClockVar:
@@ -976,12 +984,14 @@ class _ClockAnalyzer:
         port_clocks=self._port_clocks,
         reset_clocks=self._reset_clocks,
         arm_prefix_clocks=self._arm_prefix_clocks,
+        arm_clocks=self._arm_clocks,
     )
 
   def _validate_node_clocks(self, node: Node) -> None:
     """Validates all instantaneous, subclock, current, and reset clocks."""
     if node.arms:
-      _, prefix_terms = self._trace_arms_terms(node.arms)
+      arms_term, prefix_terms = self._trace_arms_terms(node.arms)
+      self._arm_clocks[node.id] = self._materialize(arms_term)
       self._arm_prefix_clocks[node.id] = tuple(
           self._materialize(t) for t in prefix_terms
       )

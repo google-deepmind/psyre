@@ -227,13 +227,17 @@ def _is_dont_care_reset(
     stateless_tags: frozenset[TagKey],
 ) -> bool:
   """Returns True when `trans.reset` targets a provably stateless arm."""
-  return (
-      r_const
-      and bool(stateless_tags)
-      and not isinstance(trans.target, Stream)
-      and not is_thunk(trans.target)
-      and tag_key(trans.target) in stateless_tags
-  )
+  if (
+      not r_const
+      or not stateless_tags
+      or isinstance(trans.target, Stream)
+      or is_thunk(trans.target)
+  ):
+    return False
+  try:
+    return tag_key(trans.target) in stateless_tags
+  except (TypeError, ValueError):
+    return False
 
 
 def _arm_extra_values(rec: ArmRecord) -> tuple[Any, ...]:
@@ -242,6 +246,99 @@ def _arm_extra_values(rec: ArmRecord) -> tuple[Any, ...]:
   for trans in rec.weak_transitions:
     values.extend((trans.cond, trans.target, trans.reset))
   return tuple(values)
+
+
+def _effective_transitions(
+    transitions: Sequence[_Transition],
+) -> tuple[list[_Transition], bool]:
+  """Returns active transitions up to the first constant-True guard."""
+  active: list[_Transition] = []
+  for trans in transitions:
+    is_const, c_val = _static_const_value(trans.cond)
+    if is_const:
+      if _scalar_bool(c_val, 'transition condition'):
+        active.append(trans)
+        return active, True
+      continue
+    active.append(trans)
+  return active, False
+
+
+def _find_non_reenterable_tags(
+    records: Sequence[ArmRecord],
+) -> frozenset[TagKey]:
+  """Returns state tags that cannot reach themselves via any directed cycle."""
+  # A state that can never reach itself in the effective transition graph
+  # executes at most once per enclosing reset activation, so any transition
+  # `reset` flag targeting it is a don't-care. History self-loops (`src == tgt`
+  # with static `reset=False`) do not trigger a reset and are omitted; dynamic
+  # `Stream`/thunk targets fall back conservatively to `frozenset()`.
+  adj: dict[TagKey, set[TagKey]] = {
+      tag_key(rec.arm.values[0]): set() for rec in records
+  }
+  for rec in records:
+    src_k = tag_key(rec.arm.values[0])
+    eff_s, _ = _effective_transitions(rec.strong_transitions)
+    eff_w, _ = _effective_transitions(rec.weak_transitions)
+    for trans in (*eff_s, *eff_w):
+      if isinstance(trans.target, Stream) or is_thunk(trans.target):
+        return frozenset()
+      try:
+        tgt_k = tag_key(trans.target)
+        in_adj = tgt_k in adj
+      except (TypeError, ValueError):
+        return frozenset()
+      if in_adj and (src_k != tgt_k or not _is_static_false(trans.reset)):
+        adj[src_k].add(tgt_k)
+  non_reenterable: set[TagKey] = set()
+  for start_k, neighbors in adj.items():
+    seen = set(neighbors)
+    stack = list(neighbors)
+    reaches_self = start_k in seen
+    while stack and not reaches_self:
+      curr = stack.pop()
+      for nxt in adj[curr]:
+        if nxt == start_k:
+          reaches_self = True
+          break
+        if nxt not in seen:
+          seen.add(nxt)
+          stack.append(nxt)
+    if not reaches_self:
+      non_reenterable.add(start_k)
+  return frozenset(non_reenterable)
+
+
+def _find_states_needing_reset(
+    records: Sequence[ArmRecord],
+    stateless_tags: frozenset[TagKey],
+    dont_care_reset_tags: frozenset[TagKey],
+) -> frozenset[TagKey]:
+  """Returns stateful state tags with at least one non-trivial incoming reset."""
+  # States outside this set (e.g., history-only `reset=False` targets or
+  # non-reenterable states) bind `ArmRecord.reset_stream = Stream(False)` rather
+  # than `ctx.r_stream`, avoiding spurious reset wiring and latches from
+  # unrelated transitions targeting sibling states.
+  needed: set[TagKey] = set()
+  all_stateful = {
+      tag_key(rec.arm.values[0]) for rec in records
+  } - stateless_tags
+  for rec in records:
+    eff_s, _ = _effective_transitions(rec.strong_transitions)
+    eff_w, _ = _effective_transitions(rec.weak_transitions)
+    for trans in (*eff_s, *eff_w):
+      if _is_static_false(trans.reset):
+        continue
+      if isinstance(trans.target, Stream) or is_thunk(trans.target):
+        return frozenset(all_stateful)
+      try:
+        tgt_k = tag_key(trans.target)
+        is_dont_care = tgt_k in dont_care_reset_tags
+      except (TypeError, ValueError):
+        return frozenset(all_stateful)
+      if not is_dont_care:
+        needed.add(tgt_k)
+  return frozenset(needed)
 
 
 def _fold_transitions(
@@ -347,6 +444,11 @@ def automaton(
             extra_values=_arm_extra_values(rec),
         )
     )
+    non_reenterable_tags = _find_non_reenterable_tags(ctx.arm_records)
+    dont_care_reset_tags = stateless_tags | non_reenterable_tags
+    states_needing_reset = _find_states_needing_reset(
+        ctx.arm_records, stateless_tags, dont_care_reset_tags
+    )
 
     has_strong = any(rec.strong_transitions for rec in ctx.arm_records)
     has_weak = any(rec.weak_transitions for rec in ctx.arm_records)
@@ -354,8 +456,10 @@ def automaton(
     for rec in ctx.arm_records:
       for trans in rec.weak_transitions:
         _validate_tag_in_arms(trans.target, arms)
+      eff_w, _ = _effective_transitions(rec.weak_transitions)
+      for trans in eff_w:
         if not _is_dont_care_reset(
-            trans, _static_const_value(trans.reset)[0], stateless_tags
+            trans, _static_const_value(trans.reset)[0], dont_care_reset_tags
         ) and not _is_static_false(trans.reset):
           has_weak_reset = True
 
@@ -378,7 +482,7 @@ def automaton(
             tag,
             pnr_stream,
             arms,
-            stateless_tags=stateless_tags,
+            stateless_tags=dont_care_reset_tags,
         )
         strong_states.append(st_val)
         strong_resets.append(rst_val)
@@ -406,6 +510,10 @@ def automaton(
     weak_resets: list[Any] = []
     for rec in ctx.arm_records:
       rec.arm_scope.cond = s_stream
+      tk = tag_key(rec.arm.values[0])
+      rec.reset_stream = (
+          ctx.r_stream if tk in states_needing_reset else Stream(False)
+      )
       weak_scopes.append(rec.arm_scope)
       if has_weak:
         with push_arm(rec.arm_scope):
@@ -416,7 +524,7 @@ def automaton(
                 rec.arm.values[0],
                 False,
                 arms,
-                stateless_tags=stateless_tags,
+                stateless_tags=dont_care_reset_tags,
             )
         weak_states.append(ns_next)
         weak_resets.append(nr_next)
@@ -472,13 +580,19 @@ def state(
 
   arm = MatchArm(values=(tag,), is_wildcard=False)
   arm_scope = ArmScope(selector=make_arm_selector(arm))
-  reset_thunk = lambda: ctx.r_stream
   arm_record = ArmRecord(
       arm=arm,
       arm_scope=arm_scope,
       strong_transitions=list(unless_clauses),
-      reset_thunk=reset_thunk,
   )
+  def reset_thunk() -> Stream:
+    return (
+        arm_record.reset_stream
+        if arm_record.reset_stream is not None
+        else ctx.r_stream
+    )
+
+  arm_record.reset_thunk = reset_thunk
   sampled = when(
       lambda: ctx.s_stream,
       lambda: ctx.s_stream,

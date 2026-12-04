@@ -927,6 +927,7 @@ class ArmRecord:
   outputs: dict[str, Any] = dataclasses.field(default_factory=dict)
   output_envs: dict[str, CapturedEnv] = dataclasses.field(default_factory=dict)
   reset_thunk: Any = None
+  reset_stream: Any = None
 
 
 @dataclasses.dataclass

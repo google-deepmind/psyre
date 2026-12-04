@@ -138,7 +138,7 @@ their respective submodules.)*
 | `psyre.graph` | [graph.md](graph.md) | Pure Stage-1 `Graph` and `Node` IR, alias compression, selector canonicalization, cloning |
 | `psyre.analysis` | [analysis.md](analysis.md) | Static instantaneous causality checking and topological ordering |
 | `psyre.clock` | [clock.md](clock.md) | Colaço-Pouzet constraint-based clock unification, `Clock`, `ClockStep`, `ClockAnalysis` |
-| `psyre.optimization` | [optimization.md](optimization.md) | Fixed-point algebraic/boolean/mux folding, cache-free pure CSE, and DCE |
+| `psyre.optimization` | [optimization.md](optimization.md) | Fixed-point algebraic/boolean/mux folding, `merge`→`switch` demotion, guard factoring, reset pruning, pure CSE, and DCE |
 | `psyre.builder` | [builder.md](builder.md) | Stage-1 `GraphBuilder`, `build_graph`, `lower_resets`, `requires_clock_analysis` |
 | `psyre.match` | [match.md](match.md) | Clocked pattern matching (`match`/`case`/`default`), `last`, arm confinement & lowering |
 | `psyre.automaton` | [automaton.md](automaton.md) | Hierarchical mode automata (`automaton`/`state`/`until`/`unless`) |

@@ -118,13 +118,16 @@ two-phase Moore/Mealy encoding:
   still eagerly validating unreachable targets and reset values), and identical
   `then`/`else` branches or boolean-reset conditions (`ifthenelse(c, True,
   False) -> c`, `ifthenelse(c, False, True) -> ~c`) fold immediately.
-- **Stateless-target reset elision**: After eagerly validating `trans.reset`,
-  static reset constants targeting a discrete state whose arm contains no
-  stateful nodes and no deferred Stage-1 thunks
-  (`GraphBuilder.arm_is_stateless`) are treated as don't-cares (preserving
-  `reset_acc` rather than emitting an `ifthenelse`), avoiding dead `state_r` /
-  `state_nr` wiring when only a subset of states are stateful (dynamic
-  `Stream`/thunk targets and non-constant `reset` streams remain untouched).
+- **Stateless-target, acyclic, and per-state reset elision**: After eagerly
+  validating `trans.reset`, static reset constants targeting a discrete state
+  that is provably stateless (`GraphBuilder.arm_is_stateless`) **or**
+  non-reenterable (no directed cycle back to itself in the effective transition
+  graph, ignoring `reset=False` self-loops that never reset local state) are
+  treated as don't-cares, omitting dead `pnr`/`state_nr`/`state_r` wiring. In
+  addition, each state binds its own `ArmRecord.reset_stream` (`ctx.r_stream`
+  only if at least one non-trivial incoming transition can reset that state,
+  else `Stream(False)`), decoupling history-only states from sibling resets
+  (dynamic `Stream`/thunk targets fall back conservatively).
 - **Captured environments on unconditional transitions**: Every `_Transition`
   captures its `CapturedEnv`. Even when a guard is constant `True`, target and
   reset thunks (and non-1-periodic literal lists) are bound to `trans.env` so

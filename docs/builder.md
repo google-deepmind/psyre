@@ -75,12 +75,17 @@ four composable lowerings:
    - 1-periodic polymorphic static constants (rejecting array objects with
      `TypeError`) align directly via `activation_const(target_clk, bool(val))`.
    - General ancestor resets walk each intervening `ClockStep` from `r_clk` to
-     `node_clk` (memoized per `(latch, curr.id, next_clk)`), building a
-     compositional 1-step reset latch (`pending = fby(False, lambda: next_pending)`,
-     `held = ifthenelse(curr, True, pending)`,
-     `next_pending = ifthenelse(active, False, held)`, downsampled by
-     `emit_when`) so an ancestor reset pulse arriving on an inactive tick is
-     held until the subclock's next active tick.
+     `node_clk` (memoized per `(latch, curr.id, next_clk)`). When `sel` is
+     1-periodic, or when `sel` is an `fby` directly reset by `curr` whose
+     constant initial tag matches `step`'s selector (initial-state bypass:
+     every tick where `curr` fires immediately activates `step`, so the pending
+     bit is identically `False`), `curr` is downsampled directly via
+     `emit_when` without a latch register. Otherwise, a single compact stateful
+     `reset_latch(curr, sel, selector=...)` node (`held = True if curr else
+     pending`, `next_pending = False if selector(sel) else held`, tagged
+     `_psyre_standard_reader=True` for sliding-window eviction) holds an
+     ancestor reset firing on an inactive tick until the subclock's very next
+     active tick before downsampling with `emit_when`.
 4. **KAHN subclocked `current()` lifting**: Under `Semantics.KAHN` only, when a
    `current(b, i, default)` node's dynamic `i` lies on a strict subclock
    `i_clk != node_clk`, walks intervening `ClockStep`s bottom-up nesting

@@ -2936,6 +2936,381 @@ class GraphTest(absltest.TestCase):
     rb.enqueue('a')
     self.assertEqual(rb.dequeue(), 'a')
 
+  def test_merge_to_switch_demotion_and_guard_factoring(self):
+    # 1. Exhaustive merge with total control ops demotes to switch and removes
+    # synthetic `when` wrappers, and shared leading `ifthenelse` guards factor
+    # out of exhaustive switches.
+    def control_prog():
+      s = Stream.on_base(['A', 'B', 'A', 'B', 'A'])
+      r = Stream.on_base([False, False, True, False, False])
+      g = Stream.on_base([True, False, False, True, False])
+      with match(s) as m:
+        with case('A'):
+          m.out = ifthenelse(r, 'A', ifthenelse(g, 'B', 'A'))
+        with case('B'):
+          m.out = ifthenelse(r, 'A', ifthenelse(g, 'A', 'B'))
+      return m.out
+
+    for sem in (Semantics.SYNC, Semantics.KAHN):
+      with self.subTest(control_sem=sem):
+        g_raw = build_graph(control_prog, semantics=sem, optimize=False)
+        g_opt = build_graph(control_prog, semantics=sem, optimize=True)
+        ops = [n.op for n in g_opt.nodes]
+        self.assertEqual(ops.count('merge'), 0)
+        self.assertEqual(ops.count('when'), 0)
+        self.assertLess(len(g_opt.nodes), len(g_raw.nodes))
+        # Shared `r` guard factored to the top `ifthenelse`.
+        root_prod = g_opt.producer(g_opt.output)
+        self.assertIsNotNone(root_prod)
+        self.assertEqual(root_prod.op, 'ifthenelse')
+        self.assertEqual(
+            Scheduler.run_graph(g_opt, horizon=5, clocks=check_clocks(g_opt)),
+            Scheduler.run_graph(g_raw, horizon=5, clocks=check_clocks(g_raw)),
+        )
+
+    # 2. Soundness: non-total op (division) must NOT be lifted out of `merge`.
+    def partial_op_prog():
+      c = Stream([True, False, True, False])
+      denom = Stream.on_base([2, 0, 4, 0])
+      with match(c) as m:
+        with case(True):
+          m.out = 10 // denom
+        with case(False):
+          m.out = 0
+      return m.out
+
+    g_part = build_graph(partial_op_prog, optimize=True)
+    self.assertEqual([n.op for n in g_part.nodes].count('merge'), 1)
+    self.assertEqual(Scheduler.run_graph(g_part, horizon=4), [5, 0, 2, 0])
+
+    # 3. Soundness: `post`-derived leaf in a `merge` arm must NOT demote to an
+    # eager `switch`, and `post`-derived `switch` arms keep EOF truncation.
+    def post_merge_prog():
+      c = Stream([True, False, True, False])
+      p = psyre.post(Stream([10, 20, 30, 40]), 1)
+      with match(c) as m:
+        with case(True):
+          m.out = p
+        with case(False):
+          m.out = 0
+      return m.out
+
+    g_pm_raw = build_graph(post_merge_prog, optimize=False)
+    g_pm_opt = build_graph(post_merge_prog, optimize=True)
+    self.assertEqual([n.op for n in g_pm_opt.nodes].count('merge'), 1)
+    self.assertEqual(
+        Scheduler.run_graph(g_pm_opt, horizon=4),
+        Scheduler.run_graph(g_pm_raw, horizon=4),
+    )
+
+    # 4. Cost gate: factoring a guard appearing in only 1 arm of a 2-arm switch
+    # (where neither branch collapses) would not reduce nodes and is skipped.
+    def no_gain_switch():
+      s = Stream([0, 1, 0, 1])
+      r = Stream([True, False, False, True])
+      a = Stream([10, 20, 30, 40])
+      b = Stream([1, 2, 3, 4])
+      c = Stream([5, 6, 7, 8])
+      return psyre.switch(s, {0: ifthenelse(r, a, b), 1: c})
+
+    g_ng = build_graph(no_gain_switch, optimize=True)
+    self.assertEqual(g_ng.producer(g_ng.output).op, 'switch')
+    self.assertEqual(
+        Scheduler.run_graph(g_ng, horizon=4),
+        Scheduler.run(no_gain_switch, horizon=4, optimize=False),
+    )
+
+    # 5. Soundness: ordering comparisons (`<`) on mixed built-in scalars such as
+    # `int`/`None` must NOT be lifted out of a guarded `merge` arm.
+    def ordering_op_prog():
+      sel = Stream.on_base(['A', 'B', 'A', 'B'])
+      x = ifthenelse(sel == 'A', 5, None)
+      with match(sel) as m:
+        with case('A'):
+          m.out = x < 10
+        with case('B'):
+          m.out = False
+      return m.out
+
+    g_ord = build_graph(ordering_op_prog, optimize=True)
+    self.assertEqual([n.op for n in g_ord.nodes].count('merge'), 1)
+    self.assertEqual(
+        Scheduler.run_graph(g_ord, horizon=4), [True, False, True, False]
+    )
+
+    # 6. Soundness: `to_bool`, boolean `switch`, and defaulted `switch` must NOT
+    # be lifted on non-scalar or unhashable inactive-tick payloads.
+    class _AmbiguousBool:
+
+      def __bool__(self) -> bool:
+        raise ValueError('truth value is ambiguous')
+
+    def non_scalar_bool_ctrl_prog():
+      sel = Stream.on_base([True, False, True, False])
+      x = ifthenelse(sel, 1, _AmbiguousBool())
+      with match(sel) as m:
+        with case(True):
+          m.a = psyre.to_bool(x)
+          m.b = psyre.switch(x, 10, 20)
+        with case(False):
+          m.a = False
+          m.b = 0
+      return m.a, m.b
+
+    g_ns = build_graph(non_scalar_bool_ctrl_prog, optimize=True)
+    self.assertEqual([n.op for n in g_ns.nodes].count('merge'), 2)
+    self.assertEqual(
+        Scheduler.run_graph(g_ns, horizon=4),
+        ([True, False, True, False], [10, 0, 10, 0]),
+    )
+
+    def unhashable_default_switch_prog():
+      sel = Stream.on_base([True, False, True, False])
+      x = ifthenelse(sel, 'k', [1, 2])
+      with match(sel) as m:
+        with case(True):
+          m.out = psyre.switch(x, {'k': 10}, default=20)
+        with case(False):
+          m.out = 0
+      return m.out
+
+    g_uh = build_graph(unhashable_default_switch_prog, optimize=True)
+    self.assertEqual([n.op for n in g_uh.nodes].count('merge'), 1)
+    self.assertEqual(Scheduler.run_graph(g_uh, horizon=4), [10, 0, 10, 0])
+
+    # Scalar `to_bool` and finite-domain defaulted `switch` still demote.
+    def scalar_bool_and_default_switch_prog():
+      sel = Stream.on_base([True, False, True, False])
+      n = Stream.on_base([1, 0, 2, 0])
+      tag = Stream.on_base(['k', 'other', 'k', 'other'])
+      with match(sel) as m:
+        with case(True):
+          m.a = psyre.to_bool(n)
+          m.b = psyre.switch(tag, {'k': 10}, default=20)
+        with case(False):
+          m.a = False
+          m.b = 0
+      return m.a, m.b
+
+    g_sc = build_graph(scalar_bool_and_default_switch_prog, optimize=True)
+    self.assertEqual([n.op for n in g_sc.nodes].count('merge'), 0)
+    self.assertEqual(
+        Scheduler.run_graph(g_sc, horizon=4),
+        ([True, False, True, False], [10, 0, 10, 0]),
+    )
+
+    # 7. Soundness: `_factor_switch_guard` must not repurpose the `switch`
+    # selector's own `ifthenelse` producer in place when it also feeds an arm.
+    def selector_also_arm_prog():
+      r = Stream.on_base([True, False, False, True])
+      b = Stream.on_base([False, True, False, True])
+      e = Stream.on_base([False, False, False, False])
+      c = ifthenelse(r, True, b)
+      arm2 = ifthenelse(r, True, e)
+      return psyre.switch(c, c, arm2)
+
+    g_sel_arm = build_graph(selector_also_arm_prog, optimize=True)
+    psyre.check_causality(g_sel_arm)
+    self.assertEqual(
+        Scheduler.run_graph(
+            g_sel_arm, horizon=4, clocks=check_clocks(g_sel_arm)
+        ),
+        Scheduler.run(selector_also_arm_prog, horizon=4, optimize=False),
+    )
+
+  def test_const_false_reset_pruning_static_demat_and_reset_latch(self):
+    # 1. Trailing const-False resets on base clock prune completely; a
+    # `static_stream` whose resets are all const-False dematerializes.
+    def static_in_false_reset():
+      with reset(False):
+        s = Stream([10, 20, 30, 40])
+        acc = fby(0, lambda: acc + s)
+      return acc
+
+    g_fr = build_graph(static_in_false_reset, optimize=True)
+    self.assertEqual([n.op for n in g_fr.nodes].count('static_stream'), 0)
+    fby_n = next(n for n in g_fr.nodes if n.op == 'fby')
+    self.assertEmpty(fby_n.resets)
+    for sem in (Semantics.SYNC, Semantics.KAHN):
+      with self.subTest(false_reset_sem=sem):
+        self.assertEqual(
+            Scheduler.run(static_in_false_reset, horizon=4, semantics=sem),
+            [0, 10, 30, 60],
+        )
+
+    # 2. General ancestor reset lowers to a single compact `reset_latch` node
+    # (preserving held reset across inactive ticks) and is idempotent.
+    def ancestor_latch_prog():
+      r = Stream([False, True, False, False, False, False])
+      c = Stream([True, False, True, True, True, True])
+      with reset(r):
+        with match(c) as m:
+          with case(True):
+            m.out = counter(start=1)
+          with case(False):
+            m.out = 0
+      return m.out
+
+    for sem in (Semantics.SYNC, Semantics.KAHN):
+      with self.subTest(latch_sem=sem):
+        g = build_graph(ancestor_latch_prog, semantics=sem)
+        clks = check_clocks(g)
+        lowered = lower_resets(g, clks)
+        latches = [n for n in lowered.nodes if n.is_reset_latch()]
+        self.assertLen(latches, 1)
+        self.assertEqual(latches[0].builtin_op(), 'reset_latch')
+        self.assertTrue(lowered.is_bool_stream(latches[0].output))
+        # Idempotent second call returns the same Graph object.
+        self.assertIs(lower_resets(lowered, check_clocks(lowered)), lowered)
+        # r=True at t=1 (inactive) must hold and reset counter on t=2 (active).
+        self.assertEqual(
+            Scheduler.run_graph(lowered, horizon=6),
+            [1, 0, 1, 2, 3, 4],
+        )
+
+    # 3. Initial-state bypass: when `sel` is an `fby` reset directly by `curr`
+    # whose constant init matches the subclock selector, no `reset_latch` is
+    # emitted for that initial-state arm.
+    def init_bypass_prog():
+      r = Stream([False, False, True, False, False, False])
+      with reset(r):
+        with psyre.automaton.automaton(init='S0', name='b') as fsm:
+          with psyre.state('S0'):
+            fsm.y = counter(start=10)
+            psyre.until(True, 'S1', reset=False)
+          with psyre.state('S1'):
+            fsm.y = 0
+            psyre.until(False, 'S0', reset=False)
+      return fsm.y
+
+    for sem in (Semantics.SYNC, Semantics.KAHN):
+      with self.subTest(bypass_sem=sem):
+        g_bp = build_graph(init_bypass_prog, semantics=sem)
+        lowered_bp = lower_resets(g_bp, check_clocks(g_bp))
+        self.assertEmpty([n for n in lowered_bp.nodes if n.is_reset_latch()])
+        self.assertEqual(
+            Scheduler.run_graph(lowered_bp, horizon=6),
+            [10, 0, 10, 0, 0, 0],
+        )
+
+    # 4. Soundness: `_prune_trailing_const_false_resets` must not drop a
+    # subclock-anchoring `when(d, False)` reset when the innermost `ArmScope`
+    # uses an always-active constant selector `Stream(True)`.
+    def always_active_inner_arm_reset_prog():
+      r_base = Stream.on_base([False, True, False, False, False])
+      c = Stream.on_base([True, False, True, True, True])
+      d = Stream.on_base([True, True, False, True, False])
+      with reset(r_base):
+        with match(c) as m_outer:
+          with case(True):
+            with match(Stream(True)) as m_inner:
+              with case(True):
+                with reset(psyre.when(d, False)):
+                  sub_cnt = counter(start=1)
+                m_inner.out = psyre.current(d, sub_cnt, default=0)
+              with case(False):
+                m_inner.out = 0
+            m_outer.out = m_inner.out
+          with case(False):
+            m_outer.out = 0
+      return m_outer.out
+
+    for sem in (Semantics.SYNC, Semantics.KAHN):
+      with self.subTest(always_active_arm_sem=sem):
+        g_aa_raw = build_graph(
+            always_active_inner_arm_reset_prog, semantics=sem, optimize=False
+        )
+        g_aa_opt = build_graph(
+            always_active_inner_arm_reset_prog, semantics=sem, optimize=True
+        )
+        clks_aa_opt = check_clocks(g_aa_opt)
+        cnt_opt = next(n for n in g_aa_opt.nodes if n.op == 'counter')
+        self.assertLen(clks_aa_opt.node_clock(cnt_opt), 2)
+        self.assertLen(clks_aa_opt.arms_clock(cnt_opt), 1)
+        self.assertEqual(
+            Scheduler.run_graph(g_aa_opt, horizon=5, clocks=clks_aa_opt),
+            Scheduler.run_graph(
+                g_aa_raw, horizon=5, clocks=check_clocks(g_aa_raw)
+            ),
+        )
+
+    # 5. Soundness: `_simplify_static_stream` must not treat a strict-ancestor
+    # reset (`r_base` on `BASE_CLOCK`) as a clock anchor for a subclocked
+    # consumer relying on the `static_stream` for its clock.
+    def subclock_static_under_ancestor_reset_prog():
+      r_base = Stream.on_base([False, False, False, False, False])
+      c = Stream.on_base([True, False, True, False, True])
+      with reset(psyre.when(c, False)):
+        s = Stream([10, 20, 30])
+      with reset(r_base):
+        y = fby(0, s)
+      return psyre.current(c, y, default=-1)
+
+    for sem in (Semantics.SYNC, Semantics.KAHN):
+      with self.subTest(ancestor_reset_anchor_sem=sem):
+        g_ar_raw = build_graph(
+            subclock_static_under_ancestor_reset_prog,
+            semantics=sem,
+            optimize=False,
+        )
+        g_ar_opt = build_graph(
+            subclock_static_under_ancestor_reset_prog,
+            semantics=sem,
+            optimize=True,
+        )
+        clks_ar_opt = check_clocks(g_ar_opt)
+        fby_ar = next(n for n in g_ar_opt.nodes if n.op == 'fby')
+        self.assertLen(clks_ar_opt.node_clock(fby_ar), 1)
+        self.assertEqual(
+            [n.op for n in g_ar_opt.nodes].count('static_stream'), 1
+        )
+        self.assertEqual(
+            Scheduler.run_graph(g_ar_opt, horizon=5, clocks=clks_ar_opt),
+            Scheduler.run_graph(
+                g_ar_raw, horizon=5, clocks=check_clocks(g_ar_raw)
+            ),
+        )
+
+    # 6. Soundness: `_simplify_static_stream` and `_preserves_eof` must retain a
+    # `post`-derived constant-False reset so early-EOF truncation is preserved.
+    def post_eof_static_reset_prog():
+      p = psyre.post(Stream([1, 2, 3, 4]), 2)
+      taut_false = psyre.when(p, False, values=(), negated=True)
+      with reset(taut_false):
+        s = Stream([10, 20, 30, 40])
+      return s + 1
+
+    for sem in (Semantics.SYNC, Semantics.KAHN):
+      with self.subTest(post_eof_static_sem=sem):
+        g_pe_raw = build_graph(
+            post_eof_static_reset_prog, semantics=sem, optimize=False
+        )
+        g_pe_opt = build_graph(
+            post_eof_static_reset_prog, semantics=sem, optimize=True
+        )
+        self.assertEqual(
+            [n.op for n in g_pe_opt.nodes].count('static_stream'), 1
+        )
+        self.assertEqual(
+            Scheduler.run_graph(
+                g_pe_opt, horizon=4, clocks=check_clocks(g_pe_opt)
+            ),
+            Scheduler.run_graph(
+                g_pe_raw, horizon=4, clocks=check_clocks(g_pe_raw)
+            ),
+        )
+        expected_pe = (
+            [11, 21, common.Bottom, common.Bottom]
+            if sem is Semantics.SYNC
+            else [11, 21]
+        )
+        self.assertEqual(
+            Scheduler.run_graph(
+                g_pe_opt, horizon=4, clocks=check_clocks(g_pe_opt)
+            ),
+            expected_pe,
+        )
+
 
 if __name__ == '__main__':
   absltest.main()

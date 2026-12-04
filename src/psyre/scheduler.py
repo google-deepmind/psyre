@@ -74,6 +74,7 @@ def _is_standard_reader(node: Node) -> bool:
   return (
       is_builtin_primitive_step(node.op, step_func)
       or hasattr(step_func, '_psyre_inst_func')
+      or bool(getattr(step_func, '_psyre_standard_reader', False))
   )
 
 
