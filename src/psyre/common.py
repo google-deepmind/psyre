@@ -880,7 +880,8 @@ def unwrap_inst_func(fn: Callable[..., Any]) -> Callable[..., Any]:
         if builder is not None and builder.timing is not None
         else Timing.SYNC
     )
-    prim = primitives_registry.get(timing, {}).get(prim_name)
+    domain = Domain.KAHN if builder is None else builder.domain
+    prim = _registered_primitive(timing, domain, prim_name)
     if prim is not None:
       inst = getattr(prim, '_psyre_inst_func', None)
       if inst is not None:
@@ -991,6 +992,33 @@ async def pull_all(*args: _StreamPort) -> tuple[Any, ...]:
       val = await sched.pull(port)
     out.append(val)
   return tuple(out)
+
+
+async def nth_active_tick(port: _StreamPort, n: int) -> int:
+  """Returns the `n`-th tick after `port`'s cursor at which its node is active.
+
+  For the step function of a node with memory run per tick under
+  `Domain.SCOTT`: an async generator marked `@psyre_loop(any_order=True)`.
+  `port` is its output port. The answer comes from the node's clock: on the base
+  clock it is the cursor plus `n`; on a subclock it is read from the conditions
+  of the steps of the clock. A tick at or past the horizon is never known, on
+  the base clock too, so the call then waits until the run ends.
+
+  Args:
+    port: Output port of the calling step function.
+    n: Number of active ticks to count after the cursor.
+
+  Returns:
+    The `n`-th tick after the cursor of `port` at which the node is active.
+
+  Raises:
+    RuntimeError: Outside a Scheduler run, in a run that is not under
+      `Domain.SCOTT`, or if `port` is not the output port of such a step
+      function.
+  """
+  return await _require_scheduler('nth_active_tick()').nth_active_tick(
+      port, n
+  )
 
 
 def next_start_flag(
@@ -1315,7 +1343,10 @@ def require_open_arm_context(expected_kind: str, caller: str) -> BlockContext:
 reset = push_reset
 
 PrepareFn = Callable[..., tuple[tuple[Any, ...], dict[str, Any]]]
-primitives_registry: dict[Timing, dict[str, Any]] = {}
+# Primitive namespaces by timing, and by (timing, domain) for the primitives
+# whose step function differs in one domain. `_registered_primitive` looks a
+# name up under (timing, domain) first, then under timing.
+primitives_registry: dict[Timing | tuple[Timing, Domain], dict[str, Any]] = {}
 
 
 def is_pure_step_func(step_func: Callable[..., Any]) -> bool:
@@ -1368,6 +1399,11 @@ def is_stateful_step_func(step_func: Callable[..., Any]) -> bool:
   )
 
 
+def is_any_order_step_func(step_func: Callable[..., Any]) -> bool:
+  """Returns True if `step_func` was marked `@psyre_loop(any_order=True)`."""
+  return bool(getattr(step_func, '_psyre_any_order', False))
+
+
 def is_step_of(owner: Any, op: str, step_func: Callable[..., Any]) -> bool:
   """Returns True if `step_func` matches the `@psyre_loop` wrapper `owner.<op>`."""
   return step_func is get_step_func(getattr(owner, op, None))
@@ -1383,16 +1419,47 @@ def is_builtin_primitive_step(
   )
 
 
+def _exported_primitives(module: Any) -> dict[str, Any]:
+  """Returns the primitives of `module`: those of its `__all__`, if any."""
+  exported = getattr(module, '__all__', None)
+  if exported is not None:
+    return {k: getattr(module, k) for k in exported if hasattr(module, k)}
+  return vars(module)
+
+
 @accepts_semantics
 def register_primitives(timing: Timing, module: Any) -> None:
   """Registers a primitives module for the given timing."""
-  exported = getattr(module, '__all__', None)
-  if exported is not None:
-    primitives_registry[timing] = {
-        k: getattr(module, k) for k in exported if hasattr(module, k)
-    }
-  else:
-    primitives_registry[timing] = vars(module)
+  primitives_registry[timing] = _exported_primitives(module)
+
+
+def register_domain_primitives(
+    timing: Timing, domain: Domain, module: Any
+) -> None:
+  """Registers a primitives module for `timing` in `domain` only.
+
+  A primitive that `module` exports (the names of its `__all__` when it has
+  one, as for `register_primitives`) replaces, in `domain`, the one registered
+  for `timing`; every other primitive is taken from the module registered for
+  `timing`.
+
+  Args:
+    timing: Timing of the primitives.
+    domain: The one domain in which they apply.
+    module: Module defining them.
+  """
+  primitives_registry[timing, domain] = _exported_primitives(module)
+
+
+def _registered_primitive(timing: Timing, domain: Domain, name: str) -> Any:
+  """Returns the primitive registered as `name`, or None.
+
+  Looks `name` up under `(timing, domain)` first, then under `timing`.
+  """
+  prim = primitives_registry.get((timing, domain), {}).get(name)
+  if prim is None:
+    prim = primitives_registry.get(timing, {}).get(name)
+  return prim
 
 
 def is_building() -> bool:
@@ -1578,6 +1645,7 @@ def psyre_loop(
     *,
     prepare: PrepareFn | None = None,
     stateful: bool = False,
+    any_order: bool = False,
 ) -> Any:
   """Low-level decorator registering a coroutine or async-generator primitive.
 
@@ -1593,6 +1661,16 @@ def psyre_loop(
     prepare: Optional Stage-1 normalizer returning `(input_args, node_kwargs)`.
     stateful: Explicit stateful flag required for factories that return an
       async generator without being `async def` generator functions themselves.
+    any_order: Declares that each tick of the step function can be computed
+      on its own, in any order: the step function keeps nothing between
+      ticks, neither in variables nor in the cursors of its ports. Under
+      `Domain.SCOTT`, each tick k is then a new computation with ports starting
+      at k. An async generator is created for tick k and stepped once: its one
+      `yield` receives `True` if the node is active at k and `Absent` if not,
+      and it is closed when it ends or yields again. It may ask
+      `nth_active_tick(o_port, n)` for the `n`-th tick after k at which its node
+      is active, which is read from the node's clock (a tick at or past the
+      horizon is never known). Under `Domain.KAHN` the mark is ignored.
 
   Returns:
     A Stage-1 node constructor (or decorator when `step_func is None`).
@@ -1602,6 +1680,8 @@ def psyre_loop(
     _require_callable_target(fn, 'psyre_loop')
     if stateful:
       setattr(fn, '_psyre_stateful', True)
+    if any_order:
+      setattr(fn, '_psyre_any_order', True)
 
     def wrapper(*args: Any, **kwargs: Any) -> Any:
       return require_builder().add_loop_node(
@@ -1985,8 +2065,9 @@ def make_primitive(
   """Creates a Stage-1 primitive dispatcher for `name`."""
 
   def dispatch(*args, **kwargs) -> Any:
-    timing = require_builder().timing or Timing.SYNC
-    prim = primitives_registry.get(timing, {}).get(name)
+    builder = require_builder()
+    timing = builder.timing or Timing.SYNC
+    prim = _registered_primitive(timing, builder.domain, name)
     if prim is None:
       raise RuntimeError(
           f'{name} is not supported under Timing.{timing.name}.'

@@ -18,9 +18,11 @@ orders the lowered nodes with
 [`causal_node_order`](analysis.md#causal_node_order), and runs them on a
 `ScottEngine` instead of one `asyncio.Task` per node.
 
-The step functions are those of `Domain.KAHN`. They use a `ScottPort` in
-place of a [`StreamPort`](stream.md#streamport), and reach the engine through
-[`common.pull`](common.md#runtime-execution--decorators).
+The step functions are those of `Domain.KAHN`, except `post`, which has its
+own in [`sync_scott_primitives`](sync_scott_primitives.md). They use a
+`ScottPort` in place of a [`StreamPort`](stream.md#streamport), and reach the
+engine through [`common.pull`](common.md#runtime-execution--decorators) and
+[`common.nth_active_tick`](common.md#later-active-ticks-nth_active_tick).
 
 ## Design & Key Invariants
 
@@ -45,7 +47,8 @@ drives with `send`. `ScottEngine._runs_per_tick(node)` chooses how a node
 runs:
 
 - **Per tick**: When tick `k` opens, a new computation calls the step
-  function once, with new ports at index `k`. This applies to a node without
+  function once, with new ports at index `k`. This applies to a step function
+  marked `@psyre_loop(any_order=True)`, such as `post`, and to a node without
   memory whose step function is a standard reader (`is_standard_reader`): a
   built-in primitive (`when`, `whennot`, `merge`, `switch`, the
   [`common_primitives`](common_primitives.md)), a step function made by
@@ -56,9 +59,10 @@ runs:
   whole run, on ports created once at index `0`, as `Scheduler._run_node`
   does. At each tick, it waits until the tick is open, then calls the step
   function once, or steps its async generator once. This applies to every
-  other node: nodes with memory (such as `fby`, `pre`, `post`, `counter`,
+  other node: nodes with memory (such as `fby`, `pre`, `counter`,
   `@psyre_sequ` functions, and the `static_stream` and `reset_latch` nodes of
-  `lower_resets`) and every `@psyre_loop` step function.
+  `lower_resets`) and every `@psyre_loop` step function not marked
+  `any_order`.
 
 ### Opening Ticks & Order of Work
 
@@ -80,12 +84,12 @@ runs:
   queue, and each one reads it again.
 - A step function may await only `pull`
   ([`common.pull`](common.md#runtime-execution--decorators), `pull_all`,
-  `Scheduler.pull`, or `port.pull()`), directly or through the coroutines and
-  async generators it awaits. Any other suspension (such as
-  `await asyncio.sleep(0)`, which works under `Domain.KAHN`) fails the run
-  with `RuntimeError` (`'<node> awaited <request> at tick <k>; under
-  Domain.SCOTT an operator may only await psyre.common.pull() or
-  pull_all().'`).
+  `Scheduler.pull`, or `port.pull()`) and `nth_active_tick`, directly or
+  through the coroutines and async generators it awaits. Any other suspension
+  (such as `await asyncio.sleep(0)`, which works under `Domain.KAHN`) fails
+  the run with `RuntimeError` (`'<node> awaited <request> at tick <k>; under
+  Domain.SCOTT an operator may only await psyre.common.pull(), pull_all() or
+  nth_active_tick().'`).
 
 ### `ScottPort` vs. `StreamPort`
 
@@ -97,8 +101,8 @@ runs:
   slot under the cursor is unfilled.
 - `push(value)` fills the slot under the cursor, at any tick.
 - A static stream is read from its static sequence and is never `UNREADY`.
-- Nothing is evicted, and `index` may be set, as `post` does on a static
-  input.
+- Nothing is evicted, and `index` may be set, as `post` does to read its
+  input at a later tick.
 
 ### Start Flag of Step Functions with Memory
 
@@ -109,11 +113,31 @@ runs:
   and sends it with `asend`: `True` to restart, `False` to continue, `Absent`
   on an inactive tick. The generator is closed (`aclose()`) when the driver
   ends.
+- **Per tick** (an async generator marked `any_order`): The computation at
+  tick `k` reads the reset ports at `k`, creates a generator for `k` only,
+  primes it, and sends it one flag: `True` if the node is active at `k`,
+  `Absent` if not. The generator is closed when it ends or yields again.
 - **A generator that stops** (`asend` raises `StopAsyncIteration`) ends its
-  driver. For [`post`](sync_primitives.md#lookahead-post--one-time-priming),
-  this is a clean end: its slots from that tick on stay unfilled. For any
-  other node, the run fails with `RuntimeError` (`'Stateful node <name>
-  generator stopped unexpectedly.'`).
+  driver. For the `post` of
+  [`sync_primitives`](sync_primitives.md#lookahead-post--one-time-priming),
+  when a program calls it directly, this is a clean end: its slots from that
+  tick on stay unfilled. For any other node, the run fails with `RuntimeError`
+  (`'Stateful node <name> generator stopped unexpectedly.'`).
+
+### Active Ticks (`nth_active_tick`)
+
+At tick `k`, an async generator marked `any_order` may call
+`await common.nth_active_tick(o_port, n)`: the `n`-th tick after `k` at which
+its node is active. The answer comes from the node's clock.
+
+- On the base clock, it is `k + n`, read from no slot.
+- On a subclock, the node is active at a tick when the condition of every
+  step of its clock is present there and selects the node. The engine reads
+  these conditions ([`ClockCondition`](#clockcondition)) outermost first and
+  stops at the first that is `Absent` or does not select the node.
+- Whether the node is active at a tick at or past the horizon is never known,
+  on the base clock too. When the count reaches the horizon, the computation
+  waits until the run ends, and its slot stays unfilled.
 
 ### End of a Run & Errors
 
@@ -141,9 +165,9 @@ arguments and horizon:
 
 - **Values**: Every value of the `Domain.KAHN` run (every trace entry but
   `Bottom`) is also computed, and equal, by the `Domain.SCOTT` run, provided
-  the program has no impure operator, every step function awaits only `pull`,
-  and no operator raises on a value that only the Scott run computes. The
-  Scott run may compute more values.
+  the program has no impure operator, every step function awaits only `pull`
+  or `nth_active_tick`, and no operator raises on a value that only the Scott
+  run computes. The Scott run may compute more values.
 - **`Bottom` and `deadlocked`**: A `Domain.KAHN` run stops a node at its
   first missing value and pads the rest of its trace with `Bottom`, or returns
   shorter traces and sets `deadlocked` on a deadlock. A Scott run has
@@ -203,6 +227,18 @@ One node at `tick`, for a node run per tick, or the driver of a node run in
 tick order, `tick` being the tick it computes. `waiting` is the slot it waits
 on, or `None`.
 
+### `ClockCondition`
+
+```python
+class ClockCondition(NamedTuple):
+    stream: Stream
+    selects: Callable[[Any], bool]
+```
+
+Condition of one step of a node's clock: the node is active at a tick only if
+the slot of `stream` there is present and `selects` it (see
+[Active Ticks](#active-ticks-nth_active_tick)).
+
 ### `ScottEngine`
 
 ```python
@@ -213,6 +249,7 @@ class ScottEngine:
         horizon: int,
         *,
         is_standard_reader: Callable[[Node], bool],
+        clock_conditions: dict[int, tuple[ClockCondition, ...]] | None = None,
     ) -> None
 ```
 
@@ -220,6 +257,10 @@ Runs the nodes of a lowered `Timing.SYNC` graph slot by slot up to `horizon`.
 `nodes` holds every node of the graph, in causal order. `is_standard_reader`
 is the scheduler's test of a standard reader (see
 [Two Ways to Run a Node](#two-ways-to-run-a-node-_runs_per_tick)).
+`clock_conditions` maps the output stream id of each async generator run per
+tick to the conditions of the steps of its clock, outermost first (an empty
+tuple on the base clock); a missing entry raises `ValueError` (`'No clock
+conditions given for <node>, run per tick.'`).
 
 - `run() -> None`: Opens every tick below the horizon, runs each to
   completion, then closes the unfinished computations; raises
@@ -227,6 +268,12 @@ is the scheduler's test of a standard reader (see
   [End of a Run & Errors](#end-of-a-run--errors)).
 - `async def pull(port: ScottPort) -> Any`: Reads the slot under `port`,
   waiting until it is filled.
+- `async def nth_active_tick(stream: Stream, tick: int, n: int) -> int`: The
+  `n`-th tick after `tick` at which the node whose output is `stream` is
+  active (see [Active Ticks](#active-ticks-nth_active_tick)); raises
+  `RuntimeError` (`'nth_active_tick() needs the output port of an async
+  generator step function marked @psyre_loop(any_order=True); got a port of
+  <stream>.'`) when `stream` has no entry in `clock_conditions`.
 - `fill(stream: Stream, index: int, value: Any) -> None`: Fills slot
   `(stream, index)` and queues the computations waiting on it.
 - `slots_of(stream: Stream) -> dict[int, Any]`: Filled slots of dynamic
@@ -238,6 +285,7 @@ is the scheduler's test of a standard reader (see
 
 ## See Also
 
-- [`psyre.scheduler`](scheduler.md#scott-domain-runs-domainscott) — Engine selection and trace extraction
-- [`psyre.common`](common.md#execution-settings-timing--domain) — `Timing` and `Domain`, `pull`, and `next_start_flag`
+- [`psyre.scheduler`](scheduler.md#scott-domain-runs-domainscott) — Engine selection, clock conditions, and trace extraction
+- [`psyre.common`](common.md#execution-settings-timing--domain) — `Timing` and `Domain`, `pull`, `nth_active_tick`, `any_order`, and `next_start_flag`
 - [`psyre.stream`](stream.md#streamport) — `StreamPort`, whose interface `ScottPort` follows
+- [`psyre.sync_scott_primitives`](sync_scott_primitives.md) — The per-tick `post` of `Domain.SCOTT`, and recurrences through `post`

@@ -51,6 +51,7 @@ from psyre import automaton
 from psyre import kahn_primitives as _kahn_primitives  # pylint: disable=unused-import
 from psyre import match
 from psyre import sync_primitives as _sync_primitives  # pylint: disable=unused-import
+from psyre import sync_scott_primitives as _sync_scott_primitives  # pylint: disable=unused-import
 from psyre.analysis import (
     CausalityError,
     causal_node_order,

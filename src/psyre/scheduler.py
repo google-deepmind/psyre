@@ -53,6 +53,7 @@ from psyre.common import (
     accepts_semantics,
     active_builder,
     active_scheduler,
+    is_any_order_step_func,
     is_builtin_primitive_step,
     logger,
     next_start_flag,
@@ -67,7 +68,7 @@ from psyre.graph import (
     Node,
     map_output_leaves,
 )
-from psyre.scott import ScottEngine
+from psyre.scott import ClockCondition, ScottEngine
 from psyre.stream import Stream, StreamPort
 
 # pylint: enable=g-importing-member,g-multiple-import
@@ -87,6 +88,41 @@ def _is_standard_reader(node: Node) -> bool:
       or hasattr(step_func, '_psyre_inst_func')
       or bool(getattr(step_func, '_psyre_standard_reader', False))
   )
+
+
+def _clock_conditions(
+    graph: Graph, nodes: Iterable[Node]
+) -> dict[int, tuple[ClockCondition, ...]]:
+  """Returns the clock conditions of the nodes that `ScottEngine` asks.
+
+  These are the nodes with memory whose step function is marked `any_order`:
+  run per tick, they may ask for a later tick at which they are active
+  (`common.nth_active_tick`), which the engine reads from their clock. The
+  clocks of the lowered `graph` are analysed only if it has such a node.
+
+  Args:
+    graph: The lowered graph.
+    nodes: Its nodes.
+
+  Returns:
+    For each such node, by the id of its output stream, the condition of every
+    step of its clock, outermost first: an empty tuple for the base clock.
+  """
+  per_tick = [
+      node
+      for node in nodes
+      if node.is_stateful and is_any_order_step_func(node.step_func)
+  ]
+  if not per_tick:
+    return {}
+  clocks = check_clocks(graph)
+  conditions: dict[int, tuple[ClockCondition, ...]] = {}
+  for node in per_tick:
+    conditions[node.output.id] = tuple(
+        ClockCondition(step.selector, step.to_when_selector())
+        for step in clocks.node_clock(node).steps
+    )
+  return conditions
 
 
 def _normalize_streams_arg(
@@ -534,7 +570,7 @@ class Scheduler:
 
     ordered_nodes = causal_node_order(exec_graph)
     if self._domain is Domain.SCOTT:
-      return self._execute_scott(ordered_nodes, named)
+      return self._execute_scott(exec_graph, ordered_nodes, named)
     # Skip fusion when ASYNC runs with `clock_calculus=False` so unchecked,
     # intentionally starved sibling merges preserve exact deadlock behavior.
     if self._timing is Timing.SYNC or clocks is not None:
@@ -672,12 +708,16 @@ class Scheduler:
 
   def _execute_scott(
       self,
+      exec_graph: Graph,
       ordered_nodes: tuple[Node, ...],
       named: dict[str, Stream] | None,
   ) -> Any:
     """Runs lowered `ordered_nodes` on a `ScottEngine` and extracts traces."""
     engine = ScottEngine(
-        ordered_nodes, self._horizon, is_standard_reader=_is_standard_reader
+        ordered_nodes,
+        self._horizon,
+        is_standard_reader=_is_standard_reader,
+        clock_conditions=_clock_conditions(exec_graph, ordered_nodes),
     )
     self._running = True
     self._scott = engine
@@ -703,6 +743,19 @@ class Scheduler:
       return await port.pull()
     finally:
       self._blocked.pop(task, None)
+
+  async def nth_active_tick(self, port: StreamPort, n: int) -> int:
+    """Forwards `common.nth_active_tick` to the `ScottEngine` of the run.
+
+    Returns:
+      The `n`-th tick after the cursor of `port` at which its node is active.
+
+    Raises:
+      RuntimeError: If the run is not under `Domain.SCOTT`.
+    """
+    if self._scott is None:
+      raise RuntimeError('nth_active_tick() requires a Domain.SCOTT run.')
+    return await self._scott.nth_active_tick(port.stream, port.index, n)
 
   def _complete_task(self) -> None:
     """Marks the current task completed and checks remaining tasks."""

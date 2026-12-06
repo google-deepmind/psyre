@@ -22,9 +22,10 @@ node run per tick) or its driver (a node run in tick order); see
 `ScottEngine._runs_per_tick`. A computation that reads an unfilled slot waits
 until the slot is filled.
 
-The step functions are those of `Domain.KAHN`, on `ScottPort`s. A step
-function may await only `psyre.common.pull`. After a run, the unfilled slots
-read as `Bottom`.
+The step functions are those of `Domain.KAHN`, on `ScottPort`s, except
+`post` (`psyre.sync_scott_primitives`). A step function may await only
+`psyre.common.pull` and `psyre.common.nth_active_tick`. After a run, the
+unfilled slots read as `Bottom`.
 """
 
 from __future__ import annotations
@@ -33,7 +34,7 @@ import collections
 from collections.abc import Callable, Coroutine, Generator, Sequence
 import inspect
 import logging
-from typing import Any
+from typing import Any, NamedTuple
 
 # pylint: disable=g-importing-member,g-multiple-import
 from psyre.common import (
@@ -41,6 +42,7 @@ from psyre.common import (
     Bottom,
     UNREADY,
     format_tag,
+    is_any_order_step_func,
     logger,
     next_start_flag,
 )
@@ -57,6 +59,21 @@ from psyre.stream import Stream
 SlotKey = tuple[int, int]
 
 _DEBUG = logging.DEBUG
+
+
+class ClockCondition(NamedTuple):
+  """Condition of one step of a node's clock.
+
+  The node is active at tick t when every condition of its clock, read at t,
+  is present and selects it.
+
+  Attributes:
+    stream: Condition stream of the step.
+    selects: Returns True for a value of `stream` that selects the node.
+  """
+
+  stream: Stream
+  selects: Callable[[Any], bool]
 
 
 class _Wait:
@@ -228,6 +245,7 @@ class ScottEngine:
       horizon: int,
       *,
       is_standard_reader: Callable[[Node], bool],
+      clock_conditions: dict[int, tuple[ClockCondition, ...]] | None = None,
   ):
     """Initializes an engine.
 
@@ -236,6 +254,13 @@ class ScottEngine:
       horizon: Number of ticks to open.
       is_standard_reader: The scheduler's test that a node reads its ports with
         known cursor rules (`Scheduler`'s `_is_standard_reader`).
+      clock_conditions: For each node with memory run per tick, by the id of
+        its output stream, the conditions of the steps of its clock,
+        outermost first (an empty tuple on the base clock).
+
+    Raises:
+      ValueError: If a node with memory run per tick has no entry in
+        `clock_conditions`.
     """
     self._nodes: tuple[Node, ...] = tuple(nodes)
     self._horizon: int = horizon
@@ -243,6 +268,16 @@ class ScottEngine:
     self._in_order: frozenset[int] = frozenset(
         node.id for node in self._nodes if not self._runs_per_tick(node)
     )
+    self._clock_conditions = dict(clock_conditions or {})
+    for node in self._nodes:
+      if (
+          node.is_stateful
+          and node.id not in self._in_order
+          and node.output.id not in self._clock_conditions
+      ):
+        raise ValueError(
+            f'No clock conditions given for {node}, run per tick.'
+        )
     self._slots: dict[int, dict[int, Any]] = {
         node.output.id: {} for node in self._nodes
     }
@@ -254,12 +289,15 @@ class ScottEngine:
   def _runs_per_tick(self, node: Node) -> bool:
     """Returns True when `node` gets a new computation and new ports per tick.
 
-    That is when the node has no memory and is a standard reader. Every other
-    node runs its ticks in order, on ports kept for the whole run.
+    That is when its step function is marked `@psyre_loop(any_order=True)`,
+    or when the node has no memory and is a standard reader. Every other node
+    runs its ticks in order, on ports kept for the whole run.
 
     Args:
       node: Node of the lowered graph.
     """
+    if is_any_order_step_func(node.step_func):
+      return True
     return not node.is_stateful and self._is_standard_reader(node)
 
   def slots_of(self, stream: Stream) -> dict[int, Any]:
@@ -282,6 +320,51 @@ class ScottEngine:
     while (value := port.try_pull_ready()) is UNREADY:
       await _Wait((port.stream.id, port.index))
     return value
+
+  async def nth_active_tick(self, stream: Stream, tick: int, n: int) -> int:
+    """Returns the `n`-th tick after `tick` at which a node is active.
+
+    Answers `psyre.common.nth_active_tick` for the node whose output is
+    `stream`, an async generator marked `@psyre_loop(any_order=True)`. The
+    answer comes from the node's clock. On the base clock it is `tick + n`,
+    read from no slot. On a subclock, at each tick after `tick`, the
+    conditions of the clock are read outermost first, up to the first that is
+    `Absent` or does not select the node. When the count reaches the horizon,
+    on the base clock too, the computation waits for the node's own slot
+    there, which is never filled.
+
+    Args:
+      stream: Output stream of the node.
+      tick: Tick from which to count, the one the node computes.
+      n: Number of active ticks to count after `tick`.
+
+    Returns:
+      The `n`-th tick after `tick` at which the node is active.
+
+    Raises:
+      RuntimeError: If `stream` is not the output of such a node.
+    """
+    if stream.id not in self._clock_conditions:
+      tag = stream._debug_tag()  # pylint: disable=protected-access
+      raise RuntimeError(
+          'nth_active_tick() needs the output port of an async generator '
+          'step function marked @psyre_loop(any_order=True); got a port of '
+          f'{tag}.'
+      )
+    conditions = self._clock_conditions[stream.id]
+    if not conditions and tick + n < self._horizon:
+      return tick + n
+    while n:
+      tick += 1
+      if tick >= self._horizon:
+        await _Wait((stream.id, tick))
+      for condition in conditions:
+        value = await self.pull(ScottPort(self, condition.stream, tick))
+        if value is Absent or not condition.selects(value):
+          break
+      else:
+        n -= 1
+    return tick
 
   def fill(self, stream: Stream, index: int, value: Any) -> None:
     """Fills slot `(stream, index)` and schedules the computations it wakes.
@@ -321,10 +404,11 @@ class ScottEngine:
     Raises:
       ExceptionGroup: Holding the first error raised while computing a slot
         (by a step function, by the generator of a node other than `post`
-        that stops, or by a step function awaiting anything but `pull`), then
-        the errors raised while closing (a step function raising, or awaiting,
-        in a `finally` clause), as the `asyncio.TaskGroup` of the Kahn engine
-        does. Errors raised while closing also fail the run on their own.
+        that stops, or by a step function awaiting anything but `pull` or
+        `nth_active_tick`), then the errors raised while closing (a step
+        function raising, or awaiting, in a `finally` clause), as the
+        `asyncio.TaskGroup` of the Kahn engine does. Errors raised while
+        closing also fail the run on their own.
     """
     for node in self._nodes:
       if node.id in self._in_order:
@@ -373,8 +457,8 @@ class ScottEngine:
     if not isinstance(request, _Wait):
       raise RuntimeError(
           f'{comp.node} awaited {request!r} at tick {comp.tick}; under '
-          'Domain.SCOTT an operator may only await psyre.common.pull() or '
-          'pull_all().'
+          'Domain.SCOTT an operator may only await psyre.common.pull(), '
+          'pull_all() or nth_active_tick().'
       )
     if request.key is None:
       self._parked[comp.node.id] = comp
@@ -383,12 +467,36 @@ class ScottEngine:
       self._waiters.setdefault(request.key, []).append(comp)
 
   async def _compute(self, node: Node, tick: int) -> None:
-    """Computes per-tick `node` at `tick`, with ports starting at `tick`."""
-    await node.step_func(
-        ScottPort(self, node.output, tick),
-        *(ScottPort(self, s, tick) for s in node.inputs),
-        **node.kwargs,
-    )
+    """Computes `node`, run per tick, at `tick`, with ports starting at `tick`.
+
+    The async generator of a node with memory is created for this tick only
+    and stepped once: its one `yield` receives `True` if the node is active at
+    `tick`, `Absent` if not. It is closed when it ends or yields again.
+
+    Args:
+      node: Node run per tick.
+      tick: Tick computed.
+    """
+    o_port = ScottPort(self, node.output, tick)
+    in_ports = [ScottPort(self, s, tick) for s in node.inputs]
+    if not node.is_stateful:
+      await node.step_func(o_port, *in_ports, **node.kwargs)
+      return
+    reset_values = [
+        await self.pull(ScottPort(self, s, tick)) for s in node.resets
+    ]
+    active, _ = next_start_flag(True, reset_values)
+    agen = node.step_func(o_port, *in_ports, **node.kwargs)
+    try:
+      try:
+        await anext(agen)
+        await agen.asend(active)
+      except StopAsyncIteration:
+        pass
+    finally:
+      # The generator is closed here. If the run ends or fails while it waits
+      # for a slot, `_abandon` unwinds the generator first and this is a no-op.
+      await agen.aclose()
 
   async def _tick_open(self, driver: Computation, tick: int) -> None:
     """Waits until `tick` is open, then marks `driver` as computing it."""
@@ -402,8 +510,9 @@ class ScottEngine:
     The async generator of a node with memory is created once and stepped once
     per tick with the `start` flag derived from its resets; any other step
     function is called once per tick, as `Scheduler._run_node` does. As there,
-    a generator that stops is a clean end for `post` only: the driver finishes,
-    and the slots of the node from that tick on stay unfilled.
+    a generator that stops is a clean end for `post` only (the `post` of
+    `psyre.sync_primitives`, called directly): the driver finishes, and the
+    slots of the node from that tick on stay unfilled.
 
     Args:
       driver: The node's driver, updated with the tick it computes.

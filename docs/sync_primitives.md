@@ -12,7 +12,9 @@ at import time via `register_primitives(Timing.SYNC, sys.modules[__name__])`.
 User code normally invokes primitives through top-level `psyre` (which
 dispatches dynamically to the active `GraphBuilder`'s semantics); importing
 `psyre.sync_primitives` directly is mainly needed by runtime internals or custom
-extensions.
+extensions. Under `Domain.SCOTT`, `post` is replaced by the per-tick step
+function of [`psyre.sync_scott_primitives`](sync_scott_primitives.md); every
+other primitive here runs in both domains.
 
 Under `Semantics.SYNC`, every stream carries one slot per base-clock tick up to
 the execution horizon: active ticks carry present payloads and inactive subclock
@@ -75,6 +77,11 @@ branches.
   payloads).
 
 ### Lookahead (`post`) & One-Time Priming
+
+This is the `post` of `Domain.KAHN`, under both timings (`kahn_primitives`
+re-exports it); `Domain.SCOTT` uses
+[its own](sync_scott_primitives.md#per-tick-post-any_order), which computes
+each tick on its own.
 
 - `post` stays registered as a stateful async generator so `Scheduler` delivers
   `start is Absent` on inactive subclock ticks (pushing `Absent` without moving
@@ -169,5 +176,6 @@ branches.
 ## See Also
 
 - [`psyre.kahn_primitives`](kahn_primitives.md) — Asynchronous KPN counterparts
+- [`psyre.sync_scott_primitives`](sync_scott_primitives.md) — The `post` that replaces this one under `Domain.SCOTT`
 - [`psyre.common`](common.md) — Primitive dispatchers, `RingBuffer`, and `prepare_*` validators
 - [`psyre.clock`](clock.md) — Static synchronous clock rules enforced on every primitive

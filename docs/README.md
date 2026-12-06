@@ -23,7 +23,7 @@ Finalized Graph IR (Nodes + single-assignment Streams)  [graph.py]
   │
   ▼  Pre-execution lowering: lower_resets(graph, clocks)  [builder.py]
   │
-  ▼  Stage 2: Scheduler.run_graph()  [scheduler.py, scott.py, sync_primitives.py, kahn_primitives.py]
+  ▼  Stage 2: Scheduler.run_graph()  [scheduler.py, scott.py, sync_primitives.py, sync_scott_primitives.py, kahn_primitives.py]
 Post-run traces (list[Any] / PyTree) + trace helpers     [trace.py]
 ```
 
@@ -57,8 +57,10 @@ Post-run traces (list[Any] / PyTree) + trace helpers     [trace.py]
   which computes each value of a stream once, in any order. Over the same
   horizon, every value its `Domain.KAHN` run computes is computed, and equal,
   by its `Domain.SCOTT` run, provided the program has no impure operator,
-  every step function awaits only `pull`, and no operator raises on a value
-  that only the Scott run computes.
+  every step function awaits only `pull` or `nth_active_tick`, and no operator
+  raises on a value that only the Scott run computes. Recurrences through
+  `post` run in the Scott domain only, with `causality_analysis=False`
+  ([`psyre.sync_scott_primitives`](sync_scott_primitives.md#recurrences-through-post)).
 - **Step-function identity over string matching**: Primitives and pure
   combinational operators are identified by step-function identity and metadata
   (`Node.is_primitive`, `common.same_step_func`) rather than `node.op` strings,
@@ -143,6 +145,7 @@ their respective submodules.)*
 | `psyre.trace` | [trace.md](trace.md) | Post-run `is_present`, `is_absent`, `is_bottom`, `present_values`, `format_cell`, `format_chronogram`, `print_chronogram` |
 | `psyre.sync_primitives` | [sync_primitives.md](sync_primitives.md) | Synchronous `Absent`-propagating primitive kernels (`Semantics.SYNC`) |
 | `psyre.kahn_primitives` | [kahn_primitives.md](kahn_primitives.md) | Asynchronous KPN primitive kernels (`Semantics.KAHN`) |
+| `psyre.sync_scott_primitives` | [sync_scott_primitives.md](sync_scott_primitives.md) | Synchronous primitive step functions of `Domain.SCOTT`: the per-tick `post` |
 | `psyre.graph` | [graph.md](graph.md) | Pure Stage-1 `Graph` and `Node` IR, alias compression, selector canonicalization, cloning |
 | `psyre.analysis` | [analysis.md](analysis.md) | Static instantaneous causality checking and topological ordering |
 | `psyre.clock` | [clock.md](clock.md) | Colaço-Pouzet constraint-based clock unification, `Clock`, `ClockStep`, `ClockAnalysis` |
@@ -151,7 +154,7 @@ their respective submodules.)*
 | `psyre.match` | [match.md](match.md) | Clocked pattern matching (`match`/`case`/`default`), `last`, arm confinement & lowering |
 | `psyre.automaton` | [automaton.md](automaton.md) | Hierarchical mode automata (`automaton`/`state`/`until`/`unless`) |
 | `psyre.scheduler` | [scheduler.md](scheduler.md) | Stage-2 `asyncio` `Scheduler`, sibling-`merge` fusion, EOF/deadlock handling, eviction, trace extraction, `Domain.SCOTT` dispatch |
-| `psyre.scott` | [scott.md](scott.md) | Stage-2 Scott-domain engine for `Timing.SYNC`: slot table, per-tick and tick-order computations, `ScottPort` |
+| `psyre.scott` | [scott.md](scott.md) | Stage-2 Scott-domain engine for `Timing.SYNC`: slot table, per-tick and tick-order computations, `ScottPort`, active ticks from clocks |
 
 ### Visualization & Experimental Equations
 

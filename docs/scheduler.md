@@ -117,12 +117,29 @@ stream receives `out_s.configure_eviction(readers)`:
   `Timing.SYNC` run and orders the lowered nodes with `causal_node_order`. When
   `self._domain is Domain.SCOTT`, `_execute_scott` then runs them on a
   [`ScottEngine`](scott.md#scottengine), passing `_is_standard_reader` as its
-  `is_standard_reader`, and extracts traces, instead of spawning tasks: no
+  `is_standard_reader` and the clock conditions below as its
+  `clock_conditions`, and extracts traces, instead of spawning tasks: no
   event loop, no sibling-`merge` fusion, no `Stream` buffer, no eviction, and
   no deadlock detection (`deadlocked` stays `False`).
+- **Clock conditions (`_clock_conditions`)**: The stateful nodes whose step
+  function is marked `@psyre_loop(any_order=True)` (such as `post` under
+  `Domain.SCOTT`) [run per tick](scott.md#two-ways-to-run-a-node-_runs_per_tick)
+  and may ask for their later active ticks. Only when the lowered graph has such
+  a node, `_clock_conditions` runs one more `check_clocks` on it and gives, by
+  the id of each such node's output stream, the condition of every step of its
+  clock, outermost first, as a tuple of
+  [`ClockCondition`](scott.md#clockcondition) (`ClockStep.selector` and
+  `ClockStep.to_when_selector()`): an empty tuple on the base clock
+  ([Active Ticks](scott.md#active-ticks-nth_active_tick)).
 - **`pull`**: `Scheduler.pull(port)` first tries `port.try_pull_ready()`;
   during a Scott run, an unfilled slot is forwarded to
   `ScottEngine.pull`, which suspends the computation until the slot is filled.
+- **`nth_active_tick`**: `Scheduler.nth_active_tick(port, n)`, reached from
+  [`common.nth_active_tick`](common.md#later-active-ticks-nth_active_tick),
+  forwards to `ScottEngine.nth_active_tick(port.stream, port.index, n)`, and
+  raises `RuntimeError('nth_active_tick() requires a Domain.SCOTT run.')` when
+  no Scott engine runs (in a `Domain.KAHN` run, inside the `TaskGroup`'s
+  `ExceptionGroup`).
 - **Traces**: While the engine exists, `extract_traces` reads
   `ScottEngine.trace`: exactly `horizon` entries per stream, `Bottom` wherever
   a slot was left unfilled, and `pad_bottom` plays no role. Streams requested
@@ -207,6 +224,10 @@ class Scheduler:
     [`common.pull`](common.md#runtime-execution--decorators); during a
     `Domain.SCOTT` run, forwards a slot not filled yet to
     [`ScottEngine.pull`](scott.md#scottengine).
+  - `async def nth_active_tick(port: StreamPort, n: int) -> int`: Forwards
+    [`common.nth_active_tick`](common.md#later-active-ticks-nth_active_tick)
+    to the `ScottEngine` of the run (`RuntimeError` outside a `Domain.SCOTT`
+    run).
 
 ## See Also
 
