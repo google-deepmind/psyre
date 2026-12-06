@@ -41,7 +41,7 @@ from psyre.clock import check_clocks
 from psyre.common import (
     Absent,
     Bottom,
-    Semantics,
+    Timing,
     fby,
     ifthenelse,
     is_,
@@ -80,7 +80,7 @@ class PsyreJaxJitTest(absltest.TestCase):
       gw = when(c, w + jnp.zeros((2, 2)))
       return {'gated': jf(gx, gw, scale=2.0)}
 
-    g = build_graph(prog, semantics=Semantics.SYNC, optimize=True)
+    g = build_graph(prog, timing=Timing.SYNC, optimize=True)
     # Zero Stage-1 tracing on lazy `jit`!
     self.assertEqual(trace_count[0], 0)
     clocks = check_clocks(g)
@@ -152,7 +152,7 @@ class PsyreJaxJitTest(absltest.TestCase):
       sq = pjax.jnp.square(h3)
       return {'acc': acc, 'nxt': nxt, 'sq': sq}
 
-    orig = build_graph(prog, semantics=Semantics.SYNC, optimize=True)
+    orig = build_graph(prog, timing=Timing.SYNC, optimize=True)
     orig_count = len(orig.nodes)
     fused, islands = pjax.fuse_jit_islands(orig)
     self.assertLen(islands, 1)
@@ -192,7 +192,7 @@ class PsyreJaxJitTest(absltest.TestCase):
       out = pjax.jnp.square(c)
       return {'out': out}
 
-    orig = build_graph(prog, semantics=Semantics.SYNC, optimize=True)
+    orig = build_graph(prog, timing=Timing.SYNC, optimize=True)
     fused, islands = pjax.fuse_jit_islands(orig)
     check_causality(fused)
     check_clocks(fused)
@@ -223,7 +223,7 @@ class PsyreJaxJitTest(absltest.TestCase):
       mx = pjax.jnp.sum(x).max(pjax.jnp.prod(x))
       return {'res': m.res, 'host': host_out, 'tag': tag_mux, 'mx': mx}
 
-    orig = build_graph(prog, semantics=Semantics.SYNC, optimize=True)
+    orig = build_graph(prog, timing=Timing.SYNC, optimize=True)
     fused, islands = pjax.fuse_jit_islands(orig)
     check_causality(fused)
     check_clocks(fused)
@@ -276,7 +276,7 @@ class PsyreJaxJitTest(absltest.TestCase):
           a.val = plax.cos(plax.mul(u_dyn, jnp.array(2.0, jnp.float32)))
       return a.val
 
-    ag = build_graph(auto_prog, semantics=Semantics.SYNC, optimize=True)
+    ag = build_graph(auto_prog, timing=Timing.SYNC, optimize=True)
     af, a_islands = pjax.fuse_jit_islands(ag)
     self.assertLen(a_islands, 2)
     check_causality(af)
@@ -286,12 +286,12 @@ class PsyreJaxJitTest(absltest.TestCase):
     for t in range(3):
       np.testing.assert_allclose(got_tr[t], ref_tr[t], atol=1e-5)
 
-    # Island fusion under Semantics.KAHN preserves trace equivalence.
+    # Island fusion under Timing.ASYNC preserves trace equivalence.
     kg = build_graph(
         lambda: plax.cos(
             plax.sin(Stream([jnp.array([1.0, 2.0], jnp.float32)]))
         ),
-        semantics=Semantics.KAHN,
+        timing=Timing.ASYNC,
     )
     kf, k_islands = pjax.fuse_jit_islands(kg)
     self.assertLen(k_islands, 1)
@@ -355,7 +355,7 @@ class PsyreJaxJitTest(absltest.TestCase):
       u = pjax.jnp.sin(x)
       return pjax.jnp.add(u, post(x, 1))
 
-    g_fp = build_graph(fby_post_prog, semantics=Semantics.SYNC)
+    g_fp = build_graph(fby_post_prog, timing=Timing.SYNC)
     got_fp = Scheduler.run_graph(pjax.jit_graph(g_fp), horizon=4)
     self.assertFalse(Scheduler.deadlocked)
     assert_close(got_fp, Scheduler.run_graph(g_fp, horizon=4), 3)
@@ -369,7 +369,7 @@ class PsyreJaxJitTest(absltest.TestCase):
       v = pjax.jnp.cos(fby(a, jnp.array(0.0, jnp.float32)))
       return u, v, pjax.jnp.add(u, a), pjax.jnp.add(pjax.jnp.sin(a), v)
 
-    g_eof = build_graph(eof_split_prog, semantics=Semantics.SYNC)
+    g_eof = build_graph(eof_split_prog, timing=Timing.SYNC)
     u_ref, v_ref, _, _ = Scheduler.run_graph(g_eof, horizon=4)
     u_got, v_got, _, _ = Scheduler.run_graph(pjax.jit_graph(g_eof), horizon=4)
     assert_close(u_got, u_ref, 4)
@@ -384,7 +384,7 @@ class PsyreJaxJitTest(absltest.TestCase):
           m.u = m.s = jnp.array(0.0, jnp.float32)
       return m.u, m.s
 
-    g_sub = build_graph(subclock_static_post_prog, semantics=Semantics.SYNC)
+    g_sub = build_graph(subclock_static_post_prog, timing=Timing.SYNC)
     assert_close(
         Scheduler.run_graph(pjax.jit_graph(g_sub), horizon=4)[0],
         Scheduler.run_graph(g_sub, horizon=4)[0],
@@ -396,7 +396,7 @@ class PsyreJaxJitTest(absltest.TestCase):
       p = post(Stream([1.0, 2.0, 3.0, 4.0]), 2)
       return u, pjax.jnp.add(u, p)
 
-    g_base = build_graph(base_static_post_prog, semantics=Semantics.SYNC)
+    g_base = build_graph(base_static_post_prog, timing=Timing.SYNC)
     u_base_got, s_base_got = Scheduler.run_graph(
         pjax.jit_graph(g_base), horizon=4
     )
@@ -432,7 +432,7 @@ class PsyreJaxJitTest(absltest.TestCase):
           Stream([{key_obj: 7}])[key_obj],
       )
 
-    g_sel = build_graph(selector_exit_prog, semantics=Semantics.SYNC)
+    g_sel = build_graph(selector_exit_prog, timing=Timing.SYNC)
     _, m_got, w_got, eq_got, idx_got, key_got = Scheduler.run_graph(
         pjax.jit_graph(g_sel), horizon=3
     )
@@ -458,7 +458,7 @@ class PsyreJaxJitTest(absltest.TestCase):
       unpacked = unpack_stream(packed, {'a': 0, 'b': 0})
       return pjax.jnp.add(unpacked['a'], unpacked['b'])
 
-    raw = build_graph(prog, semantics=Semantics.SYNC)
+    raw = build_graph(prog, timing=Timing.SYNC)
     fused, islands = pjax.fuse_jit_islands(raw)
     self.assertLen(islands, 1)
     self.assertIn('pack_stream', islands[0].node_names)
@@ -496,7 +496,7 @@ class PsyreJaxJitTest(absltest.TestCase):
           m.out,
       )
 
-    g_mix = build_graph(mixed_pack_prog, semantics=Semantics.SYNC)
+    g_mix = build_graph(mixed_pack_prog, timing=Timing.SYNC)
     _, t_got, l_got, tj_got, _, _, m_got = Scheduler.run_graph(
         pjax.jit_graph(g_mix), horizon=2
     )

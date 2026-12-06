@@ -13,16 +13,19 @@
 # limitations under the License.
 """Psyre reactive dataflow DSL in Python.
 
-Unifies synchronous Lustre / Lucid Synchrone semantics (`Semantics.SYNC`;
+Unifies synchronous Lustre / Lucid Synchrone semantics (`Timing.SYNC`;
 Halbwachs et al., *Proc. IEEE* 1991; Caspi & Pouzet, *ICFP* 1996; Hamon &
 Pouzet, *PPDP* 2000; Cohen et al., *POPL* 2006) with asynchronous deterministic
-Kahn Process Networks (`Semantics.KAHN`; Kahn, *IFIP* 1974; Kahn & MacQueen,
+Kahn Process Networks (`Timing.ASYNC`; Kahn, *IFIP* 1974; Kahn & MacQueen,
 *IFIP* 1977) and bidirectional ML dataflow extensions (`post` lookahead and
 bounded buffers; Potop-Butucaru, Cohen, Plotkin & Pompougnac, 2023,
-arXiv:2311.16977).
+arXiv:2311.16977). Independently of the timing, the domain says in which order
+the values of a stream are computed: in index order (`Domain.KAHN`, the
+default) or each on its own (`Domain.SCOTT`, under `Timing.SYNC`), so that a
+stream may be defined through `post` of itself.
 
 Top-level export tiers (see `__all__`):
-- **Core DSL & Streams:** `Stream`, `Absent`, `Bottom`, `Semantics`,
+- **Core DSL & Streams:** `Stream`, `Absent`, `Bottom`, `Timing`, `Domain`,
   `EMPTY_WORD`, `StaticWord`, `StaticSequence`, `repeat`, `word_concat`, 21 built-in
   primitives, and scalar/tuple math helpers (`axpy`, `exp`, `sumprod`, `tanh`,
   `random_stream`, `top2_softmax`, `grad_top2_softmax`).
@@ -47,10 +50,11 @@ Top-level export tiers (see `__all__`):
 __version__ = '0.1.0'
 
 # pylint: disable=g-importing-member,g-multiple-import
+from psyre import async_primitives as _async_primitives  # pylint: disable=unused-import
 from psyre import automaton
-from psyre import kahn_primitives as _kahn_primitives  # pylint: disable=unused-import
 from psyre import match
 from psyre import sync_primitives as _sync_primitives  # pylint: disable=unused-import
+from psyre import sync_scott_primitives as _sync_scott_primitives  # pylint: disable=unused-import
 from psyre.analysis import (
     CausalityError,
     causal_node_order,
@@ -71,8 +75,9 @@ from psyre.clock import (
 from psyre.common import (
     Absent,
     Bottom,
+    Domain,
     LazyThunk,
-    Semantics,
+    Timing,
     buffer,
     counter,
     current,
@@ -160,11 +165,12 @@ __all__ = (
     # Core DSL & Streams
     'Absent',
     'Bottom',
+    'Domain',
     'EMPTY_WORD',
-    'Semantics',
     'StaticSequence',
     'StaticWord',
     'Stream',
+    'Timing',
     'axpy',
     'buffer',
     'counter',

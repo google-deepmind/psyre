@@ -45,7 +45,8 @@ shares it immutably across all rendered expansion states:
   edges participating in an instantaneous causality cycle are highlighted in red
   (`gui.STYLE_CYCLE`, `CAUSALITY_CYCLE=true` in hover tooltips) and are never
   elided into net-reference stubs, making causality errors inspectable directly
-  in the schematic.
+  in the schematic. Cycles are those of the graph's domain: a cycle through
+  `post` is highlighted under `Domain.KAHN` only.
 - **Explicit stream aliases**: Preserves both the producer node name and any
   distinct explicit stream alias recorded via `Graph.stream_names()`, exposing
   both in tooltips.
@@ -191,6 +192,11 @@ chord-aligned routing and tracks a constrained-edge DAG during emission:
   output-side source port (`:e` in `LR`, `:s` in `TB`) unless an intra-rank
   grid compass port already applies, and a **plain destination endpoint** (no
   `:w`/`:n` compass constraint) to avoid hairpin U-turns around the target.
+- When `target_graph.domain` is `Domain.SCOTT`, the data input of `post` is a
+  delayed input too, so the arrow that closes a cycle through `post`, directly
+  or into a collapsed box, is dashed like one closing a cycle through `fby`.
+  `_DotBuilder._classify_input_edge` and `_GraphVizContext.is_box_back_edge`
+  apply this rule.
 - Reversed edge DOM IDs are recorded in `SchematicView.reversed_edge_ids` so
   [`gui.render_view_svg`](gui.md) restores the true producer-to-consumer
   `data-psyre-src` / `data-psyre-dst` attributes for interactive highlighting.
@@ -348,6 +354,10 @@ and `.save_html()`.
   automatically ancestor-closes `expanded_automata` and guarantees the requested
   initial state is present in the bundle. Validates `height_px` as a positive
   non-boolean `int` (`TypeError` / `ValueError`).
+- **Header badge**: Shows the graph's timing and domain (`SYNC + KAHN`,
+  `ASYNC + KAHN`, or `SYNC + SCOTT`; `Psyre` when
+  `target_graph.timing is None`) and its node count. The label reaches
+  [`psyre.gui`](gui.md#schematicbundle) as `SchematicBundle.semantics_label`.
 
 #### `render_html`
 

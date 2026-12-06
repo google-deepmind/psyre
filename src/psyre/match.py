@@ -403,7 +403,7 @@ def _lower_arms(builder: GraphBuilder) -> None:
         )
       if node_arms and not has_full_depth and scopes_to_steps(node_arms):
         # Anchor activation-clock cadence on stateful subclocked nodes so
-        # `Scheduler` delivers `Absent` (SYNC) / finite EOF (KAHN) even when
+        # `Scheduler` delivers `Absent` (SYNC) / finite EOF (ASYNC) even when
         # all user resets live on outer clocks or are polymorphic static.
         if base_false is None:
           base_false = Stream(False)

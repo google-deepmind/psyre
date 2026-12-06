@@ -26,9 +26,9 @@ from absl.testing import absltest
 
 import psyre
 # pylint: disable=g-importing-member,g-multiple-import
+from psyre import async_primitives
 from psyre import clock
 from psyre import common
-from psyre import kahn_primitives
 from psyre import math as psyre_math
 from psyre import optimization
 from psyre import static_stream as static_stream_lib
@@ -39,7 +39,7 @@ from psyre.common import (
     Absent,
     Bottom,
     LazyThunk,
-    Semantics,
+    Timing,
     active_scheduler,
     buffer,
     counter,
@@ -117,14 +117,14 @@ class GraphTest(absltest.TestCase):
     logger.setLevel(logging.WARNING)
 
   def _assert_opt_parity(self, prog_fn, *, horizon: int = 4) -> None:
-    """Asserts optimize=True matches optimize=False under SYNC and KAHN."""
-    for sem in (Semantics.SYNC, Semantics.KAHN):
-      with self.subTest(prog=prog_fn.__name__, semantics=sem):
+    """Asserts optimize=True matches optimize=False under SYNC and ASYNC."""
+    for sem in (Timing.SYNC, Timing.ASYNC):
+      with self.subTest(prog=prog_fn.__name__, timing=sem):
         raw_res = Scheduler.run(
-            prog_fn, horizon=horizon, semantics=sem, optimize=False
+            prog_fn, horizon=horizon, timing=sem, optimize=False
         )
         opt_res = Scheduler.run(
-            prog_fn, horizon=horizon, semantics=sem, optimize=True
+            prog_fn, horizon=horizon, timing=sem, optimize=True
         )
         self.assertEqual(
             tuple(_norm_trace(tr) for tr in opt_res),
@@ -143,7 +143,7 @@ class GraphTest(absltest.TestCase):
       Scheduler.run(
           prog_fn,
           horizon=horizon,
-          semantics=Semantics.SYNC,
+          timing=Timing.SYNC,
           optimize=optimize,
       )
     self.assertTrue(
@@ -158,11 +158,11 @@ class GraphTest(absltest.TestCase):
     )
 
   def _assert_sync_kahn(self, prog_fn, expected: Any, *, horizon: int) -> None:
-    """Asserts `prog_fn` produces `expected` under both SYNC and KAHN."""
-    for sem in (Semantics.SYNC, Semantics.KAHN):
-      with self.subTest(prog=prog_fn.__name__, semantics=sem):
+    """Asserts `prog_fn` produces `expected` under both SYNC and ASYNC."""
+    for sem in (Timing.SYNC, Timing.ASYNC):
+      with self.subTest(prog=prog_fn.__name__, timing=sem):
         self.assertEqual(
-            Scheduler.run(prog_fn, horizon=horizon, semantics=sem), expected
+            Scheduler.run(prog_fn, horizon=horizon, timing=sem), expected
         )
 
   def test_stage_one_graph_construction_and_wiring(self):
@@ -185,7 +185,7 @@ class GraphTest(absltest.TestCase):
     self.assertFalse(GraphBuilder.is_building())
     self.assertFalse(is_building())
     self.assertIsNone(GraphBuilder.current())
-    graph = build_graph(prog, semantics=Semantics.SYNC)
+    graph = build_graph(prog, timing=Timing.SYNC)
     self.assertFalse(GraphBuilder.is_building())
     self.assertFalse(is_building())
     self.assertIsNone(GraphBuilder.current())
@@ -226,7 +226,7 @@ class GraphTest(absltest.TestCase):
         graph.successors(fby_node, instantaneous_only=True), (add_node,)
     )
 
-    nxt_trace = Scheduler.run(prog, horizon=3, semantics=Semantics.SYNC)
+    nxt_trace = Scheduler.run(prog, horizon=3, timing=Timing.SYNC)
     self.assertEqual(nxt_trace, [10, 30, 60])
     self.assertLen(Scheduler.graph.nodes, 2)
     self.assertEqual(
@@ -248,7 +248,7 @@ class GraphTest(absltest.TestCase):
       rst = Stream([False, False, False, True, False])
 
     graph = build_graph(
-        prog, semantics=Semantics.SYNC, extra_roots=('y', 'doubled')
+        prog, timing=Timing.SYNC, extra_roots=('y', 'doubled')
     )
 
     gt_nodes = [n for n in graph.nodes if n.op == '__gt__']
@@ -278,13 +278,13 @@ class GraphTest(absltest.TestCase):
     # Under uniform static clock polymorphism, `rst` inside `case(True)` tracks
     # active ticks of `gate > 0` (t=0, 2, 3, 4), so `rst[3]=True` fires at t=4.
     sync_res = Scheduler.run(
-        prog, horizon=5, semantics=Semantics.SYNC, streams=('y', 'doubled')
+        prog, horizon=5, timing=Timing.SYNC, streams=('y', 'doubled')
     )
     self.assertEqual(sync_res['y'], [0, Absent, 1, 2, 0])
     self.assertEqual(sync_res['doubled'], [0, Absent, 2, 4, 0])
 
     kahn_res = Scheduler.run(
-        prog, horizon=5, semantics=Semantics.KAHN, streams=('y', 'doubled')
+        prog, horizon=5, timing=Timing.ASYNC, streams=('y', 'doubled')
     )
     self.assertFalse(Scheduler.deadlocked)
     self.assertEqual(kahn_res['y'], [0, 1, 2, 0])
@@ -300,10 +300,10 @@ class GraphTest(absltest.TestCase):
       cnt = counter(start=1, name='cnt')
       return sampled, merged, cnt
 
-    kahn_graph = build_graph(prog, semantics=Semantics.KAHN)
-    sync_graph = build_graph(prog, semantics=Semantics.SYNC)
-    self.assertEqual(kahn_graph.semantics, Semantics.KAHN)
-    self.assertEqual(sync_graph.semantics, Semantics.SYNC)
+    kahn_graph = build_graph(prog, timing=Timing.ASYNC)
+    sync_graph = build_graph(prog, timing=Timing.SYNC)
+    self.assertEqual(kahn_graph.timing, Timing.ASYNC)
+    self.assertEqual(sync_graph.timing, Timing.SYNC)
 
     # Stage 2 runs sync_graph, then graph=None re-runs Scheduler.graph:
     sampled_sync_3, _, _ = Scheduler.run_graph(sync_graph, horizon=3)
@@ -434,12 +434,12 @@ class GraphTest(absltest.TestCase):
 
   def test_functional_output_pytree_streams_filter_and_selective_keep(self):
     sched = Scheduler()
-    self.assertEqual(sched.semantics, Semantics.SYNC)
+    self.assertEqual(sched.timing, Timing.SYNC)
     self.assertFalse(sched.deadlocked)
     self.assertIsInstance(sched.graph, Graph)
-    self.assertEqual(sched.graph.semantics, Semantics.SYNC)
+    self.assertEqual(sched.graph.timing, Timing.SYNC)
     default_graph = build_graph(lambda: counter(start=1))
-    self.assertEqual(default_graph.semantics, Semantics.SYNC)
+    self.assertEqual(default_graph.timing, Timing.SYNC)
     self.assertEqual(Scheduler.run_graph(default_graph, horizon=3), [1, 2, 3])
     with self.assertRaisesRegex(TypeError, 'Psyre output'):
       Scheduler.run(lambda: 42, horizon=2)
@@ -469,7 +469,7 @@ class GraphTest(absltest.TestCase):
           'block': m,
       }
 
-    graph = build_graph(rich_prog, semantics=Semantics.KAHN)
+    graph = build_graph(rich_prog, timing=Timing.ASYNC)
     out = Scheduler.run_graph(graph, horizon=4)
     self.assertEqual(
         out,
@@ -501,7 +501,7 @@ class GraphTest(absltest.TestCase):
       fail_handles['out'] = out_s
       return out_s
 
-    fail_graph = build_graph(failing_prog, semantics=Semantics.KAHN)
+    fail_graph = build_graph(failing_prog, timing=Timing.ASYNC)
     with self.assertRaises(ExceptionGroup):
       Scheduler.run_graph(fail_graph, horizon=4)
     self.assertFalse(Scheduler.deadlocked)
@@ -530,7 +530,7 @@ class GraphTest(absltest.TestCase):
     def duplicate_names():
       return counter(start=0), counter(start=10)
 
-    dup_graph = build_graph(duplicate_names, semantics=Semantics.KAHN)
+    dup_graph = build_graph(duplicate_names, timing=Timing.ASYNC)
     with self.assertRaisesRegex(ValueError, 'Ambiguous stream name'):
       Scheduler.run_graph(dup_graph, horizon=2, streams=('counter',))
 
@@ -551,7 +551,7 @@ class GraphTest(absltest.TestCase):
     # By default (optimize=True), build_graph eliminates dead_scalar and
     # dead_loop (even though dead_loop has a self-referential feedback cycle).
     opt_graph = build_graph(
-        prog_with_dead_branches, semantics=Semantics.SYNC
+        prog_with_dead_branches, timing=Timing.SYNC
     )
     self.assertEmpty(optimization.find_dead_nodes(opt_graph))
     self.assertEqual([n.name for n in opt_graph.nodes], ['live_cnt', '__add__'])
@@ -562,7 +562,7 @@ class GraphTest(absltest.TestCase):
 
     # With optimize=False, dead nodes are retained until dce() is called.
     raw_graph = build_graph(
-        prog_with_dead_branches, semantics=Semantics.SYNC, optimize=False
+        prog_with_dead_branches, timing=Timing.SYNC, optimize=False
     )
     dead_names = [n.name for n in optimization.find_dead_nodes(raw_graph)]
     self.assertEqual(dead_names, ['__mul__', 'fby', '__add__'])
@@ -604,7 +604,7 @@ class GraphTest(absltest.TestCase):
     probed = Scheduler.run(
         prog_with_dead_branches,
         horizon=4,
-        semantics=Semantics.SYNC,
+        timing=Timing.SYNC,
         streams=('dead_scalar',),
     )
     self.assertEqual(probed, {'dead_scalar': [10, 20, 30, 40]})
@@ -651,8 +651,8 @@ class GraphTest(absltest.TestCase):
           scoped,
       )
 
-    raw_g = build_graph(prog, semantics=Semantics.SYNC, optimize=False)
-    opt_g = build_graph(prog, semantics=Semantics.SYNC, optimize=True)
+    raw_g = build_graph(prog, timing=Timing.SYNC, optimize=False)
+    opt_g = build_graph(prog, timing=Timing.SYNC, optimize=True)
     self.assertLess(len(opt_g.nodes), len(raw_g.nodes))
     # Uniform ifthenelse/switch fold away; DCE prunes the dead selector `s`:
     self.assertEmpty([n for n in opt_g.nodes if n.op == 'ifthenelse'])
@@ -755,8 +755,8 @@ class GraphTest(absltest.TestCase):
           scoped,
       )
 
-    raw_sg = build_graph(static_prog, semantics=Semantics.SYNC, optimize=False)
-    opt_sg = build_graph(static_prog, semantics=Semantics.SYNC, optimize=True)
+    raw_sg = build_graph(static_prog, timing=Timing.SYNC, optimize=False)
+    opt_sg = build_graph(static_prog, timing=Timing.SYNC, optimize=True)
     self.assertLess(len(opt_sg.nodes), len(raw_sg.nodes))
     # Only the subclock constant ifthenelse remains; base-clock ones fold away:
     self.assertLen([n for n in opt_sg.nodes if n.op == 'ifthenelse'], 1)
@@ -804,7 +804,7 @@ class GraphTest(absltest.TestCase):
 
     # Outer `when(Stream(True), seq)` folds away after optimization.
     anchor_g = build_graph(
-        lambda: when(Stream(True), Stream([10, 20])), semantics=Semantics.SYNC
+        lambda: when(Stream(True), Stream([10, 20])), timing=Timing.SYNC
     )
     self.assertEmpty(anchor_g.nodes)
 
@@ -842,7 +842,7 @@ class GraphTest(absltest.TestCase):
       seq = Stream([10, 20, 30, 40], name='seq')
       return merge(c, seq, seq)
 
-    # 2. Sound folds matching unoptimized execution in SYNC and KAHN:
+    # 2. Sound folds matching unoptimized execution in SYNC and ASYNC:
     def static_switch_self_and_false():
       sel = Stream([True, False, True, False], name='sel')
       return switch(sel, sel, sel), switch(sel, sel, False)
@@ -962,10 +962,10 @@ class GraphTest(absltest.TestCase):
         (nested_anchored_3lvl, 6, [11, -1, -9, -2, -1, -9]),
     )
     for prog_fn, horizon, expected in cases:
-      for sem in (Semantics.SYNC, Semantics.KAHN):
+      for sem in (Timing.SYNC, Timing.ASYNC):
         for opt in (False, True):
-          with self.subTest(prog=prog_fn.__name__, semantics=sem, optimize=opt):
-            g = build_graph(prog_fn, semantics=sem, optimize=opt)
+          with self.subTest(prog=prog_fn.__name__, timing=sem, optimize=opt):
+            g = build_graph(prog_fn, timing=sem, optimize=opt)
             clks = check_clocks(g)
             low = lower_resets(g, clks)
             self.assertIs(lower_resets(low, check_clocks(low)), low)
@@ -982,7 +982,7 @@ class GraphTest(absltest.TestCase):
 
     # Operand-order symmetry inside bool_absorb_identity_symmetry: all 8 fold.
     g_sym = build_graph(
-        bool_absorb_identity_symmetry, semantics=Semantics.SYNC, optimize=True
+        bool_absorb_identity_symmetry, timing=Timing.SYNC, optimize=True
     )
     self.assertEmpty(
         [n for n in g_sym.nodes if n.op in {'__and__', '__or__'}]
@@ -991,7 +991,7 @@ class GraphTest(absltest.TestCase):
     # Same-subclock CSE keeps `add_l` / `add_r` shared (3 distinct `__add__`
     # nodes: base `.`, `. on c`, and `. on not c`).
     g_sub = build_graph(
-        subclock_static_preservation, semantics=Semantics.SYNC, optimize=True
+        subclock_static_preservation, timing=Timing.SYNC, optimize=True
     )
     self.assertLen([n for n in g_sub.nodes if n.op == '__add__'], 3)
 
@@ -1011,7 +1011,7 @@ class GraphTest(absltest.TestCase):
     sync_dead = Scheduler.run(
         dead_local_static_in_match,
         horizon=4,
-        semantics=Semantics.SYNC,
+        timing=Timing.SYNC,
         streams=('dead_local',),
         optimize=True,
     )['dead_local']
@@ -1020,7 +1020,7 @@ class GraphTest(absltest.TestCase):
         Scheduler.run(
             dead_local_static_in_match,
             horizon=4,
-            semantics=Semantics.KAHN,
+            timing=Timing.ASYNC,
             streams=('dead_local',),
             optimize=True,
         ),
@@ -1041,7 +1041,7 @@ class GraphTest(absltest.TestCase):
       with self.subTest(bad_tag=bad_fn.__name__):
         self._assert_mux_key_error(bad_fn, horizon=2)
 
-    # 6. `post(...)` early-EOF (`Bottom` in SYNC / shorter length in KAHN) is
+    # 6. `post(...)` early-EOF (`Bottom` in SYNC / shorter length in ASYNC) is
     #    preserved identically between optimize=False and optimize=True.
     def post_eof_prog():
       t = counter(0)
@@ -1089,7 +1089,7 @@ class GraphTest(absltest.TestCase):
       )
 
     opt_exotic = build_graph(
-        exotic_static_prog, semantics=Semantics.SYNC, optimize=True
+        exotic_static_prog, timing=Timing.SYNC, optimize=True
     )
     check_clocks(opt_exotic)
 
@@ -1275,7 +1275,7 @@ class GraphTest(absltest.TestCase):
       rst = Stream.once(2)
       return out
 
-    g_if = build_graph(prog_if, semantics=Semantics.SYNC, optimize=False)
+    g_if = build_graph(prog_if, timing=Timing.SYNC, optimize=False)
     if_nodes = [n for n in g_if.nodes if n.op == 'ifthenelse']
     cnt_nodes = [n for n in g_if.nodes if n.op == 'counter']
     self.assertLen(if_nodes, 1)
@@ -1283,24 +1283,24 @@ class GraphTest(absltest.TestCase):
     self.assertEmpty(if_nodes[0].resets)
     self.assertLen(cnt_nodes[0].resets, 1)
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
+    for sem in (Timing.SYNC, Timing.ASYNC):
       for opt in (False, True):
         for fn, expected in (
             (prog_if, [0, 1, 0, 1, 2]),
             (prog_add, [10, 11, 10, 11, 12]),
             (prog_deferred_reset, [0, 1, 0, 1, 2]),
         ):
-          with self.subTest(fn=fn.__name__, semantics=sem, optimize=opt):
+          with self.subTest(fn=fn.__name__, timing=sem, optimize=opt):
             self.assertEqual(
-                Scheduler.run(fn, horizon=5, semantics=sem, optimize=opt),
+                Scheduler.run(fn, horizon=5, timing=sem, optimize=opt),
                 expected,
             )
     self.assertEqual(
-        Scheduler.run(prog_when, horizon=5, semantics=Semantics.SYNC),
+        Scheduler.run(prog_when, horizon=5, timing=Timing.SYNC),
         [0, 1, Absent, 0, 1],
     )
     self.assertEqual(
-        Scheduler.run(prog_when, horizon=5, semantics=Semantics.KAHN),
+        Scheduler.run(prog_when, horizon=5, timing=Timing.ASYNC),
         [0, 1, 0, 1],
     )
 
@@ -1404,9 +1404,9 @@ class GraphTest(absltest.TestCase):
       with reset(rst):
         return prefix_sum(items, Stream([[]]))
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
+    for sem in (Timing.SYNC, Timing.ASYNC):
       with self.subTest(prefix_sem=sem):
-        g = build_graph(list_prefix, semantics=sem)
+        g = build_graph(list_prefix, timing=sem)
         expected = [[1], [1, 2], [3], [3, 4]]
         self.assertEqual(Scheduler.run_graph(g, horizon=4), expected)
         self.assertEqual(Scheduler.run_graph(g, horizon=4), expected)
@@ -1422,7 +1422,7 @@ class GraphTest(absltest.TestCase):
             Scheduler.run(
                 prog_counter,
                 horizon=3,
-                semantics=Semantics.SYNC,
+                timing=Timing.SYNC,
                 streams=iter(['x']),
                 optimize=opt,
             ),
@@ -1475,7 +1475,7 @@ class GraphTest(absltest.TestCase):
         )
 
   def test_reentrant_build_and_scheduler_are_forbidden(self):
-    ready_graph = build_graph(lambda: counter(0), semantics=Semantics.SYNC)
+    ready_graph = build_graph(lambda: counter(0), timing=Timing.SYNC)
     reentrant_errors: list[str] = []
 
     def try_reenter_in_stage1_build():
@@ -1506,17 +1506,17 @@ class GraphTest(absltest.TestCase):
 
     # Even after catching all re-entry errors, outer active_scheduler remains
     # attached and post() EOF termination finishes cleanly without hanging.
-    for sem in (Semantics.SYNC, Semantics.KAHN):
-      with self.subTest(semantics=sem):
+    for sem in (Timing.SYNC, Timing.ASYNC):
+      with self.subTest(timing=sem):
         reentrant_errors.clear()
         out = Scheduler.run(
             lambda: post(reenter_stage2(counter(0)), 1),
             horizon=3,
-            semantics=sem,
+            timing=sem,
         )
         self.assertLen(reentrant_errors, 9)
         self.assertEqual(
-            out[:2] if sem == Semantics.SYNC else out,
+            out[:2] if sem == Timing.SYNC else out,
             [2, 3],
         )
 
@@ -1530,7 +1530,7 @@ class GraphTest(absltest.TestCase):
         cur = cur + 1
       return cur
 
-    g = build_graph(cyclic_chain, semantics=Semantics.SYNC, optimize=False)
+    g = build_graph(cyclic_chain, timing=Timing.SYNC, optimize=False)
     orig_check = Scheduler._check_deadlock  # pylint: disable=protected-access
     full_scans = 0
 
@@ -1636,9 +1636,9 @@ class GraphTest(absltest.TestCase):
         reused_outer = outer_seq + 0
       return seq_r, per_r, once_r, const_r, reused_outer, nested_cnt
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
-      with self.subTest(case='reset_scopes', semantics=sem):
-        g = build_graph(reset_scopes, semantics=sem)
+    for sem in (Timing.SYNC, Timing.ASYNC):
+      with self.subTest(case='reset_scopes', timing=sem):
+        g = build_graph(reset_scopes, timing=sem)
         # 1-periodic `const_r` stays node-free (not wrapped in static_stream).
         const_stream = g.resolve_named_streams(['const_r'])['const_r']
         self.assertIsNone(g.producer(const_stream))
@@ -1672,10 +1672,10 @@ class GraphTest(absltest.TestCase):
       return s
 
     sync_sub = Scheduler.run(
-        subclock_manual_reset, horizon=6, semantics=Semantics.SYNC
+        subclock_manual_reset, horizon=6, timing=Timing.SYNC
     )
     kahn_sub = Scheduler.run(
-        subclock_manual_reset, horizon=6, semantics=Semantics.KAHN
+        subclock_manual_reset, horizon=6, timing=Timing.ASYNC
     )
     self.assertEqual(sync_sub, [1, Absent, 1, 2, Absent, 3])
     self.assertEqual(kahn_sub, [1, 1, 2, 3])
@@ -1702,7 +1702,7 @@ class GraphTest(absltest.TestCase):
       return prog
 
     for dynamic_sel in (False, True):
-      for sem in (Semantics.SYNC, Semantics.KAHN):
+      for sem in (Timing.SYNC, Timing.ASYNC):
         with self.subTest(
             case='manual_reset_in_match', dynamic=dynamic_sel, sem=sem
         ):
@@ -1710,7 +1710,7 @@ class GraphTest(absltest.TestCase):
               Scheduler.run(
                   subclock_manual_reset_in_match(dynamic_sel),
                   horizon=6,
-                  semantics=sem,
+                  timing=sem,
               ),
               [10, -1, 10, -1, 20, -1],
           )
@@ -1765,8 +1765,8 @@ class GraphTest(absltest.TestCase):
       s = Stream([-3, 0, 5, -2])
       return abs(s), abs(s)
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
-      g = build_graph(abs_prog, semantics=sem)
+    for sem in (Timing.SYNC, Timing.ASYNC):
+      g = build_graph(abs_prog, timing=sem)
       self.assertLen([n for n in g.nodes if n.op == '__abs__'], 1)
       self.assertEqual(
           Scheduler.run_graph(g, horizon=4),
@@ -1924,10 +1924,10 @@ class GraphTest(absltest.TestCase):
           loop_out,
       )
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
-      with self.subTest(case='user_ops', semantics=sem):
+    for sem in (Timing.SYNC, Timing.ASYNC):
+      with self.subTest(case='user_ops', timing=sem):
         bi_max, usr_max, usr_scan, usr_ite, usr_loop = Scheduler.run(
-            user_op_prog, horizon=3, semantics=sem, optimize=True
+            user_op_prog, horizon=3, timing=sem, optimize=True
         )
         self.assertEqual(bi_max, [10, 20, 30])
         self.assertEqual(usr_max, [7, 15, 23])
@@ -1958,7 +1958,7 @@ class GraphTest(absltest.TestCase):
         res = Scheduler.run(
             lambda sv=sel_vals, mp=mapping: switch(Stream(sv), mp),
             horizon=2,
-            semantics=Semantics.SYNC,
+            timing=Timing.SYNC,
             optimize=True,
         )
         self.assertEqual([type(v) for v in res], [expected_type] * 2)
@@ -2010,11 +2010,11 @@ class GraphTest(absltest.TestCase):
       data = when(ip, [10, 20, 30, 40])
       return buffer(data, ip, op, 2)
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
-      with self.subTest(case='buffer_pos_size', semantics=sem):
-        out = Scheduler.run(buf_pos, horizon=4, semantics=sem)
+    for sem in (Timing.SYNC, Timing.ASYNC):
+      with self.subTest(case='buffer_pos_size', timing=sem):
+        out = Scheduler.run(buf_pos, horizon=4, timing=sem)
         expected = (
-            [Absent, Absent, 10, 20] if sem == Semantics.SYNC else [10, 20]
+            [Absent, Absent, 10, 20] if sem == Timing.SYNC else [10, 20]
         )
         self.assertEqual(out, expected)
     with self.assertRaisesRegex(ValueError, 'buffer size must be >= 1'):
@@ -2025,13 +2025,13 @@ class GraphTest(absltest.TestCase):
   def test_random_stream_defined_in_math_and_not_cse_eliminated(self):
     self.assertIs(psyre.random_stream, psyre_math.random_stream)
     self.assertFalse(hasattr(sync_primitives, 'random_stream'))
-    self.assertFalse(hasattr(kahn_primitives, 'random_stream'))
+    self.assertFalse(hasattr(async_primitives, 'random_stream'))
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
-      with self.subTest(semantics=sem):
+    for sem in (Timing.SYNC, Timing.ASYNC):
+      with self.subTest(timing=sem):
         g = build_graph(
             lambda: (Stream.random(), psyre_math.random_stream()),
-            semantics=sem,
+            timing=sem,
             optimize=True,
         )
         self.assertLen(g.nodes, 2)
@@ -2230,9 +2230,9 @@ class GraphTest(absltest.TestCase):
         rst_pulse = Stream.once(big_k, name='rst_big_pulse')
       return pulse, m.out, rst_pulse
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
-      with self.subTest(semantics=sem):
-        g = build_graph(big_once_prog, semantics=sem, optimize=True)
+    for sem in (Timing.SYNC, Timing.ASYNC):
+      with self.subTest(timing=sem):
+        g = build_graph(big_once_prog, timing=sem, optimize=True)
         self.assertTrue(g.is_bool_stream(g.output[0]))
         p_tr, m_tr, r_tr = Scheduler.run_graph(
             g, horizon=5, clocks=check_clocks(g)
@@ -2389,7 +2389,7 @@ class GraphTest(absltest.TestCase):
       sel = Stream.periodic([], [bad])
       return merge(sel, {good: Stream(10)})
 
-    graph = build_graph(prog, semantics=Semantics.SYNC, optimize=True)
+    graph = build_graph(prog, timing=Timing.SYNC, optimize=True)
     self.assertLen([n for n in graph.nodes if n.op == 'merge'], 1)
 
   def test_repeated_non_one_periodic_pattern_sync_kahn_and_reset(self):
@@ -2406,10 +2406,10 @@ class GraphTest(absltest.TestCase):
         gated = Stream.periodic([], StaticWord(True) + repeat(False, 2))
       return cyc, nested, gated
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
-      with self.subTest(semantics=sem):
+    for sem in (Timing.SYNC, Timing.ASYNC):
+      with self.subTest(timing=sem):
         cyc_tr, nested_tr, gated_tr = Scheduler.run(
-            pattern_prog, horizon=10, semantics=sem
+            pattern_prog, horizon=10, timing=sem
         )
         self.assertEqual(
             cyc_tr,
@@ -2438,7 +2438,7 @@ class GraphTest(absltest.TestCase):
             repeat(repeat(0, 2) + 1, 2), StaticWord([9, 8])
         ),
         horizon=10,
-        semantics=Semantics.SYNC,
+        timing=Timing.SYNC,
     )
     self.assertEqual(long_seq, [0, 0, 1, 0, 0, 1, 9, 8, 9, 8])
 
@@ -2452,17 +2452,17 @@ class GraphTest(absltest.TestCase):
 
   def test_kahn_stateful_primitives_reject_uninitialized_first_tick(self):
     async def check() -> None:
-      sched = Scheduler(semantics=Semantics.KAHN, horizon=1)
+      sched = Scheduler(timing=Timing.ASYNC, horizon=1)
       tok = active_scheduler.set(sched)
       try:
         for make_gen in (
-            lambda o: kahn_primitives.fby_step_1(
+            lambda o: async_primitives.fby_step_1(
                 o, StreamPort(Stream(1)), StreamPort(Stream(2))
             ),
-            lambda o: kahn_primitives.fby_step(
+            lambda o: async_primitives.fby_step(
                 o, StreamPort(Stream(1)), StreamPort(Stream(2)), n=2
             ),
-            lambda o: kahn_primitives.current._psyre_step_func(  # pylint: disable=protected-access
+            lambda o: async_primitives.current._psyre_step_func(  # pylint: disable=protected-access
                 o,
                 StreamPort(Stream(False)),
                 StreamPort(Stream(1)),
@@ -2554,21 +2554,21 @@ class GraphTest(absltest.TestCase):
     self.assertEqual(pg.output, (p2, p2, p2))
 
     # 4. `lower_resets` short-circuits in O(1) when already lowered, and
-    # `pin_base_clock` clears `_lowered_semantics`.
+    # `pin_base_clock` clears `_lowered_timings`.
     def rst_prog():
       c = Stream([True, False])
       r = Stream([False, True])
       with reset(r):
         return when(c, counter(0))
 
-    rg = build_graph(rst_prog, semantics=Semantics.SYNC)
+    rg = build_graph(rst_prog, timing=Timing.SYNC)
     low = lower_resets(rg, check_clocks(rg))
-    self.assertTrue(low.is_resets_lowered_for(Semantics.SYNC))
+    self.assertTrue(low.is_resets_lowered_for(Timing.SYNC))
     self.assertIs(lower_resets(low, check_clocks(low)), low)
     with self.assertRaises(TypeError):
       lower_resets(low, None)  # type: ignore[arg-type]
     low.pin_base_clock(Stream(False))
-    self.assertFalse(low.is_resets_lowered_for(Semantics.SYNC))
+    self.assertFalse(low.is_resets_lowered_for(Timing.SYNC))
 
   def test_user_operators_colliding_with_builtin_names(self):
     @psyre_comb
@@ -2615,7 +2615,7 @@ class GraphTest(absltest.TestCase):
       with self.assertRaises(psyre.CausalityError):
         psyre.check_causality(build_graph(bad_fn, optimize=False))
 
-    # Inside `match` / clocks / lowering / optimize / execution (SYNC & KAHN).
+    # Inside `match` / clocks / lowering / optimize / execution (SYNC & ASYNC).
     def mixed_prog():
       sel = Stream.periodic([], [True, False])
       a = counter(1)
@@ -2628,9 +2628,9 @@ class GraphTest(absltest.TestCase):
       return m.r
 
     for opt in (False, True):
-      for sem in (Semantics.SYNC, Semantics.KAHN):
-        with self.subTest(optimize=opt, semantics=sem):
-          g = build_graph(mixed_prog, semantics=sem, optimize=opt)
+      for sem in (Timing.SYNC, Timing.ASYNC):
+        with self.subTest(optimize=opt, timing=sem):
+          g = build_graph(mixed_prog, timing=sem, optimize=opt)
           clks = check_clocks(g)
           out = Scheduler.run_graph(g, horizon=4, clocks=clks)
           # tick 0 (True): a=1,b=10 -> (1*10+10) + (1+10) + (1+10+1) = 43
@@ -2640,7 +2640,7 @@ class GraphTest(absltest.TestCase):
           self.assertEqual(out, [43, 113, 73, 119])
           self.assertFalse(Scheduler.deadlocked)
 
-    # Verify user `@psyre_comb def post` does NOT trigger KAHN EOF shortcut
+    # Verify user `@psyre_comb def post` does NOT trigger ASYNC EOF shortcut
     # when reading from a 0-token upstream `when(False, ...)`.
     def user_post_zero_tokens():
       gated = psyre.when(Stream(False), counter(0))
@@ -2649,7 +2649,7 @@ class GraphTest(absltest.TestCase):
     Scheduler.run(
         user_post_zero_tokens,
         horizon=2,
-        semantics=Semantics.KAHN,
+        timing=Timing.ASYNC,
         optimize=False,
     )
     self.assertTrue(Scheduler.deadlocked)
@@ -2828,7 +2828,7 @@ class GraphTest(absltest.TestCase):
           m.out = Stream(0)
       return m.out
 
-    opt_g = build_graph(prog, semantics=Semantics.SYNC, optimize=True)
+    opt_g = build_graph(prog, timing=Timing.SYNC, optimize=True)
     cloned, smap = opt_g.clone_streams()
     for node in opt_g.nodes:
       cloned.copy_node_into(node, smap)
@@ -2860,15 +2860,15 @@ class GraphTest(absltest.TestCase):
           m2.out = 99
       return m1.out, m2.out
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
-      with self.subTest(semantics=sem):
+    for sem in (Timing.SYNC, Timing.ASYNC):
+      with self.subTest(timing=sem):
         opt = Scheduler.run(
-            merge_partition_prog, horizon=4, semantics=sem, optimize=True
+            merge_partition_prog, horizon=4, timing=sem, optimize=True
         )
         self.assertEqual(
             opt,
             Scheduler.run(
-                merge_partition_prog, horizon=4, semantics=sem, optimize=False
+                merge_partition_prog, horizon=4, timing=sem, optimize=False
             ),
         )
         self.assertEqual(opt, ([10, 20, 30, 99], [10, 10, 20, 99]))
@@ -2928,8 +2928,8 @@ class GraphTest(absltest.TestCase):
     self.assertEqual(Scheduler.run_graph(g, horizon=4), [-1, 0, -1, 20])
 
     # `register_primitives` respects `sync_primitives.__all__` (no `sys` leak).
-    self.assertNotIn('sys', common.primitives_registry[Semantics.SYNC])
-    self.assertIn('fby', common.primitives_registry[Semantics.SYNC])
+    self.assertNotIn('sys', common.primitives_registry[Timing.SYNC])
+    self.assertIn('fby', common.primitives_registry[Timing.SYNC])
 
     # `RingBuffer.enqueue`/`dequeue` work alongside `pull`/`push` aliases.
     rb = common.RingBuffer(2)
@@ -2951,10 +2951,10 @@ class GraphTest(absltest.TestCase):
           m.out = ifthenelse(r, 'A', ifthenelse(g, 'A', 'B'))
       return m.out
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
+    for sem in (Timing.SYNC, Timing.ASYNC):
       with self.subTest(control_sem=sem):
-        g_raw = build_graph(control_prog, semantics=sem, optimize=False)
-        g_opt = build_graph(control_prog, semantics=sem, optimize=True)
+        g_raw = build_graph(control_prog, timing=sem, optimize=False)
+        g_opt = build_graph(control_prog, timing=sem, optimize=True)
         ops = [n.op for n in g_opt.nodes]
         self.assertEqual(ops.count('merge'), 0)
         self.assertEqual(ops.count('when'), 0)
@@ -3131,10 +3131,10 @@ class GraphTest(absltest.TestCase):
     self.assertEqual([n.op for n in g_fr.nodes].count('static_stream'), 0)
     fby_n = next(n for n in g_fr.nodes if n.op == 'fby')
     self.assertEmpty(fby_n.resets)
-    for sem in (Semantics.SYNC, Semantics.KAHN):
+    for sem in (Timing.SYNC, Timing.ASYNC):
       with self.subTest(false_reset_sem=sem):
         self.assertEqual(
-            Scheduler.run(static_in_false_reset, horizon=4, semantics=sem),
+            Scheduler.run(static_in_false_reset, horizon=4, timing=sem),
             [0, 10, 30, 60],
         )
 
@@ -3151,9 +3151,9 @@ class GraphTest(absltest.TestCase):
             m.out = 0
       return m.out
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
+    for sem in (Timing.SYNC, Timing.ASYNC):
       with self.subTest(latch_sem=sem):
-        g = build_graph(ancestor_latch_prog, semantics=sem)
+        g = build_graph(ancestor_latch_prog, timing=sem)
         clks = check_clocks(g)
         lowered = lower_resets(g, clks)
         latches = [n for n in lowered.nodes if n.is_reset_latch()]
@@ -3183,9 +3183,9 @@ class GraphTest(absltest.TestCase):
             psyre.until(False, 'S0', reset=False)
       return fsm.y
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
+    for sem in (Timing.SYNC, Timing.ASYNC):
       with self.subTest(bypass_sem=sem):
-        g_bp = build_graph(init_bypass_prog, semantics=sem)
+        g_bp = build_graph(init_bypass_prog, timing=sem)
         lowered_bp = lower_resets(g_bp, check_clocks(g_bp))
         self.assertEmpty([n for n in lowered_bp.nodes if n.is_reset_latch()])
         self.assertEqual(
@@ -3215,13 +3215,13 @@ class GraphTest(absltest.TestCase):
             m_outer.out = 0
       return m_outer.out
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
+    for sem in (Timing.SYNC, Timing.ASYNC):
       with self.subTest(always_active_arm_sem=sem):
         g_aa_raw = build_graph(
-            always_active_inner_arm_reset_prog, semantics=sem, optimize=False
+            always_active_inner_arm_reset_prog, timing=sem, optimize=False
         )
         g_aa_opt = build_graph(
-            always_active_inner_arm_reset_prog, semantics=sem, optimize=True
+            always_active_inner_arm_reset_prog, timing=sem, optimize=True
         )
         clks_aa_opt = check_clocks(g_aa_opt)
         cnt_opt = next(n for n in g_aa_opt.nodes if n.op == 'counter')
@@ -3246,16 +3246,16 @@ class GraphTest(absltest.TestCase):
         y = fby(0, s)
       return psyre.current(c, y, default=-1)
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
+    for sem in (Timing.SYNC, Timing.ASYNC):
       with self.subTest(ancestor_reset_anchor_sem=sem):
         g_ar_raw = build_graph(
             subclock_static_under_ancestor_reset_prog,
-            semantics=sem,
+            timing=sem,
             optimize=False,
         )
         g_ar_opt = build_graph(
             subclock_static_under_ancestor_reset_prog,
-            semantics=sem,
+            timing=sem,
             optimize=True,
         )
         clks_ar_opt = check_clocks(g_ar_opt)
@@ -3280,13 +3280,13 @@ class GraphTest(absltest.TestCase):
         s = Stream([10, 20, 30, 40])
       return s + 1
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
+    for sem in (Timing.SYNC, Timing.ASYNC):
       with self.subTest(post_eof_static_sem=sem):
         g_pe_raw = build_graph(
-            post_eof_static_reset_prog, semantics=sem, optimize=False
+            post_eof_static_reset_prog, timing=sem, optimize=False
         )
         g_pe_opt = build_graph(
-            post_eof_static_reset_prog, semantics=sem, optimize=True
+            post_eof_static_reset_prog, timing=sem, optimize=True
         )
         self.assertEqual(
             [n.op for n in g_pe_opt.nodes].count('static_stream'), 1
@@ -3301,7 +3301,7 @@ class GraphTest(absltest.TestCase):
         )
         expected_pe = (
             [11, 21, common.Bottom, common.Bottom]
-            if sem is Semantics.SYNC
+            if sem is Timing.SYNC
             else [11, 21]
         )
         self.assertEqual(

@@ -13,10 +13,13 @@
 # limitations under the License.
 """Psyre Stage-2 demand-driven coroutine scheduler.
 
-Executes finalized dataflow graphs under both `Semantics.SYNC` (synchronous
-Lustre-style cycle stepping; Halbwachs et al., *Proc. IEEE* 1991) and
-`Semantics.KAHN` (demand-driven Kahn Process Network coroutines; Kahn, *IFIP*
-1974; Kahn & MacQueen, *IFIP* 1977).
+Executes finalized dataflow graphs under both timings, `Timing.SYNC`
+(synchronous Lustre-style cycle stepping; Halbwachs et al., *Proc. IEEE* 1991)
+and `Timing.ASYNC` (demand-driven Kahn Process Network coroutines; Kahn,
+*IFIP* 1974; Kahn & MacQueen, *IFIP* 1977), in `Domain.KAHN` with one coroutine
+per node. Under `Timing.SYNC`, a `Domain.SCOTT` graph runs instead on the Scott
+engine (`psyre.scott.ScottEngine`), which computes each value of a stream once,
+in any order.
 """
 
 from __future__ import annotations
@@ -45,13 +48,18 @@ from psyre.clock import (
 )
 from psyre.common import (
     Absent,
+    Domain,
     MergeSelector,
-    Semantics,
+    Timing,
     UNREADY,
     active_builder,
     active_scheduler,
+    is_any_order_step_func,
     is_builtin_primitive_step,
     logger,
+    next_start_flag,
+    require_implemented_domain,
+    require_timing_and_domain,
     validate_non_negative_int,
 )
 from psyre.graph import (
@@ -59,6 +67,7 @@ from psyre.graph import (
     Node,
     map_output_leaves,
 )
+from psyre.scott import ClockCondition, ScottEngine, Verdict
 from psyre.stream import Stream, StreamPort
 
 # pylint: enable=g-importing-member,g-multiple-import
@@ -78,6 +87,41 @@ def _is_standard_reader(node: Node) -> bool:
       or hasattr(step_func, '_psyre_inst_func')
       or bool(getattr(step_func, '_psyre_standard_reader', False))
   )
+
+
+def _clock_conditions(
+    graph: Graph, nodes: Iterable[Node]
+) -> dict[int, tuple[ClockCondition, ...]]:
+  """Returns the clock conditions of the nodes that `ScottEngine` asks.
+
+  These are the nodes with memory whose step function is marked `any_order`:
+  run per tick, they may ask for a later tick at which they are active
+  (`common.nth_active_tick`), which the engine reads from their clock. The
+  clocks of the lowered `graph` are analysed only if it has such a node.
+
+  Args:
+    graph: The lowered graph.
+    nodes: Its nodes.
+
+  Returns:
+    For each such node, by the id of its output stream, the condition of every
+    step of its clock, outermost first: an empty tuple for the base clock.
+  """
+  per_tick = [
+      node
+      for node in nodes
+      if node.is_stateful and is_any_order_step_func(node.step_func)
+  ]
+  if not per_tick:
+    return {}
+  clocks = check_clocks(graph)
+  conditions: dict[int, tuple[ClockCondition, ...]] = {}
+  for node in per_tick:
+    conditions[node.output.id] = tuple(
+        ClockCondition(step.selector, step.to_when_selector())
+        for step in clocks.node_clock(node).steps
+    )
+  return conditions
 
 
 def _normalize_streams_arg(
@@ -147,7 +191,7 @@ def _group_sibling_merges(
     # a shared task would cancel sibling outputs that have no `post` lookahead.
     if eof_ids and any(s.id in eof_ids for s in node.inputs[1:]):
       continue
-    # Include `bool(node.arms)` so every member shares the same KAHN EOF
+    # Include `bool(node.arms)` so every member shares the same ASYNC EOF
     # classification in `_is_waiting_on_completed_producer`.
     key = (
         node.inputs[0].id,
@@ -235,11 +279,20 @@ class _SchedulerAttr[T]:
 
 
 class Scheduler:
-  """Stage-2 coroutine scheduler executing finalized Psyre dataflow Graphs."""
+  """Stage-2 coroutine scheduler executing finalized Psyre dataflow Graphs.
+
+  After a run, `deadlocked` is True when, under `Domain.KAHN`, every task waited
+  on another, or, under `Domain.SCOTT`, a slot of the requested outputs is in a
+  circular wait. `truncated` (`Domain.SCOTT` only, read-only) is True when a
+  slot of the requested outputs is cut by the horizon. Read on the class, both
+  read the active Scheduler.
+  """
 
   deadlocked = _SchedulerAttr[bool]()
+  truncated = _SchedulerAttr[bool]()
   graph = _SchedulerAttr[Graph]()
-  semantics = _SchedulerAttr[Semantics]()
+  timing = _SchedulerAttr[Timing]()
+  domain = _SchedulerAttr[Domain]()
 
   @property
   def horizon(self) -> int:
@@ -248,24 +301,63 @@ class Scheduler:
 
   def __init__(
       self,
-      semantics: Semantics = Semantics.SYNC,
+      timing: Timing = Timing.SYNC,
       horizon: int = _DEFAULT_HORIZON,
       graph: Graph | None = None,
+      *,
+      domain: Domain = Domain.KAHN,
   ):
-    """Initializes a Scheduler instance with its own Stage-2 runtime state."""
+    """Initializes a Scheduler instance with its own Stage-2 runtime state.
+
+    Args:
+      timing: Whether streams carry `Absent` (`Timing.SYNC` or `Timing.ASYNC`).
+      horizon: Number of ticks to run.
+      graph: Graph to run; a new empty Graph with `timing` and `domain` when
+        omitted.
+      domain: In which order stream values are computed.
+
+    Raises:
+      TypeError: If `timing` is not a `Timing` or `domain` not a `Domain`.
+      NotImplementedError: If `domain` is not implemented under `timing`.
+      ValueError: If `graph` was built for another domain than `domain`.
+    """
+    require_timing_and_domain('Scheduler', timing, domain)
     validate_non_negative_int(horizon, 'horizon')
-    self._semantics: Semantics = semantics
+    require_implemented_domain(timing, domain)
+    if graph is not None and graph.domain is not domain:
+      # A graph's step functions are chosen for its domain when it is built.
+      raise ValueError(
+          f'The graph is built for {graph.domain}, but the Scheduler is given '
+          f'domain={domain}; run a graph in the domain it was built for.'
+      )
+    self._timing: Timing = timing
+    self._domain: Domain = domain
     self._horizon: int = horizon
     self._deadlocked: bool = False
+    self._horizon_cut: int = 0
     self._failed: bool = False
     self._running: bool = False
-    self._graph: Graph = Graph(semantics=semantics) if graph is None else graph
+    self._graph: Graph = (
+        Graph(timing=timing, domain=domain) if graph is None else graph
+    )
     self._tasks: set[asyncio.Task[Any]] = set()
     self._blocked: dict[asyncio.Task[Any], StreamPort] = {}
     self._producer_tasks: dict[int, asyncio.Task[Any]] = {}
     self._task_nodes: dict[asyncio.Task[Any], Node] = {}
     self._eof_cancelled: set[asyncio.Task[Any]] = set()
     self._eof_streams: set[int] = set()
+    self._scott: ScottEngine | None = None
+
+  @property
+  def _truncated(self) -> bool:
+    """Read-only backing of `truncated`.
+
+    True after a `Domain.SCOTT` run that leaves a slot of the requested
+    outputs unfilled because what it waits for reaches the horizon
+    (`psyre.scott.Verdict.HORIZON`); see `_report_unfinished`. Always False
+    under `Domain.KAHN`.
+    """
+    return self._horizon_cut > 0
 
   @classmethod
   def current(cls) -> Scheduler:
@@ -297,7 +389,8 @@ class Scheduler:
       main_func: Callable[..., Any],
       *args: Any,
       horizon: int = _DEFAULT_HORIZON,
-      semantics: Semantics = Semantics.SYNC,
+      timing: Timing = Timing.SYNC,
+      domain: Domain = Domain.KAHN,
       causality_analysis: bool = True,
       clock_calculus: bool = True,
       streams: Iterable[str] | None = None,
@@ -306,23 +399,38 @@ class Scheduler:
   ) -> Any:
     """Constructs and checks the Psyre graph (Stage 1), then runs it (Stage 2).
 
-    Static clock analysis (`check_clocks`) is mandatory under `Semantics.SYNC`
-    (`clock_calculus=False` raises `ValueError`). Under `Semantics.KAHN`,
+    Static clock analysis (`check_clocks`) is mandatory under `Timing.SYNC`
+    (`clock_calculus=False` raises `ValueError`). Under `Timing.ASYNC`,
     `clock_calculus=False` may skip static clock analysis when the graph does
-    not require `lower_resets()`.
+    not require `lower_resets()`. `domain` must be implemented under `timing`
+    (see `require_implemented_domain`). `timing` and `domain` are arguments of
+    this method: a keyword argument of `main_func` named `timing` or `domain`
+    cannot be passed through `**kwargs`.
+
+    Raises:
+      TypeError: If `timing` is neither a `Timing` nor `None` (an
+        unspecified timing), or `domain` is not a `Domain`.
     """
     cls._require_not_reentrant()
+    require_timing_and_domain(
+        'Scheduler.run',
+        timing,
+        domain,
+        timing_may_be_none=True,
+        forwards_kwargs=True,
+    )
     validate_non_negative_int(horizon, 'horizon')
-    if not clock_calculus and semantics == Semantics.SYNC:
+    if not clock_calculus and timing is Timing.SYNC:
       raise ValueError(
-          'Clock analysis is mandatory under Semantics.SYNC; '
-          'clock_calculus=False is only supported under Semantics.KAHN.'
+          'Clock analysis is mandatory under Timing.SYNC; '
+          'clock_calculus=False is only supported under Timing.ASYNC.'
       )
     stream_names = _normalize_streams_arg(streams)
     graph = build_graph(
         main_func,
         *args,
-        semantics=semantics,
+        timing=timing,
+        domain=domain,
         optimize=optimize,
         extra_roots=stream_names,
         **kwargs,
@@ -345,9 +453,10 @@ class Scheduler:
   ) -> Any:
     """Executes Stage 2 scheduling on a fresh Scheduler instance.
 
-    Under `Semantics.SYNC`, static clock analysis (`check_clocks`) and
+    Runs under the graph's `timing` (`Timing.SYNC` when unspecified) and
+    `domain`. Under `Timing.SYNC`, static clock analysis (`check_clocks`) and
     `lower_resets()` always run when `clocks` is omitted. Under
-    `Semantics.KAHN`, omitting `clocks` skips static clock checking unless the
+    `Timing.ASYNC`, omitting `clocks` skips static clock checking unless the
     graph requires `lower_resets()`.
     """
     cls._require_not_reentrant()
@@ -356,8 +465,12 @@ class Scheduler:
     if graph is None:
       graph = cls.current().graph
     graph.require_finalized()
-    semantics = graph.semantics or Semantics.SYNC
-    sched = cls(semantics=semantics, horizon=horizon, graph=graph)
+    sched = cls(
+        timing=graph.timing or Timing.SYNC,
+        domain=graph.domain,
+        horizon=horizon,
+        graph=graph,
+    )
     active_scheduler.set(sched)
     return sched._execute(streams=stream_names, clocks=clocks)
 
@@ -374,9 +487,9 @@ class Scheduler:
 
     Used by `extract_traces` and `Stream.trace` (`pad_bottom=True`) to allow
     post-run padding right after `asyncio.TaskGroup` exits, while `_running`
-    is still `True`.
+    is still `True`. In a `Domain.SCOTT` run, True while the engine exists.
     """
-    return bool(self._tasks)
+    return bool(self._tasks) or self._scott is not None
 
   def unblock_task(self, task: asyncio.Task[Any], stream: Stream) -> None:
     """Removes a woken consumer task if it is blocked on `stream`."""
@@ -423,6 +536,8 @@ class Scheduler:
 
     def trace_of(stream: Stream) -> list[Any]:
       resolved = self._graph.resolve_stream(stream)
+      if self._scott is not None:
+        return self._scott.trace(resolved)
       return resolved.trace(
           self._horizon,
           pad_bottom=(
@@ -440,7 +555,11 @@ class Scheduler:
       streams: tuple[str, ...] | None = None,
       clocks: ClockAnalysis | None = None,
   ) -> Any:
-    """Runs Stage-2 node tasks for `self._graph` and extracts traces."""
+    """Runs Stage-2 node tasks for `self._graph` and extracts traces.
+
+    Under `Domain.SCOTT`, the lowered graph runs on a `ScottEngine` instead of
+    one asyncio task per node, and traces are read from its slots.
+    """
     named = (
         None
         if streams is None
@@ -448,12 +567,12 @@ class Scheduler:
     )
     if clocks is not None:
       exec_graph = lower_resets(self._graph, clocks)
-    elif self._semantics == Semantics.SYNC:
+    elif self._timing is Timing.SYNC:
       exec_graph = lower_resets(self._graph, check_clocks(self._graph))
     else:
       if requires_clock_analysis(self._graph):
         raise ClockError(
-            'KAHN execution with subclocked resets, static streams, or '
+            'ASYNC execution with subclocked resets, static streams, or '
             'current() inputs requires clock analysis '
             '(pass clock_calculus=True to Scheduler.run() or clocks=... to '
             'Scheduler.run_graph()).'
@@ -461,9 +580,11 @@ class Scheduler:
       exec_graph = self._graph
 
     ordered_nodes = causal_node_order(exec_graph)
-    # Skip fusion when KAHN runs with `clock_calculus=False` so unchecked,
+    if self._domain is Domain.SCOTT:
+      return self._execute_scott(exec_graph, ordered_nodes, named)
+    # Skip fusion when ASYNC runs with `clock_calculus=False` so unchecked,
     # intentionally starved sibling merges preserve exact deadlock behavior.
-    if self._semantics == Semantics.SYNC or clocks is not None:
+    if self._timing is Timing.SYNC or clocks is not None:
       fused_by_spawn_id, fused_member_ids = _group_sibling_merges(
           exec_graph, ordered_nodes
       )
@@ -590,17 +711,105 @@ class Scheduler:
         out_s.configure_eviction(readers_by_stream.get(out_s.id, []))
     try:
       asyncio.run(inner())
-      pad_bottom = self._semantics == Semantics.SYNC and not self._deadlocked
+      pad_bottom = self._timing is Timing.SYNC and not self._deadlocked
       return self.extract_traces(named, pad_bottom=pad_bottom)
     finally:
       self._running = False
       reset_streams()
+
+  def _execute_scott(
+      self,
+      exec_graph: Graph,
+      ordered_nodes: tuple[Node, ...],
+      named: dict[str, Stream] | None,
+  ) -> Any:
+    """Runs lowered `ordered_nodes` on a `ScottEngine` and extracts traces.
+
+    Then sets `deadlocked` and `truncated` from the unfilled slots of the
+    requested outputs (`_report_unfinished`).
+    """
+    engine = ScottEngine(
+        ordered_nodes,
+        self._horizon,
+        is_standard_reader=_is_standard_reader,
+        clock_conditions=_clock_conditions(exec_graph, ordered_nodes),
+    )
+    self._running = True
+    self._deadlocked = False
+    self._horizon_cut = 0
+    self._scott = engine
+    try:
+      self._scott.run()
+      self._report_unfinished(self._requested_outputs(named))
+      return self.extract_traces(named)
+    finally:
+      self._scott = None
+      self._running = False
+
+  def _requested_outputs(
+      self, named: dict[str, Stream] | None
+  ) -> tuple[Stream, ...]:
+    """Returns the streams whose traces a run returns, once each.
+
+    The streams named by `streams=`, or else the leaves of the graph's output,
+    resolved: the streams that `_execute` retains under `Domain.KAHN`.
+
+    Args:
+      named: The streams named by `streams=`, or `None`.
+    """
+    leaves = self._graph.output_streams() if named is None else named.values()
+    resolved = (self._graph.resolve_stream(s) for s in leaves)
+    return tuple({s.id: s for s in resolved}.values())
+
+  def _report_unfinished(self, outputs: Iterable[Stream]) -> None:
+    """Sets the flags of a `Domain.SCOTT` run from unfilled slots of `outputs`.
+
+    Only the slots of the requested outputs count. `deadlocked` is set when a
+    slot of `outputs` is unfilled with the verdict `Verdict.CIRCULAR`,
+    `truncated` when one is with the verdict `Verdict.HORIZON`. One debug line
+    gives the number of slots cut by the horizon, one per circular wait names
+    its nodes.
+
+    Args:
+      outputs: Streams of the run, each listed once.
+    """
+    engine = self._scott
+    assert engine is not None
+    debug = logger.isEnabledFor(logging.DEBUG)
+    cut = 0
+    stuck: dict[str, int] = {}
+    for stream in outputs:
+      for why in engine.unfinished(stream).values():
+        if why.verdict is Verdict.HORIZON:
+          cut += 1
+        else:
+          reason = engine.describe(why) if debug else ''
+          stuck[reason] = stuck.get(reason, 0) + 1
+    self._horizon_cut = cut
+    self._deadlocked = bool(stuck)
+    if not debug:
+      return
+    for reason, count in stuck.items():
+      logger.debug(
+          'Deadlock detected: %d unfilled slot(s) of the requested outputs: %s',
+          count,
+          reason,
+      )
+    if cut:
+      logger.debug(
+          'Truncated by the horizon: %d unfilled slot(s) of the requested '
+          'outputs wait for ticks at or beyond the horizon (%d)',
+          cut,
+          self._horizon,
+      )
 
   async def pull(self, port: StreamPort) -> Any:
     """Pulls the next value from `port` with deadlock tracking."""
     ready = port.try_pull_ready()
     if ready is not UNREADY:
       return ready
+    if self._scott is not None:
+      return await self._scott.pull(port)
     task = asyncio.current_task()
     assert task is not None
     try:
@@ -609,6 +818,19 @@ class Scheduler:
       return await port.pull()
     finally:
       self._blocked.pop(task, None)
+
+  async def nth_active_tick(self, port: StreamPort, n: int) -> int:
+    """Forwards `common.nth_active_tick` to the `ScottEngine` of the run.
+
+    Returns:
+      The `n`-th tick after the cursor of `port` at which its node is active.
+
+    Raises:
+      RuntimeError: If the run is not under `Domain.SCOTT`.
+    """
+    if self._scott is None:
+      raise RuntimeError('nth_active_tick() requires a Domain.SCOTT run.')
+    return await self._scott.nth_active_tick(port.stream, port.index, n)
 
   def _complete_task(self) -> None:
     """Marks the current task completed and checks remaining tasks."""
@@ -646,9 +868,9 @@ class Scheduler:
     prod_task = self._producer_tasks.get(port.stream.id)
     if prod_task is None or prod_task in self._tasks:
       return False
-    if self._semantics == Semantics.SYNC:
+    if self._timing is Timing.SYNC:
       return True
-    # Under KAHN, separate benign horizon-EOF truncation from local starvation
+    # Under ASYNC, separate benign horizon-EOF truncation from local starvation
     # (e.g. `when(False, counter()) + 1`, which sits un-reset at `index == 0`):
     # a blocked consumer is treated as clean EOF iff its producer exited via
     # clean EOF, or the consumer is arm-scoped, resettable, a lookahead `post`,
@@ -735,29 +957,14 @@ class Scheduler:
             else:
               await step_func(o_port, *in_ports)
           else:
-            if rst_ports:
-              # Pull every enclosing reset port to keep cursors in sync. All
-              # non-1-periodic resets are already lowered onto `node_clk` by
-              # `lower_resets()`; if any dynamic reset yields `Absent` on an
-              # inactive tick, keep `start` latched (preserving tick-0 `start`
-              # or an unlowered constant `True` sibling reset) until active.
-              has_absent = False
-              for r_port in rst_ports:
-                r = r_port.try_pull_ready()
-                if r is UNREADY:
-                  r = await self.pull(r_port)
-                if r is Absent:
-                  has_absent = True
-                elif r:
-                  start = True
-              if has_absent:
-                step_start: bool | object = Absent
-              else:
-                step_start = start
-                start = False
-            else:
-              step_start = start
-              start = False
+            # Pull every enclosing reset port to keep cursors in sync.
+            reset_values = []
+            for r_port in rst_ports:
+              r = r_port.try_pull_ready()
+              if r is UNREADY:
+                r = await self.pull(r_port)
+              reset_values.append(r)
+            step_start, start = next_start_flag(start, reset_values)
             try:
               await agen.asend(step_start)
             except StopAsyncIteration as err:
@@ -801,7 +1008,7 @@ class Scheduler:
     # all member outputs; under `SYNC`, `Absent` selector ticks propagate
     # `Absent` and advance every inactive arm cursor via `skip_absent()`.
     lookup = group[0].kwargs['lookup']
-    is_sync = self._semantics == Semantics.SYNC
+    is_sync = self._timing is Timing.SYNC
     try:
       for _ in range(self._horizon):
         try:

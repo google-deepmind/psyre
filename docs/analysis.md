@@ -11,22 +11,44 @@ delay (`fby` or `pre`). `psyre.analysis` verifies this property on a finalized
 [`Graph`](graph.md) before clock analysis or Stage-2 execution, and supplies a
 deterministic causal node order reused by [`psyre.clock`](clock.md),
 [`psyre.optimization`](optimization.md), [`psyre.jax.jit`](jax_jit.md), and
-[`psyre.scheduler`](scheduler.md).
+[`psyre.scheduler`](scheduler.md). Under `Domain.SCOTT`, where each value of
+a stream is computed once, in any order, a `post` breaks a cycle too.
 
 ## Design & Key Invariants
 
 ### Which Edges Break Cycles
 
 Instantaneous dependencies are read exclusively from
-`Node.instantaneous_input_streams()`:
+`Node.instantaneous_input_streams(domain)`, in the domain of the analyzed
+graph unless a `domain` argument overrides it (whereas
+`Node.instantaneous_input_streams()` alone defaults to `Domain.KAHN`):
 
 - **Cycle-breaking (delayed) edges**: `pre(x)` (`inputs[0]`) and the recursive
-  tail of `fby(init, x)` (`inputs[1:]`).
+  tail of `fby(init, x)` (`inputs[1:]`) in both domains; under
+  `Domain.SCOTT`, also the data input of `post(x)` (`inputs[0]`).
 - **Instantaneous edges (do *not* break cycles)**: `fby`'s initial value
-  (`inputs[0]`), all enclosing `resets`, `post`, `when`, `whennot`, `merge`,
-  `switch`, `current`, `morph`, `ifthenelse`, `buffer` (because `buffer`
-  executes `pull` before `push`, so an empty buffer passes through on the same
-  tick), and all combinational/sequential user nodes.
+  (`inputs[0]`), all enclosing `resets` (including those of `post`), the data
+  input of `post` under `Domain.KAHN`, `when`, `whennot`, `merge`, `switch`,
+  `current`, `morph`, `ifthenelse`, `buffer` (because `buffer` executes `pull`
+  before `push`, so an empty buffer passes through on the same tick), and all
+  combinational/sequential user nodes (in both domains, including step
+  functions marked `@psyre_loop(any_order=True)`).
+- **Signed delays around cycles through `post` (`Domain.KAHN` only)**: Under
+  `Domain.KAHN`, when the graph has no instantaneous cycle but contains a
+  `post`, `find_instantaneous_cycle` (hence `check_causality`) and
+  `topological_sort` also add up delays around each cycle (the input of `pre`
+  and the recursive tail of `fby`: `+n`; the data input of `post`: `-n`; any
+  other edge: `0`) and report a cycle whose total is `<= 0`, such as
+  `x = fby(0, post(x))`. This check is not applied under `Domain.SCOTT`.
+- **Accepted cycles without values**: Under `Domain.SCOTT`, a cycle through
+  `post` that nothing cuts, such as `o = post(o) + 1`, or whose delays add up
+  to `<= 0`, such as `x = fby(0, post(x))`, is accepted; its values are
+  `Bottom`.
+- **Kahn classification in `optimize_graph` and `jax.jit`**:
+  [`optimize_graph`](optimization.md) (in deciding whether to optimize a graph
+  at all) and the island fusion of [`psyre.jax.jit`](jax_jit.md) (in testing
+  convexity) classify edges in `Domain.KAHN`, whatever the domain of the
+  graph.
 
 ### Deterministic Peeling & Elementary Cycle Extraction
 
@@ -49,7 +71,9 @@ Instantaneous dependencies are read exclusively from
 ## Public API Reference
 
 All symbols are re-exported from top-level `psyre`.
-Every function requires a finalized `Graph` (`RuntimeError` otherwise).
+Every function requires a finalized `Graph` (`RuntimeError` otherwise) and
+classifies edges in `domain`, or in `graph.domain` when `domain` is `None`
+(see [Which Edges Break Cycles](#which-edges-break-cycles)).
 
 ### `CausalityError`
 
@@ -68,7 +92,11 @@ elementary cycle nodes in `.cycle` and formats them as
 ### `find_instantaneous_cycle`
 
 ```python
-def find_instantaneous_cycle(graph: Graph) -> tuple[Node, ...] | None
+def find_instantaneous_cycle(
+    graph: Graph,
+    *,
+    domain: Domain | None = None,
+) -> tuple[Node, ...] | None
 ```
 
 Returns a deterministic elementary instantaneous cycle `tuple[Node, ...]`, or
@@ -79,7 +107,7 @@ inspect cycles without raising.
 ### `check_causality`
 
 ```python
-def check_causality(graph: Graph) -> None
+def check_causality(graph: Graph, *, domain: Domain | None = None) -> None
 ```
 
 Validates that `graph` has no instantaneous cycles, raising `CausalityError` if
@@ -88,7 +116,11 @@ one exists.
 ### `topological_sort`
 
 ```python
-def topological_sort(graph: Graph) -> tuple[Node, ...]
+def topological_sort(
+    graph: Graph,
+    *,
+    domain: Domain | None = None,
+) -> tuple[Node, ...]
 ```
 
 Returns all nodes of `graph` in deterministic causal topological order, raising
@@ -97,7 +129,11 @@ Returns all nodes of `graph` in deterministic causal topological order, raising
 ### `causal_node_order`
 
 ```python
-def causal_node_order(graph: Graph) -> tuple[Node, ...]
+def causal_node_order(
+    graph: Graph,
+    *,
+    domain: Domain | None = None,
+) -> tuple[Node, ...]
 ```
 
 Returns the peeled causal prefix followed by any cyclic nodes in `Node.id`

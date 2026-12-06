@@ -30,7 +30,7 @@ from psyre.common import (
     Absent,
     Bottom,
     RingBuffer,
-    Semantics,
+    Timing,
     UNSET,
     active_scheduler,
     prepare_buffer,
@@ -52,8 +52,8 @@ from psyre.common import (
     pull_all,
     register_primitives,
 )
-# Re-export semantics-independent pure combinational primitives so
-# `register_primitives(Semantics.SYNC, ...)` exposes them alongside SYNC loops.
+# Re-export timing-independent pure combinational primitives so
+# `register_primitives(Timing.SYNC, ...)` exposes them alongside SYNC loops.
 from psyre.common_primitives import (  # pylint: disable=unused-import
     ifthenelse,
     is_,
@@ -416,7 +416,7 @@ async def post(o_stream, i_stream, *, n: int = 1):
   # `start is Absent` on inactive `SYNC` ticks and `primed` persists across
   # ticks. Lookahead crosses reset boundaries without rewinding `i_stream`
   # (rewinding to `o_stream.index` and re-skipping `n` active ticks lands on
-  # the exact slot `i_stream` already occupies under both `SYNC` and `KAHN`).
+  # the exact slot `i_stream` already occupies under both `SYNC` and `ASYNC`).
   sched = active_scheduler.get()
   static_limit: int | None = None
   if (
@@ -451,4 +451,4 @@ async def post(o_stream, i_stream, *, n: int = 1):
     o_stream.push(i_val)
 
 
-register_primitives(Semantics.SYNC, sys.modules[__name__])
+register_primitives(Timing.SYNC, sys.modules[__name__])

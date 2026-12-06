@@ -16,8 +16,8 @@
 Applies clock-preserving algebraic simplifications (`when`/`whennot`, `merge`/
 `switch`, `ifthenelse`, boolean identities), pure combinational CSE, and
 backward reachability DCE to a fixed point, preserving Lustre/Lucid Synchrone
-clock polymorphism and synchronous/Kahn equivalence (Halbwachs et al., *Proc.
-IEEE*, 1991; Caspi & Pouzet, ICFP 1996; Colaço & Pouzet, EMSOFT 2003).
+clock polymorphism and synchronous/asynchronous equivalence (Halbwachs et al.,
+*Proc. IEEE*, 1991; Caspi & Pouzet, ICFP 1996; Colaço & Pouzet, EMSOFT 2003).
 """
 
 import collections
@@ -218,7 +218,7 @@ def _clock_compatible(
   """Returns True when `replacement` preserves `node.output`'s clock.
 
   Unpinned static streams are clock-polymorphic (`∀ 'a. 'a`) and have no
-  `Absent` ticks or finite-horizon `KAHN` token-count cap of their own, so they
+  `Absent` ticks or finite-horizon `ASYNC` token-count cap of their own, so they
   may replace a `Node` only when `node.output` executes on `BASE_CLOCK` (`.`).
   Dynamic streams and base-clock-pinned anchors must match `node.output`'s exact
   inferred clock.
@@ -582,8 +582,10 @@ def _set_node_primitive(
     kwargs: dict[str, Any],
 ) -> None:
   """Rewrites `node` in place to registered builtin primitive `op`."""
-  sem = graph.semantics or common.Semantics.SYNC
-  step_func = common.get_step_func(common.primitives_registry[sem][op])
+  timing = graph.timing or common.Timing.SYNC
+  step_func = common.get_step_func(
+      common._registered_primitive(timing, graph.domain, op)  # pylint: disable=protected-access
+  )
   assert step_func is not None
   node.op = op
   node.step_func = step_func
@@ -985,8 +987,8 @@ def _prune_trailing_const_false_resets(
   if (
       not node.is_stateful
       or not node.resets
-      or graph.is_resets_lowered_for(common.Semantics.SYNC)
-      or graph.is_resets_lowered_for(common.Semantics.KAHN)
+      or graph.is_resets_lowered_for(common.Timing.SYNC)
+      or graph.is_resets_lowered_for(common.Timing.ASYNC)
   ):
     return False
   node_clk = clocks.node_clock(node)
@@ -1039,8 +1041,8 @@ def _simplify_static_stream(
   # concrete rate input or same-clock reset so their clock cannot collapse.
   if (
       not node.is_static_stream()
-      or graph.is_resets_lowered_for(common.Semantics.SYNC)
-      or graph.is_resets_lowered_for(common.Semantics.KAHN)
+      or graph.is_resets_lowered_for(common.Timing.SYNC)
+      or graph.is_resets_lowered_for(common.Timing.ASYNC)
   ):
     return None
   source = node.kwargs.get('source')
@@ -1410,7 +1412,9 @@ def _simplify_once(
     for scope in n.arms:
       arm_cond_set.add(graph.resolve_stream(scope.cond).id)
   arm_cond_ids = frozenset(arm_cond_set)
-  order = analysis.causal_node_order(graph)
+  # Graphs reaching this pass are causal in the Kahn domain (see
+  # `optimize_graph`), so this order is topological in either domain.
+  order = analysis.causal_node_order(graph, domain=common.Domain.KAHN)
   for node in order:
     if node in protected_nodes:
       bucket_key = _cse_bucket(node)
@@ -1504,7 +1508,9 @@ def optimize_graph(
   cursor, CSE merges nodes only with identical execution and output clocks, and
   folds never drop eagerly-pulled `post`-derived streams or unhandled static
   mux tags. Leaves graphs containing instantaneous causality cycles or static
-  clock errors untouched so diagnostics remain exact.
+  clock errors untouched so diagnostics remain exact. Cycles are those of the
+  Kahn domain in either domain, so a `Domain.SCOTT` graph with a cycle through
+  `post` is left untouched too.
 
   Args:
     graph: Finalized Psyre `Graph` to optimize.
@@ -1532,7 +1538,13 @@ def optimize_graph(
   if requested_names:
     for req, stream in graph.resolve_named_streams(requested_names).items():
       named_roots[req] = (stream, graph.stream_names(stream))
-  if analysis.find_instantaneous_cycle(graph) is not None:
+  # Cycles are classified as in the Kahn domain whatever the domain of `graph`:
+  # under `Domain.SCOTT`, a graph with a cycle through `post` is also returned
+  # here, before any simplification.
+  if (
+      analysis.find_instantaneous_cycle(graph, domain=common.Domain.KAHN)
+      is not None
+  ):
     return graph
   while True:
     try:

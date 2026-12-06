@@ -24,7 +24,7 @@ import sys
 # pylint: disable=g-importing-member,g-multiple-import
 from psyre.common import (
     RingBuffer,
-    Semantics,
+    Timing,
     prepare_buffer,
     prepare_merge,
     prepare_when,
@@ -44,10 +44,10 @@ from psyre.common_primitives import (
     to_int,
     unpack_stream,
 )
-# Re-export stateful/switch kernels shared with synchronous semantics: `KAHN`
+# Re-export stateful/switch kernels shared with synchronous semantics: `ASYNC`
 # streams never emit `Absent`, so every `is Absent` check in these
 # `sync_primitives` kernels is a never-taken pointer-identity compare. Under
-# `KAHN`, `lower_resets` lifts any strictly slower `current` data input via
+# `ASYNC`, `lower_resets` lifts any strictly slower `current` data input via
 # nested `merge` + presence gating before Stage-2 execution.
 from psyre.sync_primitives import (
     counter,
@@ -133,4 +133,4 @@ async def buffer(o_stream, i_stream, i_p_stream, o_p_stream, *, size=1):
       o_stream.push(buf.dequeue())
 
 
-register_primitives(Semantics.KAHN, sys.modules[__name__])
+register_primitives(Timing.ASYNC, sys.modules[__name__])

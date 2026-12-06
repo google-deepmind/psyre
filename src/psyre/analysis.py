@@ -18,12 +18,18 @@ Verifies that every feedback loop contains at least one unit delay (`fby` /
 sort algorithm (A. B. Kahn, *Comm. ACM*, 1962 — distinct from Gilles Kahn's
 1974 process networks), following the static causality discipline of Lustre
 (Caspi et al., POPL 1987; Halbwachs et al., *Proc. IEEE*, 1991).
+
+Which edges are instantaneous depends on the domain of the Graph
+(`Node.instantaneous_input_streams`): under `Domain.SCOTT`, a `post` breaks a
+cycle too. The check of signed delays around cycles through `post` applies under
+`Domain.KAHN` only.
 """
 
 import collections
 from collections.abc import Sequence
 
 # pylint: disable=g-importing-member,g-multiple-import
+from psyre.common import Domain
 from psyre.graph import (
     Graph,
     Node,
@@ -48,18 +54,25 @@ class CausalityError(RuntimeError):
 
 def _peel_causal_prefix(
     graph: Graph,
+    domain: Domain | None,
 ) -> tuple[
     tuple[Node, ...], list[Node], list[list[Node]], list[list[Node]], list[int]
 ]:
-  """Runs A. B. Kahn's (1962) topological sort on instantaneous edges."""
+  """Runs A. B. Kahn's (1962) topological sort on instantaneous edges.
+
+  Args:
+    graph: Finalized Psyre `Graph` to sort.
+    domain: Domain in which edges are classified; `None` for `graph.domain`.
+  """
   graph.require_finalized()
+  edge_domain = graph.domain if domain is None else domain
   nodes = graph.nodes
   num_nodes = len(nodes)
   preds: list[list[Node]] = [[] for _ in range(num_nodes)]
   succs: list[list[Node]] = [[] for _ in range(num_nodes)]
   in_deg = [0] * num_nodes
   for node in nodes:
-    for stream in node.instantaneous_input_streams():
+    for stream in node.instantaneous_input_streams(edge_domain):
       prod = graph.producer(stream)
       if prod is not None:
         preds[node.id].append(prod)
@@ -182,18 +195,23 @@ def _find_nonpositive_delay_cycle(
   return tuple(nodes[node_id] for node_id in rotated)
 
 
-def find_instantaneous_cycle(graph: Graph) -> tuple[Node, ...] | None:
+def find_instantaneous_cycle(
+    graph: Graph, *, domain: Domain | None = None
+) -> tuple[Node, ...] | None:
   """Finds a deterministic elementary instantaneous cycle if present.
 
   Locates the shortest elementary instantaneous cycle passing through a
   deterministic seed node (`seed_id` reached by walking backward from the
   lowest-ID node remaining after peeling). Note that if `graph` contains
   multiple disconnected cycles, this need not be the globally shortest cycle.
-  When the graph contains `post` (negative delay `-n`), also rejects any
-  feedback cycle whose total signed delay is `<= 0`.
+  Under `Domain.KAHN`, when the graph contains `post` (negative delay `-n`),
+  also rejects any feedback cycle whose total signed delay is `<= 0`; under
+  `Domain.SCOTT` this check is not applied.
 
   Args:
     graph: Finalized Psyre `Graph` to inspect.
+    domain: Domain in which edges are classified (see
+      `Node.instantaneous_input_streams`); defaults to `graph.domain`.
 
   Returns:
     A non-empty tuple of `Node`s forming an elementary non-causal cycle
@@ -202,32 +220,40 @@ def find_instantaneous_cycle(graph: Graph) -> tuple[Node, ...] | None:
   Raises:
     RuntimeError: If `graph` has not been finalized.
   """
-  nodes, order, preds, succs, in_deg = _peel_causal_prefix(graph)
+  nodes, order, preds, succs, in_deg = _peel_causal_prefix(graph, domain)
   if len(order) == len(nodes):
+    if (graph.domain if domain is None else domain) is Domain.SCOTT:
+      return None
     return _find_nonpositive_delay_cycle(graph, nodes)
   return _extract_shortest_cycle(nodes, preds, succs, in_deg)
 
 
-def check_causality(graph: Graph) -> None:
+def check_causality(graph: Graph, *, domain: Domain | None = None) -> None:
   """Validates that graph contains no instantaneous dependency cycles.
 
   Args:
     graph: Finalized Psyre `Graph` to validate.
+    domain: Domain in which edges are classified (see
+      `Node.instantaneous_input_streams`); defaults to `graph.domain`.
 
   Raises:
     RuntimeError: If `graph` has not been finalized.
     CausalityError: If an instantaneous dependency cycle exists in `graph`.
   """
-  cycle = find_instantaneous_cycle(graph)
+  cycle = find_instantaneous_cycle(graph, domain=domain)
   if cycle is not None:
     raise CausalityError(cycle)
 
 
-def topological_sort(graph: Graph) -> tuple[Node, ...]:
+def topological_sort(
+    graph: Graph, *, domain: Domain | None = None
+) -> tuple[Node, ...]:
   """Returns nodes of graph in causal topological order.
 
   Args:
     graph: Finalized Psyre `Graph` to sort.
+    domain: Domain in which edges are classified (see
+      `Node.instantaneous_input_streams`); defaults to `graph.domain`.
 
   Returns:
     All `Node`s of `graph` ordered so every instantaneous predecessor precedes
@@ -237,18 +263,28 @@ def topological_sort(graph: Graph) -> tuple[Node, ...]:
     RuntimeError: If `graph` has not been finalized.
     CausalityError: If an instantaneous dependency cycle exists in `graph`.
   """
-  nodes, order, preds, succs, in_deg = _peel_causal_prefix(graph)
+  nodes, order, preds, succs, in_deg = _peel_causal_prefix(graph, domain)
   if len(order) < len(nodes):
     raise CausalityError(_extract_shortest_cycle(nodes, preds, succs, in_deg))
+  if (graph.domain if domain is None else domain) is Domain.SCOTT:
+    return tuple(order)
   delay_cycle = _find_nonpositive_delay_cycle(graph, nodes)
   if delay_cycle is not None:
     raise CausalityError(delay_cycle)
   return tuple(order)
 
 
-def causal_node_order(graph: Graph) -> tuple[Node, ...]:
-  """Returns the causal prefix of graph followed by any cyclic nodes by ID."""
-  nodes, order, _, _, _ = _peel_causal_prefix(graph)
+def causal_node_order(
+    graph: Graph, *, domain: Domain | None = None
+) -> tuple[Node, ...]:
+  """Returns the causal prefix of graph followed by any cyclic nodes by ID.
+
+  Args:
+    graph: Finalized Psyre `Graph` to order.
+    domain: Domain in which edges are classified (see
+      `Node.instantaneous_input_streams`); defaults to `graph.domain`.
+  """
+  nodes, order, _, _, _ = _peel_causal_prefix(graph, domain)
   if len(order) == len(nodes):
     return tuple(order)
   visited = {node.id for node in order}

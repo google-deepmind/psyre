@@ -9,11 +9,10 @@ combinational CSE, and backward-reachability dead-code elimination.
 `psyre.optimization` shrinks and simplifies finalized [`Graph`](graph.md) IRs in
 place (invoked automatically by [`build_graph(..., optimize=True)`](builder.md)
 and directly via `optimize_graph` / `eliminate_dead_code`). Optimization is
-strictly **semantics-preserving** across both `Semantics.SYNC` and
-`Semantics.KAHN`: it preserves exact clocks, `Absent` carriers, runtime
-`KeyError` behavior on non-exhaustive selectors, finite-horizon `post` EOF
-truncation (`Bottom` padding), user-requested stream names, and diagnostics on
-invalid graphs.
+strictly **semantics-preserving** across both `Timing.SYNC` and `Timing.ASYNC`:
+it preserves exact clocks, `Absent` carriers, runtime `KeyError` behavior on
+non-exhaustive selectors, finite-horizon `post` EOF truncation (`Bottom`
+padding), user-requested stream names, and diagnostics on invalid graphs.
 
 ## Design & Key Invariants
 
@@ -29,9 +28,11 @@ invalid graphs.
    default `prod.op` leaf name).
 3. **Diagnostic safety**: Immediately returns the DCE-compacted `graph` without
    running algebraic rewrites or CSE if
-   [`find_instantaneous_cycle(graph)`](analysis.md) is non-`None` or
-   [`check_clocks(graph)`](clock.md) raises `ClockError`, ensuring live
-   causality and clock errors report cleanly.
+   [`find_instantaneous_cycle(graph, domain=Domain.KAHN)`](analysis.md) is
+   non-`None` or [`check_clocks(graph)`](clock.md) raises `ClockError`,
+   ensuring live causality and clock errors report cleanly. Cycles are those
+   of `Domain.KAHN` in either domain: a `Domain.SCOTT` graph with a cycle
+   through `post` is also returned after the initial dead-code elimination.
 4. Iterates `check_clocks` → single-pass simplification + CSE → named-root alias
    re-attachment → `eliminate_dead_code` until a fixed point is reached.
 
@@ -53,7 +54,7 @@ Three static invariants guard every rewrite:
   concrete stream requires exact clock equality (`clocks.stream_clock(repl) ==
   out_clk`). Replacing a node with an unpinned polymorphic static stream is
   permitted **only on `BASE_CLOCK`** (`.`), because polymorphic statics carry no
-  `Absent` markers (`SYNC`) or finite-horizon subclock token bounds (`KAHN`).
+  `Absent` markers (`SYNC`) or finite-horizon subclock token bounds (`ASYNC`).
 - **`post` early-EOF (`Bottom`) preservation**: Computes `eof_ids`, the forward
   transitive cone of all `post` nodes (zero overhead when no `post` exists).
   Simplifications never drop an eagerly pulled input in `eof_ids` unless the

@@ -34,7 +34,7 @@ else:  # pragma: no cover
 
 from psyre.builder import build_graph
 from psyre.clock import check_clocks
-from psyre.common import Absent, Semantics, fby, when
+from psyre.common import Absent, Timing, fby, when
 from psyre.equations import psyre_equations
 from psyre.scheduler import Scheduler
 from psyre.stream import Stream
@@ -271,13 +271,13 @@ class PsyreLaxTest(absltest.TestCase):
       x = Stream([jnp.array(1.0), jnp.array(2.0), jnp.array(3.0)])
       return plax.exp(when(c, x + 0.0))
 
-    g = build_graph(sub_prog, semantics=Semantics.SYNC, optimize=True)
+    g = build_graph(sub_prog, timing=Timing.SYNC, optimize=True)
     out = Scheduler.run_graph(g, horizon=3, clocks=check_clocks(g))
     self.assertIs(out[1], Absent)
     np.testing.assert_allclose(out[2], np.exp(3.0), rtol=1e-5)
 
-    # KAHN execution elides Absent ticks cleanly on subclocked lax ops.
-    k_out = Scheduler.run(sub_prog, horizon=3, semantics=Semantics.KAHN)
+    # ASYNC execution elides Absent ticks cleanly on subclocked lax ops.
+    k_out = Scheduler.run(sub_prog, horizon=3, timing=Timing.ASYNC)
     self.assertLen(k_out, 2)
     np.testing.assert_allclose(k_out[0], np.exp(1.0), rtol=1e-5)
     np.testing.assert_allclose(k_out[1], np.exp(3.0), rtol=1e-5)

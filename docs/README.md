@@ -1,9 +1,9 @@
 # Psyre Documentation
 
 Reference documentation for **Psyre**, a two-stage reactive dataflow DSL in
-Python unifying synchronous Lustre / Lucid Synchrone semantics
-(`Semantics.SYNC`) and asynchronous Kahn Process Networks (`Semantics.KAHN`),
-together with optional NumPy and JAX array-lifting packages.
+Python unifying synchronous Lustre / Lucid Synchrone semantics (`Timing.SYNC`)
+and asynchronous Kahn Process Networks (`Timing.ASYNC`), together with optional
+NumPy and JAX array-lifting packages.
 
 ## Two-Stage Architecture
 
@@ -23,7 +23,7 @@ Finalized Graph IR (Nodes + single-assignment Streams)  [graph.py]
   │
   ▼  Pre-execution lowering: lower_resets(graph, clocks)  [builder.py]
   │
-  ▼  Stage 2: Scheduler.run_graph()  [scheduler.py, sync_primitives.py, kahn_primitives.py]
+  ▼  Stage 2: Scheduler.run_graph()  [scheduler.py, scott.py, sync_primitives.py, sync_scott_primitives.py, async_primitives.py]
 Post-run traces (list[Any] / PyTree) + trace helpers     [trace.py]
 ```
 
@@ -39,18 +39,28 @@ Post-run traces (list[Any] / PyTree) + trace helpers     [trace.py]
   immutable.
 - **Distinct `Absent`, `Bottom`, and `None`**: `None` is an ordinary valid
   stream value, `Absent` marks inactive synchronous subclock ticks (`SYNC`
-  only), and `Bottom` marks uninitialized internal slots and post-horizon EOF
-  trace padding ([`psyre.common`](common.md#sentinels-absent-bottom-none-unset-and-unready)).
+  only), and `Bottom` marks uninitialized internal slots, post-horizon EOF
+  trace padding, and values a `Domain.SCOTT` run leaves uncomputed
+  ([`psyre.common`](common.md#sentinels-absent-bottom-none-unset-and-unready)).
 - **Uniform static clock polymorphism (`∀ 'a. 'a`)**: All unpinned
   producer-less static streams (both 1-periodic constants and multi-element
   periodic sequences backed by symbolic [`StaticWord`](static_stream.md)s)
   instantiate independently at each consumer's clock unless explicitly anchored
   with `Stream.on_base(seq)`.
-- **Mandatory `SYNC` clock calculus & `SYNC`/`KAHN` parity**: Static clock
-  unification and `lower_resets()` are mandatory under `Semantics.SYNC` (and
-  automatically enforced under `Semantics.KAHN` whenever subclocked resets,
+- **Mandatory `SYNC` clock calculus & `SYNC`/`ASYNC` parity**: Static clock
+  unification and `lower_resets()` are mandatory under `Timing.SYNC` (and
+  automatically enforced under `Timing.ASYNC` whenever subclocked resets,
   static ports, or `current()` inputs require lowering), guaranteeing matching
   traces under `Absent`/`Bottom` elision (`present_values`).
+- **`Domain.KAHN`/`Domain.SCOTT` agreement**: A `Timing.SYNC` program also
+  runs in the Scott domain (`domain=Domain.SCOTT`, [`psyre.scott`](scott.md)),
+  which computes each value of a stream once, in any order. Over the same
+  horizon, every value its `Domain.KAHN` run computes is computed, and equal,
+  by its `Domain.SCOTT` run, provided the program has no impure operator,
+  every step function awaits only `pull` or `nth_active_tick`, and no operator
+  raises on a value that only the Scott run computes. Recurrences through
+  `post` run in the Scott domain only, whose causality check accepts them
+  ([`psyre.sync_scott_primitives`](sync_scott_primitives.md#recurrences-through-post)).
 - **Step-function identity over string matching**: Primitives and pure
   combinational operators are identified by step-function identity and metadata
   (`Node.is_primitive`, `common.same_step_func`) rather than `node.op` strings,
@@ -59,7 +69,7 @@ Post-run traces (list[Any] / PyTree) + trace helpers     [trace.py]
 
 ## Rosetta Stone for Synchronous Languages
 
-| Lustre / Heptagon / Lucid Synchrone | Psyre (`Semantics.SYNC` & `Semantics.KAHN`) | Key Notes & Semantic Deltas |
+| Lustre / Heptagon / Lucid Synchrone | Psyre (`Timing.SYNC` & `Timing.ASYNC`) | Key Notes & Semantic Deltas |
 |---|---|---|
 | Constant `c : ∀ 'a. 'a` | `Stream(c)` or `Stream.constant(c)` | Unpinned static streams are clock-polymorphic (`∀ 'a. 'a`). Bare literals in `@psyre_comb`, `@psyre_sequ`, and `Stream` operators default to `static_literals=True` (use explicit `Stream([...])` for temporal waveforms). |
 | Periodic waveform `u · (v)^ω` | `Stream(prefix, period=p)` / `Stream.periodic(prefix, p)` | `Stream([v0, ..., vk])` stutters `vk` forever. Symbolic `O(1)` words: `StaticWord`, `repeat(v, k)`, `word_concat(*parts)`, `EMPTY_WORD`, `Stream.once(k)`. Outside `reset(...)`, unpinned static streams are `∀ 'a. 'a`. |
@@ -67,7 +77,7 @@ Post-run traces (list[Any] / PyTree) + trace helpers     [trace.py]
 | Initialization `x -> y` | `morph(x, y, n=1)` | Emits `x` for `n` active ticks after start/reset (skipping `y`), then `y` (skipping `x`). **Instantaneous** on both inputs (does not break cycles). |
 | Uninitialized delay `pre x` | `pre(x, n=1)` | **Cycle-breaking.** Emits Python `None` (not `nil`/`Bottom`) for the first `n` active ticks; no static init analysis (`pre(x) + 1` fails at Stage 2 tick 0). |
 | Initialized delay `v0 fby x` (`v0 -> pre x`) | `fby(init, x, n=1)` | `init` is **instantaneous** (sampled once on start/reset, repeated `n` times for `n >= 2`); `x` is **delayed / cycle-breaking**. Subclocked use requires enclosing `reset`/`match`/`automaton`. |
-| *(No Lustre equiv.; bidirectional)* | `post(x, n=1)` | Lookahead `x[t + n]`; crosses reset boundaries; **instantaneous** (negative delay `-n`, checked by `check_causality`); pads truncated `SYNC` tail with `Bottom`. |
+| *(No Lustre equiv.; bidirectional)* | `post(x, n=1)` | Lookahead `x[t + n]`; crosses reset boundaries; **instantaneous** under `Domain.KAHN` (negative delay `-n`, checked by `check_causality`); under `Domain.SCOTT`, its data input is **cycle-breaking** and the delay check is not applied; pads truncated `SYNC` tail with `Bottom`. |
 | Pointwise `if c then t else f` | `ifthenelse(c, t, f)` | Same-clock, strictly scalar Python truthiness on `c` (use `np.where` / `srjax.jnp.where` / `srlax.select` for arrays). |
 | Same-clock multi-way mux | `switch(sel, t, f)` or `switch(sel, {tag: arm}, default=...)` | Pulls **all** arms on the same clock. |
 | Downsampling `x when c` / `x whenot c` | `when(c, x)` / `whennot(c, x)` | **Condition comes first** (inverted from Lustre `x when c`). |
@@ -104,7 +114,7 @@ facade:
   `psyre_comb`, `psyre_sequ`, `psyre_loop`, `psyre_node`, `is_pure_step_func`,
   `register_pytree_node`, `unregister_pytree_node`
 - **Stage-1 IR, analysis & optimization**: `Graph`, `Node`, `GraphBuilder`,
-  `build_graph`, `lower_resets`, `is_building`, `Semantics`,
+  `build_graph`, `lower_resets`, `is_building`, `Timing`, `Domain`,
   `register_primitives`, `require_sync_semantics`, `CausalityError`,
   `check_causality`, `find_instantaneous_cycle`, `causal_node_order`,
   `topological_sort`,
@@ -127,14 +137,15 @@ their respective submodules.)*
 | Module | Document | Summary |
 |---|---|---|
 | `psyre.payload` | [payload.md](payload.md) | Zero-dep payload validation, array inspection, PyTrees, `CombCallPlan`, and lifting factories |
-| `psyre.common` | [common.md](common.md) | Sentinels, `Semantics`, selectors, Stage-1 stacks, `RingBuffer`, decorators, `same_step_func`, primitive dispatchers |
-| `psyre.common_primitives` | [common_primitives.md](common_primitives.md) | Semantics-independent pure combinational & PyTree-packing primitives (`ifthenelse`, `is_`, `is_not`, casts, `pack_stream`/`unpack_stream`) |
+| `psyre.common` | [common.md](common.md) | Sentinels, `Timing`/`Domain`, selectors, Stage-1 stacks, `RingBuffer`, decorators, `same_step_func`, primitive dispatchers |
+| `psyre.common_primitives` | [common_primitives.md](common_primitives.md) | Timing-independent pure combinational & PyTree-packing primitives (`ifthenelse`, `is_`, `is_not`, casts, `pack_stream`/`unpack_stream`) |
 | `psyre.static_stream` | [static_stream.md](static_stream.md) | Symbolic `StaticWord` grammar, `StaticSequence`, `same_const_value`, resettable `static_stream` kernel |
 | `psyre.stream` | [stream.md](stream.md) | Unified `Stream` channel (`Stream.on_base`), operators, NEP-13/NEP-18 hooks, `StreamPort`, sliding-window eviction |
 | `psyre.math` | [math.md](math.md) | Scalar/tuple `axpy`, `exp`, `sumprod`, `tanh`, impure `random_stream`, sparse `top2_softmax`, and `grad_top2_softmax` |
 | `psyre.trace` | [trace.md](trace.md) | Post-run `is_present`, `is_absent`, `is_bottom`, `present_values`, `format_cell`, `format_chronogram`, `print_chronogram` |
-| `psyre.sync_primitives` | [sync_primitives.md](sync_primitives.md) | Synchronous `Absent`-propagating primitive kernels (`Semantics.SYNC`) |
-| `psyre.kahn_primitives` | [kahn_primitives.md](kahn_primitives.md) | Asynchronous KPN primitive kernels (`Semantics.KAHN`) |
+| `psyre.sync_primitives` | [sync_primitives.md](sync_primitives.md) | Synchronous `Absent`-propagating primitive kernels (`Timing.SYNC`) |
+| `psyre.async_primitives` | [async_primitives.md](async_primitives.md) | Asynchronous KPN primitive kernels (`Timing.ASYNC`) |
+| `psyre.sync_scott_primitives` | [sync_scott_primitives.md](sync_scott_primitives.md) | Synchronous primitive step functions of `Domain.SCOTT`: the per-tick `post` |
 | `psyre.graph` | [graph.md](graph.md) | Pure Stage-1 `Graph` and `Node` IR, alias compression, selector canonicalization, cloning |
 | `psyre.analysis` | [analysis.md](analysis.md) | Static instantaneous causality checking and topological ordering |
 | `psyre.clock` | [clock.md](clock.md) | Colaço-Pouzet constraint-based clock unification, `Clock`, `ClockStep`, `ClockAnalysis` |
@@ -142,7 +153,8 @@ their respective submodules.)*
 | `psyre.builder` | [builder.md](builder.md) | Stage-1 `GraphBuilder`, `build_graph`, `lower_resets`, `requires_clock_analysis` |
 | `psyre.match` | [match.md](match.md) | Clocked pattern matching (`match`/`case`/`default`), `last`, arm confinement & lowering |
 | `psyre.automaton` | [automaton.md](automaton.md) | Hierarchical mode automata (`automaton`/`state`/`until`/`unless`) |
-| `psyre.scheduler` | [scheduler.md](scheduler.md) | Stage-2 `asyncio` `Scheduler`, sibling-`merge` fusion, EOF/deadlock handling, eviction, trace extraction |
+| `psyre.scheduler` | [scheduler.md](scheduler.md) | Stage-2 `asyncio` `Scheduler`, sibling-`merge` fusion, EOF/deadlock handling, eviction, trace extraction, `Domain.SCOTT` dispatch |
+| `psyre.scott` | [scott.md](scott.md) | Stage-2 Scott-domain engine for `Timing.SYNC`: slot table, per-tick and tick-order computations, `ScottPort`, active ticks from clocks, verdicts on unfinished values |
 
 ### Visualization & Experimental Equations
 

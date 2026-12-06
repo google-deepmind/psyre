@@ -9,8 +9,8 @@ lowering (`lower_resets`, `requires_clock_analysis`).
 `psyre.builder` owns the boundary between user Python code (Stage 1) and the
 pure [`Graph`](graph.md) IR consumed by static analyses and [`Scheduler`](scheduler.md)
 (Stage 2). Importing `psyre.builder` also loads `psyre.sync_primitives` and
-`psyre.kahn_primitives` so both semantics registries are populated before any
-build starts.
+`psyre.async_primitives` so the registries of both timings are populated before
+any build starts.
 
 Its two primary responsibilities are:
 
@@ -23,7 +23,7 @@ Its two primary responsibilities are:
    [`optimize_graph`](optimization.md).
 2. **Reset & subclock lowering (`lower_resets`)**: Non-destructively compiles
    ancestor modular resets, subclocked polymorphic static ports, and (under
-   `KAHN`) subclocked `current()` inputs into standard Psyre primitives so
+   `ASYNC`) subclocked `current()` inputs into standard Psyre primitives so
    Stage-2 [`Scheduler`](scheduler.md) execution remains completely clock-free.
 
 ## Design & Key Invariants
@@ -53,13 +53,14 @@ Its two primary responsibilities are:
 
 `lower_resets` validates that `graph` is finalized and matches `clocks.graph`
 (`TypeError`/`ValueError`). If no lowering is required (or
-`graph.is_resets_lowered_for(semantics)` is already `True`), it marks the graph
-lowered and returns `graph` unchanged. Otherwise, it shallow-clones via
-`graph.clone_unfinalized()` (preserving dynamic `Stream` identities) and applies
-four composable lowerings:
+`graph.is_resets_lowered_for(timing)` is already `True`, with
+`timing = graph.timing or Timing.SYNC`), it marks the graph lowered and returns
+`graph` unchanged. Otherwise, it shallow-clones via `graph.clone_unfinalized()`
+(preserving dynamic `Stream` identities and the graph's `timing` and `domain`)
+and applies four composable lowerings:
 
 1. **Polymorphic static input lowering**:
-   - Under both `SYNC` and `KAHN`: lowers port `0` of subclocked `merge`,
+   - Under both `SYNC` and `ASYNC`: lowers port `0` of subclocked `merge`,
      `when`, `whennot`, and `post`, predicate ports `1` and `2` of subclocked
      `buffer`, and port `0` of any subclocked stateless node whose inputs are
      all polymorphic static.
@@ -70,7 +71,7 @@ four composable lowerings:
      chain (`when` down `target_clk`).
 2. **Polymorphic static reset lowering**: Lowers non-1-periodic polymorphic
    static resets on subclocks (`SYNC`) and all-polymorphic-static reset tuples
-   on subclocked stateful nodes (`SYNC` and `KAHN`).
+   on subclocked stateful nodes (`SYNC` and `ASYNC`).
 3. **Ancestor reset latching (`r_clk != node_clk`)**:
    - 1-periodic polymorphic static constants (rejecting array objects with
      `TypeError`) align directly via `activation_const(target_clk, bool(val))`.
@@ -86,7 +87,7 @@ four composable lowerings:
      `_psyre_standard_reader=True` for sliding-window eviction) holds an
      ancestor reset firing on an inactive tick until the subclock's very next
      active tick before downsampling with `emit_when`.
-4. **KAHN subclocked `current()` lifting**: Under `Semantics.KAHN` only, when a
+4. **ASYNC subclocked `current()` lifting**: Under `Timing.ASYNC` only, when a
    `current(b, i, default)` node's dynamic `i` lies on a strict subclock
    `i_clk != node_clk`, walks intervening `ClockStep`s bottom-up nesting
    complementary `merge` nodes (`lifted_i`, `present`) and gates `b` by
@@ -97,9 +98,9 @@ Finally, any `ArmScope.cond` referencing a lowered polymorphic static stream is
 patched to the synthesized `static_stream` output, newly added nodes are
 resolved, and the cloned `Graph` is finalized and marked lowered.
 
-### Conservative KAHN Lowering Gate (`requires_clock_analysis`)
+### Conservative ASYNC Lowering Gate (`requires_clock_analysis`)
 
-When running under `Semantics.KAHN` with `clock_calculus=False` (or
+When running under `Timing.ASYNC` with `clock_calculus=False` (or
 `clocks=None`), `Scheduler` calls `requires_clock_analysis(graph)` to detect
 whether subclocked `current()` inputs, subclocked static ports, all-static
 subclocked nodes, or subclocked stateful resets require `check_clocks` +
@@ -120,14 +121,22 @@ class GraphBuilder:
 
     def __init__(
         self,
-        semantics: Semantics | None = None,
+        timing: Timing | None = None,
         *,
+        domain: Domain = Domain.KAHN,
         graph: Graph | None = None,
     ) -> None
 ```
 
+- Construction: Builds a new `Graph(timing=timing, domain=domain)`, or extends
+  `graph`, whose own `timing` and `domain` then apply (the two arguments are
+  ignored). Raises `TypeError` unless `timing` is a `Timing` or `None` and
+  `domain` a `Domain`, and `NotImplementedError` when the graph's domain is
+  [not implemented](common.md#execution-settings-timing--domain) under its
+  timing (`Domain.SCOTT` with `Timing.ASYNC`).
 - Classmethods: `current() -> GraphBuilder | None`, `is_building() -> bool`.
-- Properties: `graph -> Graph`, `semantics -> Semantics | None`.
+- Properties (read-only): `graph -> Graph`, `timing -> Timing | None`, and
+  `domain -> Domain` (both read from `graph`).
 - Methods:
   - `next_fsm_id() -> int`: Allocates sequential IDs for anonymous `automaton()`
     prefixes (`fsm_0`, `fsm_1`, …).
@@ -155,7 +164,8 @@ class GraphBuilder:
 def build_graph(
     main_func: Callable[..., Any],
     *args: Any,
-    semantics: Semantics = Semantics.SYNC,
+    timing: Timing = Timing.SYNC,
+    domain: Domain = Domain.KAHN,
     optimize: bool = True,
     extra_roots: Iterable[Any] | None = None,
     **kwargs: Any,
@@ -163,7 +173,11 @@ def build_graph(
 ```
 
 Executes Stage 1 to construct, finalize, and optionally optimize a `Graph` from
-`main_func(*args, **kwargs)`. Defaults to `Semantics.SYNC` and `optimize=True`.
+`main_func(*args, **kwargs)`. Defaults to `Timing.SYNC`, `Domain.KAHN`, and
+`optimize=True` (`timing=None` leaves the graph's timing unspecified). `timing`
+and `domain` are type-checked (`TypeError`) and never forwarded to `main_func`,
+so a program parameter named `timing` or `domain` cannot be passed through
+`**kwargs`. `Domain.SCOTT` raises `NotImplementedError` under `Timing.ASYNC`.
 
 ### `lower_resets`
 
@@ -172,7 +186,7 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph
 ```
 
 Non-destructively compiles ancestor resets, subclocked polymorphic statics, and
-(under `KAHN`) subclocked `current()` inputs into primitive nodes. Idempotent.
+(under `ASYNC`) subclocked `current()` inputs into primitive nodes. Idempotent.
 
 ### `requires_clock_analysis`
 
@@ -180,7 +194,7 @@ Non-destructively compiles ancestor resets, subclocked polymorphic statics, and
 def requires_clock_analysis(graph: Graph) -> bool
 ```
 
-Conservative check indicating whether a `Semantics.KAHN` graph requires static
+Conservative check indicating whether a `Timing.ASYNC` graph requires static
 clock analysis and `lower_resets()` before Stage-2 execution.
 
 ## See Also

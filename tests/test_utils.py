@@ -23,7 +23,7 @@ import unittest
 from psyre.common import (
     Absent,
     Bottom,
-    Semantics,
+    Timing,
 )
 from psyre.scheduler import Scheduler
 from psyre.trace import present_values
@@ -89,11 +89,11 @@ def assert_psyre_error(
     main_fn: Callable[[], Any],
     expected_exc_type: type[Exception],
     expected_regex: str,
-    semantics: Semantics = Semantics.SYNC,
+    timing: Timing = Timing.SYNC,
 ) -> None:
   """Asserts running `main_fn` for 1 tick raises `expected_exc_type`."""
   with test_case.assertRaisesRegex(expected_exc_type, expected_regex):
-    Scheduler.run(main_fn, horizon=1, semantics=semantics)
+    Scheduler.run(main_fn, horizon=1, timing=timing)
 
 
 def assert_buffer_error(
@@ -101,11 +101,11 @@ def assert_buffer_error(
     prog: Callable[[], Any],
     horizon: int,
     pattern: str,
-    semantics: Semantics = Semantics.SYNC,
+    timing: Timing = Timing.SYNC,
 ) -> None:
   """Asserts `prog` fails with an `ExceptionGroup` containing `BufferError`."""
   with test_case.assertRaises(ExceptionGroup) as eg:
-    Scheduler.run(prog, horizon=horizon, semantics=semantics)
+    Scheduler.run(prog, horizon=horizon, timing=timing)
   test_case.assertTrue(
       any(
           isinstance(err, BufferError) and pattern in str(err)

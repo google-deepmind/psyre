@@ -13,12 +13,15 @@
 # limitations under the License.
 """Common Psyre definitions, decorators, primitives, and scope stacks.
 
-Defines the two execution semantics (`Semantics.SYNC` following Lustre —
-Halbwachs et al., *Proc. IEEE* 1991 — and `Semantics.KAHN` following Kahn
-Process Networks — Kahn, *IFIP* 1974), the two non-value sentinels (`Absent`
-for synchronous clock absence and `Bottom` for undefined/uninitialized slots
-or horizon-truncated traces), combinational/sequential node wrappers, and
-shared Stage-1 scope stacks (`reset`, `prefix`, `match`/`automaton` arms).
+Defines the two independent axes of execution: the timing (`Timing.SYNC`
+following Lustre — Halbwachs et al., *Proc. IEEE* 1991 — with `Absent` on
+inactive ticks, or `Timing.ASYNC` following Kahn Process Networks — Kahn,
+*IFIP* 1974 — without it) and the domain (`Domain.KAHN`, the values of a
+stream computed in index order, or `Domain.SCOTT`, each value on its own).
+Also defines the two non-value sentinels (`Absent` for synchronous clock
+absence and `Bottom` for undefined/uninitialized slots or horizon-truncated
+traces), combinational/sequential node wrappers, and shared Stage-1 scope
+stacks (`reset`, `prefix`, `match`/`automaton` arms).
 """
 
 from __future__ import annotations
@@ -166,11 +169,97 @@ UNREADY = object()
 _DEBUG = logging.DEBUG
 
 
-class Semantics(enum.Enum):
-  """Execution semantics for Psyre node primitives."""
+class Timing(enum.Enum):
+  """Whether streams carry `Absent` (selects the node primitives).
+
+  * `SYNC`: synchronous (Lustre-style) streams; slot k is tick k on every
+    stream, and holds `Absent` where the stream's clock is inactive.
+  * `ASYNC`: asynchronous (Kahn Process Network-style) streams without
+    `Absent`; a stream holds its present values only.
+  """
+
+  SYNC = enum.auto()
+  ASYNC = enum.auto()
+
+
+class Domain(enum.Enum):
+  """In which order the values of a stream are computed.
+
+  * `KAHN`: in index order (Kahn, *IFIP* 1974): value k+1 of a stream is
+    computed after value k.
+  * `SCOTT`: slot by slot, in any order: value k may wait for value k+1.
+    Implemented under `Timing.SYNC` only (`psyre.scott`).
+  """
 
   KAHN = enum.auto()
-  SYNC = enum.auto()
+  SCOTT = enum.auto()
+
+
+def require_implemented_domain(timing: Timing | None, domain: Domain) -> None:
+  """Raises NotImplementedError unless `domain` can run under `timing`.
+
+  Called when a `GraphBuilder` or a `Scheduler` is created. `Domain.KAHN` is
+  implemented under either timing, `Domain.SCOTT` under `Timing.SYNC` only.
+
+  Args:
+    timing: Timing of the graph (`None` stands for the default `Timing.SYNC`).
+    domain: Domain of the graph.
+
+  Raises:
+    NotImplementedError: If `domain` is `Domain.SCOTT` and `timing` is
+      `Timing.ASYNC`.
+  """
+  if domain is Domain.SCOTT and timing is Timing.ASYNC:
+    raise NotImplementedError(
+        'Domain.SCOTT is not implemented under Timing.ASYNC.'
+    )
+
+
+def require_timing_and_domain(
+    caller: str,
+    timing: Any,
+    domain: Any,
+    *,
+    timing_may_be_none: bool = False,
+    forwards_kwargs: bool = False,
+) -> None:
+  """Raises TypeError unless `timing` is a `Timing` and `domain` a `Domain`.
+
+  Called on entry by `Graph`, `GraphBuilder`, `build_graph`, `Scheduler` and
+  `Scheduler.run`.
+
+  Args:
+    caller: Name of the entry point, for the message.
+    timing: The `timing` argument.
+    domain: The `domain` argument.
+    timing_may_be_none: Whether `None` (an unspecified timing) is accepted.
+    forwards_kwargs: Whether `caller` passes its other keyword arguments on to
+      the program; the message then says that `timing=` and `domain=` are not
+      passed on.
+
+  Raises:
+    TypeError: If `timing` or `domain` is not a member of its enum.
+  """
+  if not isinstance(timing, Timing) and not (
+      timing_may_be_none and timing is None
+  ):
+    arg, value, enum_cls = 'timing', timing, Timing
+  elif not isinstance(domain, Domain):
+    arg, value, enum_cls = 'domain', domain, Domain
+  else:
+    return
+  members = ' or '.join(str(member) for member in enum_cls)
+  or_none = ' or None' if enum_cls is Timing and timing_may_be_none else ''
+  note = (
+      f' timing= and domain= are arguments of {caller}() itself: they are '
+      'not passed on to the program.'
+      if forwards_kwargs
+      else ''
+  )
+  raise TypeError(
+      f'{caller}({arg}=...) must be a {enum_cls.__name__} value ({members})'
+      f'{or_none}, got {type(value).__name__}.{note}'
+  )
 
 
 BOOL_PRODUCER_OPS = frozenset({
@@ -681,12 +770,13 @@ def unwrap_inst_func(fn: Callable[..., Any]) -> Callable[..., Any]:
   prim_name = getattr(fn, '_psyre_primitive_name', None)
   if prim_name is not None:
     builder = active_builder.get()
-    sem = (
-        builder.semantics
-        if builder is not None and builder.semantics is not None
-        else Semantics.SYNC
+    timing = (
+        builder.timing
+        if builder is not None and builder.timing is not None
+        else Timing.SYNC
     )
-    prim = primitives_registry.get(sem, {}).get(prim_name)
+    domain = Domain.KAHN if builder is None else builder.domain
+    prim = _registered_primitive(timing, domain, prim_name)
     if prim is not None:
       inst = getattr(prim, '_psyre_inst_func', None)
       if inst is not None:
@@ -716,7 +806,7 @@ class RingBuffer:
   full (`slots[pull_idx] is not Bottom`) when `pull_idx == push_idx` without a
   separate occupancy counter.
 
-  Both `sync_primitives.buffer` and `kahn_primitives.buffer` execute `pull`
+  Both `sync_primitives.buffer` and `async_primitives.buffer` execute `pull`
   *before* `push` on each active tick, so a full buffer of capacity `size`
   cannot accept a simultaneous `pull` and `push` (raises `BufferError`).
   `pull()` rejects `Absent`/`Bottom` and raises `BufferError` on overflow;
@@ -797,6 +887,66 @@ async def pull_all(*args: _StreamPort) -> tuple[Any, ...]:
       val = await sched.pull(port)
     out.append(val)
   return tuple(out)
+
+
+async def nth_active_tick(port: _StreamPort, n: int) -> int:
+  """Returns the `n`-th tick after `port`'s cursor at which its node is active.
+
+  For the step function of a node with memory run per tick under
+  `Domain.SCOTT`: an async generator marked `@psyre_loop(any_order=True)`.
+  `port` is its output port. The answer comes from the node's clock: on the base
+  clock it is the cursor plus `n`; on a subclock it is read from the conditions
+  of the steps of the clock. A tick at or past the horizon is never known, on
+  the base clock too, so the call then waits until the run ends.
+
+  Args:
+    port: Output port of the calling step function.
+    n: Number of active ticks to count after the cursor.
+
+  Returns:
+    The `n`-th tick after the cursor of `port` at which the node is active.
+
+  Raises:
+    RuntimeError: Outside a Scheduler run, in a run that is not under
+      `Domain.SCOTT`, or if `port` is not the output port of such a step
+      function.
+  """
+  return await _require_scheduler('nth_active_tick()').nth_active_tick(
+      port, n
+  )
+
+
+def next_start_flag(
+    pending: bool, reset_values: Iterable[Any]
+) -> tuple[bool | object, bool]:
+  """Derives the `start` flag of one tick of a stateful operator.
+
+  Shared by both execution engines, which read the reset values of the tick
+  themselves. All non-1-periodic resets are already lowered onto the node's
+  clock by `lower_resets()`, so a reset is `Absent` exactly on the node's
+  inactive ticks. On such a tick the flag is `Absent` and any pending start is
+  kept (preserving the tick-0 start, or an unlowered constant `True` sibling
+  reset) until the next active tick.
+
+  Args:
+    pending: True when a start is pending: before the first active tick, and
+      after a true reset seen on an inactive tick.
+    reset_values: Values of the operator's reset ports at this tick.
+
+  Returns:
+    `(flag, pending)`: the flag handed to the operator (`True` to restart,
+    `False` to continue, `Absent` when inactive) and the pending start for the
+    next tick.
+  """
+  has_absent = False
+  for r in reset_values:
+    if r is Absent:
+      has_absent = True
+    elif r:
+      pending = True
+  if has_absent:
+    return Absent, pending
+  return pending, False
 
 
 reset_stack: contextvars.ContextVar[tuple[Any, ...]] = contextvars.ContextVar(
@@ -1088,7 +1238,10 @@ def require_open_arm_context(expected_kind: str, caller: str) -> BlockContext:
 reset = push_reset
 
 PrepareFn = Callable[..., tuple[tuple[Any, ...], dict[str, Any]]]
-primitives_registry: dict[Semantics, dict[str, Any]] = {}
+# Primitive namespaces by timing, and by (timing, domain) for the primitives
+# whose step function differs in one domain. `_registered_primitive` looks a
+# name up under (timing, domain) first, then under timing.
+primitives_registry: dict[Timing | tuple[Timing, Domain], dict[str, Any]] = {}
 
 
 def is_pure_step_func(step_func: Callable[..., Any]) -> bool:
@@ -1141,6 +1294,11 @@ def is_stateful_step_func(step_func: Callable[..., Any]) -> bool:
   )
 
 
+def is_any_order_step_func(step_func: Callable[..., Any]) -> bool:
+  """Returns True if `step_func` was marked `@psyre_loop(any_order=True)`."""
+  return bool(getattr(step_func, '_psyre_any_order', False))
+
+
 def is_step_of(owner: Any, op: str, step_func: Callable[..., Any]) -> bool:
   """Returns True if `step_func` matches the `@psyre_loop` wrapper `owner.<op>`."""
   return step_func is get_step_func(getattr(owner, op, None))
@@ -1156,15 +1314,46 @@ def is_builtin_primitive_step(
   )
 
 
-def register_primitives(semantics: Semantics, module: Any) -> None:
-  """Registers a primitives module for the given semantics."""
+def _exported_primitives(module: Any) -> dict[str, Any]:
+  """Returns the primitives of `module`: those of its `__all__`, if any."""
   exported = getattr(module, '__all__', None)
   if exported is not None:
-    primitives_registry[semantics] = {
-        k: getattr(module, k) for k in exported if hasattr(module, k)
-    }
-  else:
-    primitives_registry[semantics] = vars(module)
+    return {k: getattr(module, k) for k in exported if hasattr(module, k)}
+  return vars(module)
+
+
+def register_primitives(timing: Timing, module: Any) -> None:
+  """Registers a primitives module for the given timing."""
+  primitives_registry[timing] = _exported_primitives(module)
+
+
+def register_domain_primitives(
+    timing: Timing, domain: Domain, module: Any
+) -> None:
+  """Registers a primitives module for `timing` in `domain` only.
+
+  A primitive that `module` exports (the names of its `__all__` when it has
+  one, as for `register_primitives`) replaces, in `domain`, the one registered
+  for `timing`; every other primitive is taken from the module registered for
+  `timing`.
+
+  Args:
+    timing: Timing of the primitives.
+    domain: The one domain in which they apply.
+    module: Module defining them.
+  """
+  primitives_registry[timing, domain] = _exported_primitives(module)
+
+
+def _registered_primitive(timing: Timing, domain: Domain, name: str) -> Any:
+  """Returns the primitive registered as `name`, or None.
+
+  Looks `name` up under `(timing, domain)` first, then under `timing`.
+  """
+  prim = primitives_registry.get((timing, domain), {}).get(name)
+  if prim is None:
+    prim = primitives_registry.get(timing, {}).get(name)
+  return prim
 
 
 def is_building() -> bool:
@@ -1176,13 +1365,13 @@ def require_sync_semantics(construct: str = '') -> None:
   """Raises RuntimeError unless the active GraphBuilder/Scheduler uses SYNC."""
   builder = active_builder.get()
   if builder is not None:
-    sem = builder.semantics
+    timing = builder.timing
   else:
     sched = active_scheduler.get()
-    sem = Semantics.SYNC if sched is None else sched.semantics
-  if sem != Semantics.SYNC:
+    timing = Timing.SYNC if sched is None else sched.timing
+  if timing is not Timing.SYNC:
     subject = construct or 'Operation'
-    raise RuntimeError(f'{subject} is only supported under SYNC semantics.')
+    raise RuntimeError(f'{subject} is only supported under Timing.SYNC.')
 
 
 async def _comb(
@@ -1204,7 +1393,7 @@ async def _comb(
   # Inline arities 0, 1, and 2 avoid per-tick `pull_all` coroutine/list/tuple
   # and `any(...)` allocations on hot operators (including `CombCallPlan` nodes
   # such as `stream[k]`, `relu`, `axpy`, and `pack_stream`). Under
-  # `Semantics.SYNC`, every port is pulled before checking `Absent` so port
+  # `Timing.SYNC`, every port is pulled before checking `Absent` so port
   # cursors and EOF barriers stay aligned.
   i_vals: tuple[Any, ...] = ()
   if n == 0:
@@ -1350,6 +1539,7 @@ def psyre_loop(
     *,
     prepare: PrepareFn | None = None,
     stateful: bool = False,
+    any_order: bool = False,
 ) -> Any:
   """Low-level decorator registering a coroutine or async-generator primitive.
 
@@ -1365,6 +1555,16 @@ def psyre_loop(
     prepare: Optional Stage-1 normalizer returning `(input_args, node_kwargs)`.
     stateful: Explicit stateful flag required for factories that return an
       async generator without being `async def` generator functions themselves.
+    any_order: Declares that each tick of the step function can be computed
+      on its own, in any order: the step function keeps nothing between
+      ticks, neither in variables nor in the cursors of its ports. Under
+      `Domain.SCOTT`, each tick k is then a new computation with ports starting
+      at k. An async generator is created for tick k and stepped once: its one
+      `yield` receives `True` if the node is active at k and `Absent` if not,
+      and it is closed when it ends or yields again. It may ask
+      `nth_active_tick(o_port, n)` for the `n`-th tick after k at which its node
+      is active, which is read from the node's clock (a tick at or past the
+      horizon is never known). Under `Domain.KAHN` the mark is ignored.
 
   Returns:
     A Stage-1 node constructor (or decorator when `step_func is None`).
@@ -1374,6 +1574,8 @@ def psyre_loop(
     _require_callable_target(fn, 'psyre_loop')
     if stateful:
       setattr(fn, '_psyre_stateful', True)
+    if any_order:
+      setattr(fn, '_psyre_any_order', True)
 
     def wrapper(*args: Any, **kwargs: Any) -> Any:
       return require_builder().add_loop_node(
@@ -1757,11 +1959,12 @@ def make_primitive(
   """Creates a Stage-1 primitive dispatcher for `name`."""
 
   def dispatch(*args, **kwargs) -> Any:
-    sem = require_builder().semantics or Semantics.SYNC
-    prim = primitives_registry.get(sem, {}).get(name)
+    builder = require_builder()
+    timing = builder.timing or Timing.SYNC
+    prim = _registered_primitive(timing, builder.domain, name)
     if prim is None:
       raise RuntimeError(
-          f'{name} is not supported under {sem.name} semantics.'
+          f'{name} is not supported under Timing.{timing.name}.'
       )
     return prim(*args, **kwargs)
 
