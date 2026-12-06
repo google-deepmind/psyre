@@ -70,7 +70,15 @@ named `merge`, `when`, `fby`, `ifthenelse`, etc.:
 - **Instantaneous vs. delayed edges**: `pre` treats `inputs[0]` as delayed
   (`instantaneous=()`, `delayed=(inputs[0],)`); `fby` treats `inputs[0]` (init)
   as instantaneous and `inputs[1:]` as delayed; all other primitives (including
-  `buffer`) and all `resets` are instantaneous.
+  `buffer`) and all `resets` are instantaneous, except the data input of `post`
+  under `Domain.SCOTT`.
+- **Classification by domain**: `instantaneous_input_streams(domain)` classifies
+  inputs in `domain` (`Domain.KAHN` when omitted, whatever the domain of the
+  node's `Graph`). Under `Domain.SCOTT`, the data input of `post` breaks
+  instantaneous cycles; its `resets` do not. `Graph.predecessors` /
+  `Graph.successors` with `instantaneous_only=True` classify inputs in the
+  domain of the `Graph`. `delayed_input_streams()` takes no domain, so under
+  `Domain.SCOTT` the data input of `post` is in neither list.
 - **Rate-determining inputs (`rate_inputs`)**: `merge` → `(inputs[0],)`
   (selector only); `buffer` → `inputs[1:3]` (`pull_p`, `push_p`); `current` →
   `(inputs[0], inputs[2])` (`b`, `default`, excluding subclocked `i`); all
@@ -153,7 +161,8 @@ Re-exported from top-level `psyre`.
   `is_stream_op(*ops)`, `is_static_stream()`, `is_reset_latch()`,
   `builtin_op()`, `arms_at_reset(reset_index)`,
   `prefixes_at_reset(reset_index)`, `value_forward_args(args=None)`,
-  `instantaneous_input_streams()`, `delayed_input_streams()`.
+  `instantaneous_input_streams(domain=Domain.KAHN)`,
+  `delayed_input_streams()`.
 
 ### `Graph`
 

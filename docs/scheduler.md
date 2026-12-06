@@ -198,12 +198,14 @@ class Scheduler:
   - `Scheduler.current() -> Scheduler`: Returns (or lazily initializes) the
     ambient `active_scheduler` `ContextVar` instance.
   - `Scheduler.run(main_func, *args, horizon=4, timing=Timing.SYNC, domain=Domain.KAHN, causality_analysis=True, clock_calculus=True, streams=None, optimize=True, **kwargs) -> Any`:
-    End-to-end Stage-1 (`build_graph`, optional `check_causality`,
-    `check_clocks`) + Stage-2 (`run_graph`) execution returning materialized
-    traces matching `graph.output` or `dict[str, list[Any]]` when `streams` is
-    specified. Also accepts the former `semantics=`. `timing` and `domain` are
-    type-checked (`TypeError`) and never forwarded to `main_func`: a program
-    parameter named `timing` or `domain` cannot be passed through `**kwargs`.
+    End-to-end Stage-1 (`build_graph`, optional
+    [`check_causality`](analysis.md#which-edges-break-cycles) in the graph's
+    domain, `check_clocks`) + Stage-2 (`run_graph`) execution returning
+    materialized traces matching `graph.output` or `dict[str, list[Any]]` when
+    `streams` is specified. Also accepts the former `semantics=`. `timing` and
+    `domain` are type-checked (`TypeError`) and never forwarded to
+    `main_func`: a program parameter named `timing` or `domain` cannot be
+    passed through `**kwargs`.
   - `Scheduler.run_graph(graph=None, *, horizon=4, streams=None, clocks=None) -> Any`:
     Executes Stage 2 on a finalized `Graph` (defaulting to `cls.current().graph`)
     using a fresh `Scheduler` instance with the graph's `timing` (`Timing.SYNC`

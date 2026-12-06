@@ -29,9 +29,11 @@ invalid graphs.
    default `prod.op` leaf name).
 3. **Diagnostic safety**: Immediately returns the DCE-compacted `graph` without
    running algebraic rewrites or CSE if
-   [`find_instantaneous_cycle(graph)`](analysis.md) is non-`None` or
-   [`check_clocks(graph)`](clock.md) raises `ClockError`, ensuring live
-   causality and clock errors report cleanly.
+   [`find_instantaneous_cycle(graph, domain=Domain.KAHN)`](analysis.md) is
+   non-`None` or [`check_clocks(graph)`](clock.md) raises `ClockError`,
+   ensuring live causality and clock errors report cleanly. Cycles are those
+   of `Domain.KAHN` in either domain: a `Domain.SCOTT` graph with a cycle
+   through `post` is also returned after the initial dead-code elimination.
 4. Iterates `check_clocks` → single-pass simplification + CSE → named-root alias
    re-attachment → `eliminate_dead_code` until a fixed point is reached.
 

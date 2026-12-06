@@ -21,8 +21,8 @@ engine computes slots that the Kahn engine never reaches, and an error on one
 of them fails the Scott run (`test_error_on_a_slot_kahn_never_reaches`). The
 programs use explicit parameters, not the global random generator: the two
 engines call operators in a different order, so random draws land on different
-slots. Recurrences through `post` run under `Domain.SCOTT` only, with
-`causality_analysis=False`, since the causality check rejects them.
+slots. Recurrences through `post` run under `Domain.SCOTT` only, where the
+causality check accepts them (`tests/scott_causality_test.py`).
 """
 
 import asyncio
@@ -38,6 +38,7 @@ from absl.testing import absltest
 
 # pylint: disable=g-importing-member,g-multiple-import
 from psyre import scott, sync_primitives, sync_scott_primitives
+from psyre.analysis import CausalityError
 from psyre.automaton import automaton, state, unless, until
 from psyre.builder import build_graph
 from psyre.common import (
@@ -569,12 +570,7 @@ class ScottEngineTest(absltest.TestCase):
       run(engine)
 
     with mock.patch.object(scott.ScottEngine, 'run', spy):
-      trace = Scheduler.run(
-          _post_cycle,
-          horizon=3,
-          domain=Domain.SCOTT,
-          causality_analysis=False,
-      )
+      trace = Scheduler.run(_post_cycle, horizon=3, domain=Domain.SCOTT)
     self.assertEqual(trace, [3, 3, 3])
     self.assertFalse(Scheduler.deadlocked)
     (engine,) = engines
@@ -583,6 +579,16 @@ class ScottEngineTest(absltest.TestCase):
     (comp,) = engine.suspended()
     self.assertEqual((comp.node.op, comp.tick), ('post', 2))
     self.assertEqual(comp.waiting, (comp.node.output.id, 3))
+    # Without the causality check, the same run.
+    self.assertEqual(
+        Scheduler.run(
+            _post_cycle,
+            horizon=3,
+            domain=Domain.SCOTT,
+            causality_analysis=False,
+        ),
+        [3, 3, 3],
+    )
 
   def test_end_of_trace_scott_computes_more(self):
     def prog() -> Stream:
@@ -780,14 +786,8 @@ class ScottEngineTest(absltest.TestCase):
 
 
 def _run_scott(prog: Callable[..., Any], horizon: int, **kwargs: Any) -> Any:
-  """Runs `prog` under `Domain.SCOTT`, without the causality check."""
-  return Scheduler.run(
-      prog,
-      horizon=horizon,
-      domain=Domain.SCOTT,
-      causality_analysis=False,
-      **kwargs,
-  )
+  """Runs `prog` under `Domain.SCOTT`, with the default checks."""
+  return Scheduler.run(prog, horizon=horizon, domain=Domain.SCOTT, **kwargs)
 
 
 @psyre_node('backfill')
@@ -1436,7 +1436,9 @@ class AnyOrderTest(absltest.TestCase):
     self.assertEqual(traces[Domain.KAHN], [1, 2, 3, Bottom])
     self.assertEqual(traces[Domain.SCOTT], traces[Domain.KAHN])
 
-    # Computed per tick, it can also close a cycle, as `post` does.
+    # Computed per tick, it can also close a cycle, as `post` does. The
+    # causality check only knows that the input of the builtin `post` is not
+    # instantaneous, so such a cycle runs with the check switched off.
     def cycle() -> Stream:
       c = Stream([False, False, True, True, False, True])
       o = merge(
@@ -1446,7 +1448,11 @@ class AnyOrderTest(absltest.TestCase):
       )
       return o
 
-    self.assertEqual(_run_scott(cycle, 6), [8, 8, 8, 5, 4, 4])
+    with self.assertRaises(CausalityError):
+      _run_scott(cycle, 6)
+    self.assertEqual(
+        _run_scott(cycle, 6, causality_analysis=False), [8, 8, 8, 5, 4, 4]
+    )
 
   def test_generator_step_func_runs_per_tick_under_scott_only(self):
     log: list[tuple[str, int, Any]] = []

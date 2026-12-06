@@ -68,10 +68,10 @@ With `i = [2, 6, 8, 5, 1, 4]` and
 `bp = [False, False, True, True, False, True]`, a `Domain.SCOTT` run gives
 `[8, 8, 8, 5, 4, 4]`.
 
-- **Causality**:
-  [`check_causality`](analysis.md#which-edges-break-cycles) raises
-  `CausalityError` on a recurrence through `post` in both domains, so it runs
-  only with `causality_analysis=False`.
+- **Causality**: Under `Domain.SCOTT`, the data input of `post` breaks
+  cycles ([`psyre.analysis`](analysis.md#which-edges-break-cycles)), so
+  `check_causality` accepts a recurrence through `post`; under
+  `Domain.KAHN` it raises `CausalityError`.
 - **Cutting the cycle**: Among the primitives, only `merge`, `when`, and
   `whennot` cut a cycle through `post`, as they read only the input they
   select ([cursor discipline](sync_primitives.md#rate-changing--multiplexing-cursor-discipline));

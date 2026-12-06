@@ -1412,7 +1412,9 @@ def _simplify_once(
     for scope in n.arms:
       arm_cond_set.add(graph.resolve_stream(scope.cond).id)
   arm_cond_ids = frozenset(arm_cond_set)
-  order = analysis.causal_node_order(graph)
+  # Graphs reaching this pass are causal in the Kahn domain (see
+  # `optimize_graph`), so this order is topological in either domain.
+  order = analysis.causal_node_order(graph, domain=common.Domain.KAHN)
   for node in order:
     if node in protected_nodes:
       bucket_key = _cse_bucket(node)
@@ -1506,7 +1508,9 @@ def optimize_graph(
   cursor, CSE merges nodes only with identical execution and output clocks, and
   folds never drop eagerly-pulled `post`-derived streams or unhandled static
   mux tags. Leaves graphs containing instantaneous causality cycles or static
-  clock errors untouched so diagnostics remain exact.
+  clock errors untouched so diagnostics remain exact. Cycles are those of the
+  Kahn domain in either domain, so a `Domain.SCOTT` graph with a cycle through
+  `post` is left untouched too.
 
   Args:
     graph: Finalized Psyre `Graph` to optimize.
@@ -1534,7 +1538,13 @@ def optimize_graph(
   if requested_names:
     for req, stream in graph.resolve_named_streams(requested_names).items():
       named_roots[req] = (stream, graph.stream_names(stream))
-  if analysis.find_instantaneous_cycle(graph) is not None:
+  # Cycles are classified as in the Kahn domain whatever the domain of `graph`:
+  # under `Domain.SCOTT`, a graph with a cycle through `post` is also returned
+  # here, before any simplification.
+  if (
+      analysis.find_instantaneous_cycle(graph, domain=common.Domain.KAHN)
+      is not None
+  ):
     return graph
   while True:
     try:

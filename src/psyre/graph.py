@@ -399,7 +399,9 @@ class Node:
       return (seq[0],) if meta is None or meta.is_boolean else ()
     return ()
 
-  def instantaneous_input_streams(self) -> tuple[Stream, ...]:
+  def instantaneous_input_streams(
+      self, domain: Domain = Domain.KAHN
+  ) -> tuple[Stream, ...]:
     """Returns unique Streams needed instantaneously at the current step.
 
     For `fby(i_stream, j_stream)`, only the initial value stream `i_stream`
@@ -407,15 +409,25 @@ class Node:
     current output; the next-state stream `j_stream` (`inputs[1]`) is buffered
     for the following step and breaks instantaneous cycles. Similarly,
     `pre(i_stream)` emits its held state (`None` on start) before reading
-    `i_stream`, so only its enclosing `resets` are instantaneous. All other
-    primitives (including `buffer` for now) treat every input and reset stream
-    as instantaneous.
+    `i_stream`, so only its enclosing `resets` are instantaneous. Under
+    `Domain.SCOTT`, the data input of `post(i_stream)` breaks instantaneous
+    cycles too; its `resets` do not. All other primitives (including `buffer`
+    for now) treat every input and reset stream as instantaneous.
+
+    Args:
+      domain: Domain whose order of computation the classification follows.
     """
     self._require_resolved()
     if self.is_stateful and self.is_primitive('pre'):
       inst_inputs = ()
     elif self.is_stateful and self.is_primitive('fby'):
       inst_inputs = self.inputs[:1]
+    elif (
+        domain is Domain.SCOTT
+        and self.is_stateful
+        and self.is_primitive('post')
+    ):
+      inst_inputs = ()
     else:
       inst_inputs = self.inputs
     return _unique_streams((*inst_inputs, *self.resets))
@@ -1392,10 +1404,13 @@ class Graph:
   def predecessors(
       self, node: Node, *, instantaneous_only: bool = False
   ) -> tuple[Node, ...]:
-    """Returns producer Nodes feeding node (all or instantaneous-only)."""
+    """Returns producer Nodes feeding node (all or instantaneous-only).
+
+    Instantaneous inputs are classified in the domain of this Graph.
+    """
     self.validate_node(node)
     streams = (
-        node.instantaneous_input_streams()
+        node.instantaneous_input_streams(self.domain)
         if instantaneous_only
         else node.input_streams()
     )
@@ -1406,7 +1421,10 @@ class Graph:
   def successors(
       self, node: Node, *, instantaneous_only: bool = False
   ) -> tuple[Node, ...]:
-    """Returns consumer Nodes reading node's output stream."""
+    """Returns consumer Nodes reading node's output stream.
+
+    Instantaneous inputs are classified in the domain of this Graph.
+    """
     self.validate_node(node)
     out_id = node.output.id
     consumers = self._consumers.get(out_id, ())
@@ -1415,5 +1433,8 @@ class Graph:
     return tuple(
         c
         for c in consumers
-        if any(s.id == out_id for s in c.instantaneous_input_streams())
+        if any(
+            s.id == out_id
+            for s in c.instantaneous_input_streams(self.domain)
+        )
     )

@@ -943,6 +943,7 @@ class _GraphVizContext:
   def __init__(self, target_graph: graph_lib.Graph) -> None:
     target_graph.require_finalized()
     self.clocks = clock.check_clocks(target_graph)
+    self.domain = target_graph.domain
     self.nodes = target_graph.nodes
     self.producer_by_sid = {n.output.id: n for n in self.nodes}
     self.stream_names = _explicit_stream_names(
@@ -1149,7 +1150,15 @@ class _GraphVizContext:
         inst_ports = (
             member.inputs[:1]
             if member.is_primitive('fby')
-            else (() if member.is_primitive('pre') else member.inputs)
+            else (
+                ()
+                if member.is_primitive('pre')
+                or (
+                    member.is_primitive('post')
+                    and self.domain is common.Domain.SCOTT
+                )
+                else member.inputs
+            )
         )
         if any(inp is stream for inp in inst_ports):
           inst_seeds.append(member)
@@ -1165,7 +1174,8 @@ class _GraphVizContext:
             if cons.id not in pfx_ids:
               exits.append(cons)
             elif cons.id not in inst_seen and any(
-                inp is curr.output for inp in cons.instantaneous_input_streams()
+                inp is curr.output
+                for inp in cons.instantaneous_input_streams(self.domain)
             ):
               inst_seen.add(cons.id)
               stack.append(cons)
@@ -1748,8 +1758,13 @@ class _DotBuilder:
     """Classifies delay, cycle, cluster locality, and net-ref routing."""
     ctx = self.ctx
     is_delayed = (
-        node.is_primitive('fby') and port_idx >= 1
-    ) or node.is_primitive('pre')
+        (node.is_primitive('fby') and port_idx >= 1)
+        or node.is_primitive('pre')
+        or (
+            node.is_primitive('post')
+            and self.graph.domain is common.Domain.SCOTT
+        )
+    )
     prod = ctx.producer_by_sid.get(stream.id)
     is_inline_src = prod is None and stream.static
     prod_pfx, prod_box_dot = self._collapsed_box_for_prod(prod)
