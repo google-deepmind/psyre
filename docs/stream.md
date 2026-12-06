@@ -207,4 +207,5 @@ read/write cursor:
 
 - [`psyre.static_stream`](static_stream.md) — `StaticWord`, `StaticSequence`, and `static_stream`
 - [`psyre.scheduler`](scheduler.md) — Stage-2 execution and eviction wiring
+- [`psyre.scott`](scott.md#scottport-vs-streamport) — `ScottPort`, the `StreamPort` interface on the slots of a `Domain.SCOTT` run
 - [`psyre.trace`](trace.md) — Post-run trace inspection predicates

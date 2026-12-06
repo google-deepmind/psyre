@@ -55,6 +55,7 @@ from psyre.common import (
     active_scheduler,
     is_builtin_primitive_step,
     logger,
+    next_start_flag,
     require_implemented_domain,
     require_timing_and_domain,
     semantics_of,
@@ -66,6 +67,7 @@ from psyre.graph import (
     Node,
     map_output_leaves,
 )
+from psyre.scott import ScottEngine
 from psyre.stream import Stream, StreamPort
 
 # pylint: enable=g-importing-member,g-multiple-import
@@ -295,6 +297,7 @@ class Scheduler:
     self._task_nodes: dict[asyncio.Task[Any], Node] = {}
     self._eof_cancelled: set[asyncio.Task[Any]] = set()
     self._eof_streams: set[int] = set()
+    self._scott: ScottEngine | None = None
 
   @property
   def _semantics(self) -> Semantics | None:
@@ -437,9 +440,9 @@ class Scheduler:
 
     Used by `extract_traces` and `Stream.trace` (`pad_bottom=True`) to allow
     post-run padding right after `asyncio.TaskGroup` exits, while `_running`
-    is still `True`.
+    is still `True`. In a `Domain.SCOTT` run, True while the engine exists.
     """
-    return bool(self._tasks)
+    return bool(self._tasks) or self._scott is not None
 
   def unblock_task(self, task: asyncio.Task[Any], stream: Stream) -> None:
     """Removes a woken consumer task if it is blocked on `stream`."""
@@ -486,6 +489,8 @@ class Scheduler:
 
     def trace_of(stream: Stream) -> list[Any]:
       resolved = self._graph.resolve_stream(stream)
+      if self._scott is not None:
+        return self._scott.trace(resolved)
       return resolved.trace(
           self._horizon,
           pad_bottom=(
@@ -503,7 +508,11 @@ class Scheduler:
       streams: tuple[str, ...] | None = None,
       clocks: ClockAnalysis | None = None,
   ) -> Any:
-    """Runs Stage-2 node tasks for `self._graph` and extracts traces."""
+    """Runs Stage-2 node tasks for `self._graph` and extracts traces.
+
+    Under `Domain.SCOTT`, the lowered graph runs on a `ScottEngine` instead of
+    one asyncio task per node, and traces are read from its slots.
+    """
     named = (
         None
         if streams is None
@@ -524,6 +533,8 @@ class Scheduler:
       exec_graph = self._graph
 
     ordered_nodes = causal_node_order(exec_graph)
+    if self._domain is Domain.SCOTT:
+      return self._execute_scott(ordered_nodes, named)
     # Skip fusion when ASYNC runs with `clock_calculus=False` so unchecked,
     # intentionally starved sibling merges preserve exact deadlock behavior.
     if self._timing is Timing.SYNC or clocks is not None:
@@ -659,11 +670,31 @@ class Scheduler:
       self._running = False
       reset_streams()
 
+  def _execute_scott(
+      self,
+      ordered_nodes: tuple[Node, ...],
+      named: dict[str, Stream] | None,
+  ) -> Any:
+    """Runs lowered `ordered_nodes` on a `ScottEngine` and extracts traces."""
+    engine = ScottEngine(
+        ordered_nodes, self._horizon, is_standard_reader=_is_standard_reader
+    )
+    self._running = True
+    self._scott = engine
+    try:
+      self._scott.run()
+      return self.extract_traces(named)
+    finally:
+      self._scott = None
+      self._running = False
+
   async def pull(self, port: StreamPort) -> Any:
     """Pulls the next value from `port` with deadlock tracking."""
     ready = port.try_pull_ready()
     if ready is not UNREADY:
       return ready
+    if self._scott is not None:
+      return await self._scott.pull(port)
     task = asyncio.current_task()
     assert task is not None
     try:
@@ -798,29 +829,14 @@ class Scheduler:
             else:
               await step_func(o_port, *in_ports)
           else:
-            if rst_ports:
-              # Pull every enclosing reset port to keep cursors in sync. All
-              # non-1-periodic resets are already lowered onto `node_clk` by
-              # `lower_resets()`; if any dynamic reset yields `Absent` on an
-              # inactive tick, keep `start` latched (preserving tick-0 `start`
-              # or an unlowered constant `True` sibling reset) until active.
-              has_absent = False
-              for r_port in rst_ports:
-                r = r_port.try_pull_ready()
-                if r is UNREADY:
-                  r = await self.pull(r_port)
-                if r is Absent:
-                  has_absent = True
-                elif r:
-                  start = True
-              if has_absent:
-                step_start: bool | object = Absent
-              else:
-                step_start = start
-                start = False
-            else:
-              step_start = start
-              start = False
+            # Pull every enclosing reset port to keep cursors in sync.
+            reset_values = []
+            for r_port in rst_ports:
+              r = r_port.try_pull_ready()
+              if r is UNREADY:
+                r = await self.pull(r_port)
+              reset_values.append(r)
+            step_start, start = next_start_flag(start, reset_values)
             try:
               await agen.asend(step_start)
             except StopAsyncIteration as err:

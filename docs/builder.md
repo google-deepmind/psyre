@@ -132,9 +132,9 @@ class GraphBuilder:
   `graph`, whose own `timing` and `domain` then apply (the two arguments are
   ignored). Raises `TypeError` unless `timing` is a `Timing` or `None` and
   `domain` a `Domain`, and `NotImplementedError` when the graph's domain is
-  [not implemented](common.md#execution-settings-timing--domain)
-  (`Domain.SCOTT`). Also accepts the former `semantics=`, by keyword or
-  positionally.
+  [not implemented](common.md#execution-settings-timing--domain) under its
+  timing (`Domain.SCOTT` with `Timing.ASYNC`). Also accepts the former
+  `semantics=`, by keyword or positionally.
 - Classmethods: `current() -> GraphBuilder | None`, `is_building() -> bool`.
 - Properties (read-only): `graph -> Graph`, `timing -> Timing | None`,
   `domain -> Domain` (both read from `graph`), and
@@ -180,7 +180,7 @@ Executes Stage 1 to construct, finalize, and optionally optimize a `Graph` from
 former `semantics=` is still accepted). `timing` and `domain` are type-checked
 (`TypeError`) and never forwarded to `main_func`, so a program parameter named
 `timing` or `domain` cannot be passed through `**kwargs`. `Domain.SCOTT` raises
-`NotImplementedError`.
+`NotImplementedError` under `Timing.ASYNC`.
 
 ### `lower_resets`
 

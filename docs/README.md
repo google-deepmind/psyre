@@ -23,7 +23,7 @@ Finalized Graph IR (Nodes + single-assignment Streams)  [graph.py]
   │
   ▼  Pre-execution lowering: lower_resets(graph, clocks)  [builder.py]
   │
-  ▼  Stage 2: Scheduler.run_graph()  [scheduler.py, sync_primitives.py, kahn_primitives.py]
+  ▼  Stage 2: Scheduler.run_graph()  [scheduler.py, scott.py, sync_primitives.py, kahn_primitives.py]
 Post-run traces (list[Any] / PyTree) + trace helpers     [trace.py]
 ```
 
@@ -39,8 +39,9 @@ Post-run traces (list[Any] / PyTree) + trace helpers     [trace.py]
   immutable.
 - **Distinct `Absent`, `Bottom`, and `None`**: `None` is an ordinary valid
   stream value, `Absent` marks inactive synchronous subclock ticks (`SYNC`
-  only), and `Bottom` marks uninitialized internal slots and post-horizon EOF
-  trace padding ([`psyre.common`](common.md#sentinels-absent-bottom-none-unset-and-unready)).
+  only), and `Bottom` marks uninitialized internal slots, post-horizon EOF
+  trace padding, and values a `Domain.SCOTT` run leaves uncomputed
+  ([`psyre.common`](common.md#sentinels-absent-bottom-none-unset-and-unready)).
 - **Uniform static clock polymorphism (`∀ 'a. 'a`)**: All unpinned
   producer-less static streams (both 1-periodic constants and multi-element
   periodic sequences backed by symbolic [`StaticWord`](static_stream.md)s)
@@ -51,6 +52,13 @@ Post-run traces (list[Any] / PyTree) + trace helpers     [trace.py]
   automatically enforced under `Semantics.KAHN` whenever subclocked resets,
   static ports, or `current()` inputs require lowering), guaranteeing matching
   traces under `Absent`/`Bottom` elision (`present_values`).
+- **`Domain.KAHN`/`Domain.SCOTT` agreement**: A `Timing.SYNC` program also
+  runs in the Scott domain (`domain=Domain.SCOTT`, [`psyre.scott`](scott.md)),
+  which computes each value of a stream once, in any order. Over the same
+  horizon, every value its `Domain.KAHN` run computes is computed, and equal,
+  by its `Domain.SCOTT` run, provided the program has no impure operator,
+  every step function awaits only `pull`, and no operator raises on a value
+  that only the Scott run computes.
 - **Step-function identity over string matching**: Primitives and pure
   combinational operators are identified by step-function identity and metadata
   (`Node.is_primitive`, `common.same_step_func`) rather than `node.op` strings,
@@ -142,7 +150,8 @@ their respective submodules.)*
 | `psyre.builder` | [builder.md](builder.md) | Stage-1 `GraphBuilder`, `build_graph`, `lower_resets`, `requires_clock_analysis` |
 | `psyre.match` | [match.md](match.md) | Clocked pattern matching (`match`/`case`/`default`), `last`, arm confinement & lowering |
 | `psyre.automaton` | [automaton.md](automaton.md) | Hierarchical mode automata (`automaton`/`state`/`until`/`unless`) |
-| `psyre.scheduler` | [scheduler.md](scheduler.md) | Stage-2 `asyncio` `Scheduler`, sibling-`merge` fusion, EOF/deadlock handling, eviction, trace extraction |
+| `psyre.scheduler` | [scheduler.md](scheduler.md) | Stage-2 `asyncio` `Scheduler`, sibling-`merge` fusion, EOF/deadlock handling, eviction, trace extraction, `Domain.SCOTT` dispatch |
+| `psyre.scott` | [scott.md](scott.md) | Stage-2 Scott-domain engine for `Timing.SYNC`: slot table, per-tick and tick-order computations, `ScottPort` |
 
 ### Visualization & Experimental Equations
 

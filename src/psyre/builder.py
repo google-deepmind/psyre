@@ -1054,7 +1054,7 @@ def build_graph(
     *args: Positional arguments forwarded to `main_func`.
     timing: Whether streams carry `Absent` (`Timing.SYNC` or `Timing.ASYNC`).
     domain: In which order stream values are computed (`Domain.KAHN`; or
-      `Domain.SCOTT`, not implemented yet).
+      `Domain.SCOTT`, implemented under `Timing.SYNC` only).
     optimize: When `True` (default), runs `optimize_graph` after finalization.
     extra_roots: Optional iterable of additional root streams, nodes, or names
       to retain during optimization / dead-code elimination.

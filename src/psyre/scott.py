@@ -1,0 +1,441 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Psyre Stage-2 engine of the Scott domain (`Timing.SYNC`, `Domain.SCOTT`).
+
+Under `Domain.SCOTT` each value of a stream is computed once, in any order.
+The engine keeps one *slot* per dynamic stream and tick, filled once by a
+*computation*: a coroutine that the engine drives with `send`, without an
+event loop. It opens the ticks one at a time. Opening tick k goes through the
+nodes in causal order and queues, for each node, a new computation at k (a
+node run per tick) or its driver (a node run in tick order); see
+`ScottEngine._runs_per_tick`. A computation that reads an unfilled slot waits
+until the slot is filled.
+
+The step functions are those of `Domain.KAHN`, on `ScottPort`s. A step
+function may await only `psyre.common.pull`. After a run, the unfilled slots
+read as `Bottom`.
+"""
+
+from __future__ import annotations
+
+import collections
+from collections.abc import Callable, Coroutine, Generator, Sequence
+import inspect
+import logging
+from typing import Any
+
+# pylint: disable=g-importing-member,g-multiple-import
+from psyre.common import (
+    Absent,
+    Bottom,
+    UNREADY,
+    format_tag,
+    logger,
+    next_start_flag,
+)
+from psyre.graph import Node
+from psyre.payload import (
+    BUILTIN_SCALAR_TYPES,
+    reject_callable,
+)
+from psyre.stream import Stream
+
+# pylint: enable=g-importing-member,g-multiple-import
+
+# A slot of the table: (stream id, tick).
+SlotKey = tuple[int, int]
+
+_DEBUG = logging.DEBUG
+
+
+class _Wait:
+  """Awaitable suspending the running computation until `key` is filled.
+
+  A `None` key suspends a driver until its next tick is opened.
+  """
+
+  __slots__ = ('key',)
+
+  def __init__(self, key: SlotKey | None):
+    self.key = key
+
+  def __await__(self) -> Generator[_Wait, None, None]:
+    yield self
+
+
+_NEXT_TICK = _Wait(None)
+
+
+class _Abandon(BaseException):
+  """Unwinds a suspended computation when its run ends."""
+
+
+def _abandon(coro: Coroutine[Any, Any, None]) -> None:
+  """Closes `coro`, unwinding the step functions it awaits, innermost first.
+
+  Throws a private `BaseException` into `coro`, which runs the `finally`
+  clauses of its step functions, as `asyncio.CancelledError` does in the Kahn
+  engine. A step function that awaits while it unwinds gets the exception
+  once more.
+
+  Args:
+    coro: Coroutine of a computation, not running.
+
+  Raises:
+    RuntimeError: If the coroutine awaits again while unwinding.
+    Exception: Any error a step function raises while it unwinds.
+  """
+  if inspect.getcoroutinestate(coro) != inspect.CORO_SUSPENDED:
+    coro.close()
+    return
+  try:
+    coro.throw(_Abandon())
+  except (_Abandon, StopIteration):
+    return
+  try:
+    coro.throw(_Abandon())
+  except (_Abandon, StopIteration):
+    pass
+  raise RuntimeError('An operator awaited while its run was being closed.')
+
+
+class ScottPort:
+  """Cursor of a step function on the slots of one stream, from a given tick.
+
+  Same interface as `psyre.stream.StreamPort`: `try_pull_ready`, `pull`,
+  `push`, `skip` and `skip_absent` each move the cursor by one, and `index`
+  can be read and set. A static stream is read from its static sequence.
+  """
+
+  __slots__ = ('_engine', '_slots', 'stream', 'index')
+
+  stream: Stream
+  index: int
+
+  def __init__(self, engine: ScottEngine, stream: Stream, index: int):
+    self._engine = engine
+    self._slots = None if stream.static else engine.slots_of(stream)
+    self.stream = stream
+    self.index = index
+
+  def __str__(self) -> str:
+    return f'{self._debug_tag()}@{self.index}'
+
+  def _debug_tag(self) -> str:
+    return self.stream._debug_tag()  # pylint: disable=protected-access
+
+  def try_pull_ready(self) -> Any:
+    """Reads the slot under the cursor if it is known, else `UNREADY`."""
+    idx = self.index
+    stream = self.stream
+    if self._slots is None:
+      value = (
+          stream.const_value
+          if stream.is_one_periodic
+          else stream.static_value_at(idx)
+      )
+    else:
+      if idx < 0:
+        raise ValueError(f'Stream index must be non-negative, got {idx}.')
+      value = self._slots.get(idx, UNREADY)
+      if value is UNREADY:
+        return UNREADY
+    if logger.level <= _DEBUG and logger.isEnabledFor(_DEBUG):
+      logger.debug(
+          'pull %s, %s -> %s', self._debug_tag(), idx, format_tag(value)
+      )
+    self.index = idx + 1
+    return value
+
+  async def pull(self) -> Any:
+    """Reads the slot under the cursor, waiting until it is filled."""
+    return await self._engine.pull(self)
+
+  def push(self, value: Any) -> None:
+    """Fills the slot under the cursor and advances the cursor."""
+    if logger.level <= _DEBUG and logger.isEnabledFor(_DEBUG):
+      logger.debug(
+          'push %s, %s <- %s', self._debug_tag(), self.index, format_tag(value)
+      )
+    self._engine.fill(self.stream, self.index, value)
+    self.index += 1
+
+  def skip(self) -> None:
+    """Advances the cursor past an active-tick discarded slot."""
+    if logger.level <= _DEBUG and logger.isEnabledFor(_DEBUG):
+      logger.debug('skip %s, %s', self._debug_tag(), self.index)
+    self.index += 1
+
+  def skip_absent(self) -> None:
+    """Advances past an inactive (`Absent`) dynamic slot, preserving statics."""
+    if not self.stream.static:
+      self.index += 1
+
+
+class Computation:
+  """Unit of work of the engine, run as a coroutine.
+
+  For a node run per tick, the computation of the node at `tick`. For a node
+  run in tick order, its driver: `tick` is the tick it is computing.
+
+  Attributes:
+    node: The node computed.
+    tick: Tick computed (current tick of a driver).
+    coro: Coroutine of the computation, driven with `send`.
+    waiting: Slot the computation is suspended on, or `None`.
+  """
+
+  __slots__ = ('node', 'tick', 'coro', 'waiting')
+
+  node: Node
+  tick: int
+  coro: Coroutine[Any, Any, None]  # Set by the engine after construction.
+  waiting: SlotKey | None
+
+  def __init__(self, node: Node, tick: int):
+    self.node = node
+    self.tick = tick
+    self.waiting = None
+
+  def __repr__(self) -> str:
+    return (
+        f'Computation({self.node}, tick={self.tick}, waiting={self.waiting})'
+    )
+
+
+class ScottEngine:
+  """Runs lowered `Timing.SYNC` nodes slot by slot up to a horizon.
+
+  Every slot is kept until the end of the run. After `run()` returns, the
+  computations that never finished stay listed by `suspended()`, each with the
+  slot it waits on.
+  """
+
+  def __init__(
+      self,
+      nodes: Sequence[Node],
+      horizon: int,
+      *,
+      is_standard_reader: Callable[[Node], bool],
+  ):
+    """Initializes an engine.
+
+    Args:
+      nodes: Every node of the lowered graph, in causal order.
+      horizon: Number of ticks to open.
+      is_standard_reader: The scheduler's test that a node reads its ports with
+        known cursor rules (`Scheduler`'s `_is_standard_reader`).
+    """
+    self._nodes: tuple[Node, ...] = tuple(nodes)
+    self._horizon: int = horizon
+    self._is_standard_reader = is_standard_reader
+    self._in_order: frozenset[int] = frozenset(
+        node.id for node in self._nodes if not self._runs_per_tick(node)
+    )
+    self._slots: dict[int, dict[int, Any]] = {
+        node.output.id: {} for node in self._nodes
+    }
+    self._waiters: dict[SlotKey, list[Computation]] = {}
+    self._parked: dict[int, Computation] = {}
+    self._ready: collections.deque[Computation] = collections.deque()
+    self._opened: int = -1
+
+  def _runs_per_tick(self, node: Node) -> bool:
+    """Returns True when `node` gets a new computation and new ports per tick.
+
+    That is when the node has no memory and is a standard reader. Every other
+    node runs its ticks in order, on ports kept for the whole run.
+
+    Args:
+      node: Node of the lowered graph.
+    """
+    return not node.is_stateful and self._is_standard_reader(node)
+
+  def slots_of(self, stream: Stream) -> dict[int, Any]:
+    """Returns the filled slots of dynamic `stream`, by tick."""
+    return self._slots.setdefault(stream.id, {})
+
+  def trace(self, stream: Stream) -> list[Any]:
+    """Returns the slots of `stream` below the horizon, `Bottom` if unfilled."""
+    if stream.static:
+      return stream.trace(self._horizon)
+    slots = self._slots.get(stream.id, {})
+    return [slots.get(k, Bottom) for k in range(self._horizon)]
+
+  def suspended(self) -> list[Computation]:
+    """Returns the computations waiting for a slot, by slot then arrival."""
+    return [comp for comps in self._waiters.values() for comp in comps]
+
+  async def pull(self, port: ScottPort) -> Any:
+    """Reads the slot under `port`, suspending until it is filled."""
+    while (value := port.try_pull_ready()) is UNREADY:
+      await _Wait((port.stream.id, port.index))
+    return value
+
+  def fill(self, stream: Stream, index: int, value: Any) -> None:
+    """Fills slot `(stream, index)` and schedules the computations it wakes.
+
+    Args:
+      stream: Dynamic stream of the slot.
+      index: Tick of the slot.
+      value: Value or `Absent`, checked as `Stream.push` checks it.
+
+    Raises:
+      RuntimeError: If `stream` is static or the slot is already filled.
+      TypeError: If `value` is `Bottom`, a callable, or a `Stream`.
+    """
+    if stream.static:
+      raise RuntimeError('Cannot push to a static stream.')
+    if value is Bottom:
+      raise TypeError(
+          'Bottom cannot be pushed; only used to pad traces to horizon.'
+      )
+    if value is not Absent and type(value) not in BUILTIN_SCALAR_TYPES:
+      reject_callable(value, label='Stream value', reject_streams=True)
+    slots = self.slots_of(stream)
+    if index in slots:
+      tag = stream._debug_tag()  # pylint: disable=protected-access
+      raise RuntimeError(f'Slot {index} of {tag} filled twice.')
+    slots[index] = value
+    woken = self._waiters.pop((stream.id, index), None)
+    if woken:
+      self._ready.extend(woken)
+
+  def run(self) -> None:
+    """Opens every tick below the horizon and runs it to completion.
+
+    When the run ends or fails, every unfinished computation is closed
+    (`_abandon`), each one even if closing another fails.
+
+    Raises:
+      ExceptionGroup: Holding the first error raised while computing a slot
+        (by a step function, by the generator of a node other than `post`
+        that stops, or by a step function awaiting anything but `pull`), then
+        the errors raised while closing (a step function raising, or awaiting,
+        in a `finally` clause), as the `asyncio.TaskGroup` of the Kahn engine
+        does. Errors raised while closing also fail the run on their own.
+    """
+    for node in self._nodes:
+      if node.id in self._in_order:
+        driver = Computation(node, 0)
+        driver.coro = self._drive(driver)
+        self._parked[node.id] = driver
+    errors: list[Exception] = []
+    try:
+      for tick in range(self._horizon):
+        self._open(tick)
+        while self._ready:
+          # Dequeued once it has run: if it fails, it is closed below.
+          self._resume(self._ready[0])
+          self._ready.popleft()
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      errors.append(exc)
+    finally:
+      for comp in (*self._ready, *self._parked.values(), *self.suspended()):
+        try:
+          _abandon(comp.coro)
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+          errors.append(exc)
+    if errors:
+      raise ExceptionGroup('unhandled errors in a Domain.SCOTT run', errors)
+
+  def _open(self, tick: int) -> None:
+    """Opens `tick`: schedules its computations in causal order."""
+    self._opened = tick
+    for node in self._nodes:
+      if node.id in self._in_order:
+        driver = self._parked.pop(node.id, None)
+        if driver is not None:
+          self._ready.append(driver)
+      else:
+        comp = Computation(node, tick)
+        comp.coro = self._compute(node, tick)
+        self._ready.append(comp)
+
+  def _resume(self, comp: Computation) -> None:
+    """Runs `comp` until it finishes or waits, and records what it waits on."""
+    comp.waiting = None
+    try:
+      request = comp.coro.send(None)
+    except StopIteration:
+      return
+    if not isinstance(request, _Wait):
+      raise RuntimeError(
+          f'{comp.node} awaited {request!r} at tick {comp.tick}; under '
+          'Domain.SCOTT an operator may only await psyre.common.pull() or '
+          'pull_all().'
+      )
+    if request.key is None:
+      self._parked[comp.node.id] = comp
+    else:
+      comp.waiting = request.key
+      self._waiters.setdefault(request.key, []).append(comp)
+
+  async def _compute(self, node: Node, tick: int) -> None:
+    """Computes per-tick `node` at `tick`, with ports starting at `tick`."""
+    await node.step_func(
+        ScottPort(self, node.output, tick),
+        *(ScottPort(self, s, tick) for s in node.inputs),
+        **node.kwargs,
+    )
+
+  async def _tick_open(self, driver: Computation, tick: int) -> None:
+    """Waits until `tick` is open, then marks `driver` as computing it."""
+    if tick > self._opened:
+      await _NEXT_TICK
+    driver.tick = tick
+
+  async def _drive(self, driver: Computation) -> None:
+    """Runs the ticks of `driver.node` in order, on ports kept for the run.
+
+    The async generator of a node with memory is created once and stepped once
+    per tick with the `start` flag derived from its resets; any other step
+    function is called once per tick, as `Scheduler._run_node` does. As there,
+    a generator that stops is a clean end for `post` only: the driver finishes,
+    and the slots of the node from that tick on stay unfilled.
+
+    Args:
+      driver: The node's driver, updated with the tick it computes.
+
+    Raises:
+      RuntimeError: If the generator of a node other than `post` stops.
+    """
+    node = driver.node
+    step_func, kwargs = node.step_func, node.kwargs
+    o_port = ScottPort(self, node.output, 0)
+    in_ports = [ScottPort(self, s, 0) for s in node.inputs]
+    if not node.is_stateful:
+      for tick in range(self._horizon):
+        await self._tick_open(driver, tick)
+        await step_func(o_port, *in_ports, **kwargs)
+      return
+    rst_ports = [ScottPort(self, s, 0) for s in node.resets]
+    agen = step_func(o_port, *in_ports, **kwargs)
+    try:
+      await anext(agen)
+      start = True
+      for tick in range(self._horizon):
+        await self._tick_open(driver, tick)
+        reset_values = [await self.pull(r_port) for r_port in rst_ports]
+        step_start, start = next_start_flag(start, reset_values)
+        try:
+          await agen.asend(step_start)
+        except StopAsyncIteration as err:
+          if not node.is_primitive('post'):
+            raise RuntimeError(
+                f'Stateful node {node.name!r} generator stopped unexpectedly.'
+            ) from err
+          return
+    finally:
+      await agen.aclose()

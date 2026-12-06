@@ -13,7 +13,8 @@ containers of lists) representing per-tick stream traces. Under
 - a **present payload value** (including `None`, `False`, `0`, or `''`),
 - **`Absent`** (an inactive subclock tick), or
 - **`Bottom`** (a trailing slot past early finite-horizon EOF caused by `post`
-  lookahead).
+  lookahead, or, in a [`Domain.SCOTT`](scott.md) run, any slot left unfilled,
+  not necessarily trailing).
 
 `psyre.trace` provides identity-safe inspection and chronogram formatting
 helpers that never confuse `None` or falsy payloads with `Absent` or `Bottom`,

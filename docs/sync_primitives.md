@@ -28,8 +28,9 @@ branches.
 ### Inactive-Tick & Reset Protocol
 
 - Stateful async generators receive `start = yield` from [`Scheduler`](scheduler.md)
-  on every base tick (`True`/`False` on active ticks; `Absent` when an
-  enclosing reset or activation clock is inactive).
+  (from the [Scott-domain engine](scott.md#start-flag-of-step-functions-with-memory)
+  under `Domain.SCOTT`) on every base tick (`True`/`False` on active ticks;
+  `Absent` when an enclosing reset or activation clock is inactive).
 - On `start is Absent`, every stateful kernel pushes `Absent`, advances dynamic
   input ports via `StreamPort.skip_absent()` (leaving clock-polymorphic static
   stream cursors untouched), and preserves internal state unchanged.

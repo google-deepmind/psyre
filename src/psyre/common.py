@@ -184,8 +184,8 @@ class Domain(enum.Enum):
 
   * `KAHN`: in index order (Kahn, *IFIP* 1974): value k+1 of a stream is
     computed after value k.
-  * `SCOTT`: slot by slot, in any order: value k may wait for value k+1. Not
-    implemented yet.
+  * `SCOTT`: slot by slot, in any order: value k may wait for value k+1.
+    Implemented under `Timing.SYNC` only (`psyre.scott`).
   """
 
   KAHN = enum.auto()
@@ -195,20 +195,20 @@ class Domain(enum.Enum):
 def require_implemented_domain(timing: Timing | None, domain: Domain) -> None:
   """Raises NotImplementedError unless `domain` can run under `timing`.
 
-  Called when a `GraphBuilder` or a `Scheduler` is created. Only
-  `Domain.KAHN` is implemented, under either timing.
+  Called when a `GraphBuilder` or a `Scheduler` is created. `Domain.KAHN` is
+  implemented under either timing, `Domain.SCOTT` under `Timing.SYNC` only.
 
   Args:
     timing: Timing of the graph (`None` stands for the default `Timing.SYNC`).
     domain: Domain of the graph.
 
   Raises:
-    NotImplementedError: If `domain` is `Domain.SCOTT`.
+    NotImplementedError: If `domain` is `Domain.SCOTT` and `timing` is
+      `Timing.ASYNC`.
   """
-  if domain is Domain.SCOTT:
+  if domain is Domain.SCOTT and timing is Timing.ASYNC:
     raise NotImplementedError(
-        'Domain.SCOTT is not implemented yet (requested with '
-        f'Timing.{(timing or Timing.SYNC).name}).'
+        'Domain.SCOTT is not implemented under Timing.ASYNC.'
     )
 
 
@@ -991,6 +991,39 @@ async def pull_all(*args: _StreamPort) -> tuple[Any, ...]:
       val = await sched.pull(port)
     out.append(val)
   return tuple(out)
+
+
+def next_start_flag(
+    pending: bool, reset_values: Iterable[Any]
+) -> tuple[bool | object, bool]:
+  """Derives the `start` flag of one tick of a stateful operator.
+
+  Shared by both execution engines, which read the reset values of the tick
+  themselves. All non-1-periodic resets are already lowered onto the node's
+  clock by `lower_resets()`, so a reset is `Absent` exactly on the node's
+  inactive ticks. On such a tick the flag is `Absent` and any pending start is
+  kept (preserving the tick-0 start, or an unlowered constant `True` sibling
+  reset) until the next active tick.
+
+  Args:
+    pending: True when a start is pending: before the first active tick, and
+      after a true reset seen on an inactive tick.
+    reset_values: Values of the operator's reset ports at this tick.
+
+  Returns:
+    `(flag, pending)`: the flag handed to the operator (`True` to restart,
+    `False` to continue, `Absent` when inactive) and the pending start for the
+    next tick.
+  """
+  has_absent = False
+  for r in reset_values:
+    if r is Absent:
+      has_absent = True
+    elif r:
+      pending = True
+  if has_absent:
+    return Absent, pending
+  return pending, False
 
 
 reset_stack: contextvars.ContextVar[tuple[Any, ...]] = contextvars.ContextVar(

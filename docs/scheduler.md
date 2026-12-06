@@ -3,6 +3,7 @@
 Stage-2 demand-driven `asyncio` coroutine scheduler executing finalized Psyre
 graphs under both `Semantics.SYNC` and `Semantics.KAHN` with sliding-window
 eviction, deadlock/EOF distinction, and post-run trace extraction.
+`Domain.SCOTT` runs go to the [Scott-domain engine](scott.md).
 
 ## Overview & Role
 
@@ -13,6 +14,12 @@ spawns one `asyncio.Task` per node inside an `asyncio.TaskGroup`, coordinates
 blocking pulls and deadlock/EOF termination up to `horizon` ticks, reclaims
 consumed intermediate stream buffers online, extracts requested traces, and
 cleans up dynamic runtime buffers in a `finally:` block.
+
+Under `Domain.SCOTT` (implemented under `Timing.SYNC` only), the lowered graph
+runs instead on a [`ScottEngine`](scott.md#scottengine), without `asyncio`
+(see [Scott-Domain Runs](#scott-domain-runs-domainscott)); the subsections on
+tasks, sibling-`merge` fusion, deadlocks, and eviction concern `Domain.KAHN`
+runs.
 
 ## Design & Key Invariants
 
@@ -56,7 +63,10 @@ cleans up dynamic runtime buffers in a `finally:` block.
   `self._horizon` iterations:
   - Stateful nodes pull all enclosing `rst_ports` synchronously when ready,
     latching `start = True` across any `Absent` tick and forwarding
-    `step_start = Absent` on inactive ticks so internal state stays untouched.
+    `step_start = Absent` on inactive ticks so internal state stays untouched
+    (the rule is
+    [`common.next_start_flag`](common.md#start-flag-of-stateful-nodes-next_start_flag),
+    shared with the Scott-domain engine).
   - Async generators are always closed via `await agen.aclose()` in `finally:`.
 
 ### `O(1)` Deadlock Detection & Clean EOF Cancellation
@@ -101,6 +111,27 @@ stream receives `out_s.configure_eviction(readers)`:
   `stream.remove_reader(entry)`, allowing upstream buffers to reclaim slots as
   soon as downstream consumers finish.
 
+### Scott-Domain Runs (`Domain.SCOTT`)
+
+- **Engine selection**: `_execute` checks clocks and lowers resets as for any
+  `Timing.SYNC` run and orders the lowered nodes with `causal_node_order`. When
+  `self._domain is Domain.SCOTT`, `_execute_scott` then runs them on a
+  [`ScottEngine`](scott.md#scottengine), passing `_is_standard_reader` as its
+  `is_standard_reader`, and extracts traces, instead of spawning tasks: no
+  event loop, no sibling-`merge` fusion, no `Stream` buffer, no eviction, and
+  no deadlock detection (`deadlocked` stays `False`).
+- **`pull`**: `Scheduler.pull(port)` first tries `port.try_pull_ready()`;
+  during a Scott run, an unfilled slot is forwarded to
+  `ScottEngine.pull`, which suspends the computation until the slot is filled.
+- **Traces**: While the engine exists, `extract_traces` reads
+  `ScottEngine.trace`: exactly `horizon` entries per stream, `Bottom` wherever
+  a slot was left unfilled, and `pad_bottom` plays no role. Streams requested
+  through `streams` are read the same way.
+- **Phase guard**: `is_executing_tasks()` is also `True` while the engine
+  exists (during its run and the final `extract_traces()`), so
+  `extract_traces(pad_bottom=True)` raises `RuntimeError` then, as during a
+  task loop.
+
 ### Re-Entrancy & Phase Guards
 
 - Both `Scheduler.run` and `Scheduler.run_graph` reject re-entrant calls during
@@ -140,10 +171,12 @@ class Scheduler:
 
 - **Construction**: Raises `TypeError` unless `timing` is a `Timing` (`None` is
   rejected here) and `domain` a `Domain`, and `NotImplementedError` for
-  [`Domain.SCOTT`](common.md#execution-settings-timing--domain). Also accepts
-  the former `semantics=`, by keyword or as the first positional argument;
-  `semantics` returns the former spelling of `timing`, and assigning it sets
-  the timing and leaves the domain unchanged.
+  [`Domain.SCOTT`](common.md#execution-settings-timing--domain) under
+  `Timing.ASYNC`. Also accepts the former `semantics=`, by keyword or as the
+  first positional argument; `semantics` returns the former spelling of
+  `timing`, and assigning it sets the timing and leaves the domain unchanged
+  (`NotImplementedError` when that would pair `Timing.ASYNC` with
+  `Domain.SCOTT`).
 - **Class methods**:
   - `Scheduler.current() -> Scheduler`: Returns (or lazily initializes) the
     ambient `active_scheduler` `ContextVar` instance.
@@ -159,7 +192,8 @@ class Scheduler:
     using a fresh `Scheduler` instance with the graph's `timing` (`Timing.SYNC`
     when unspecified) and `domain`.
 - **Instance methods**:
-  - `is_active_run() -> bool`, `is_executing_tasks() -> bool`
+  - `is_active_run() -> bool`, `is_executing_tasks() -> bool` (the latter
+    also `True` while a Scott-domain engine exists)
   - `unblock_task(task: asyncio.Task[Any], stream: Stream) -> None`
   - `reset_runtime_state() -> None`: Clears dynamic stream buffers on
     `self._graph`.
@@ -167,12 +201,16 @@ class Scheduler:
     = False) -> Any`:
     Called internally by `_execute()` right after `TaskGroup` exits and
     *before* the `finally:` block calls `reset_runtime_state()` (which clears
-    dynamic `Stream.seq` buffers after `run`/`run_graph` returns).
+    dynamic `Stream.seq` buffers after `run`/`run_graph` returns). Reads the
+    engine's slots during a `Domain.SCOTT` run.
   - `async def pull(port: StreamPort) -> Any`: Deadlock-tracked pull used by
-    [`common.pull`](common.md#runtime-execution--decorators).
+    [`common.pull`](common.md#runtime-execution--decorators); during a
+    `Domain.SCOTT` run, forwards a slot not filled yet to
+    [`ScottEngine.pull`](scott.md#scottengine).
 
 ## See Also
 
 - [`psyre.builder`](builder.md) — `build_graph`, `lower_resets`, `requires_clock_analysis`
+- [`psyre.scott`](scott.md) — Scott-domain engine running `Domain.SCOTT` graphs
 - [`psyre.stream`](stream.md#stage-2-storage-waiters--sliding-window-eviction) — `StreamPort` and eviction mechanics
 - [`psyre.trace`](trace.md) — Post-run `is_present`, `is_absent`, `is_bottom`, `present_values`

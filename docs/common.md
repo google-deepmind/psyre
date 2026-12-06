@@ -3,18 +3,18 @@
 Shared runtime infrastructure bridging Stage-1 graph elaboration and Stage-2
 execution: sentinels, `Timing` and `Domain` enums (with the former `Semantics`
 spelling), tag/selector algebra, Stage-1 scope stacks, node decorators,
-`RingBuffer`, structural step equivalence, and the 21 core primitive
-dispatchers.
+`RingBuffer`, structural step equivalence, the start-flag rule of stateful
+nodes, and the 21 core primitive dispatchers.
 
 ## Overview & Role
 
 `psyre.common` is the shared contract layer sitting directly above
 [`psyre.payload`](payload.md). Both Stage-1 modules (`stream`, `graph`,
 `builder`, `match`, `automaton`, `clock`, `optimization`) and Stage-2 modules
-(`sync_primitives`, `kahn_primitives`, `scheduler`) depend on `psyre.common`,
-while `psyre.common` avoids circular imports back into `stream`, `graph`, or
-`scheduler` by communicating through `ContextVar` slots (`active_builder`,
-`active_scheduler`) and internal protocols.
+(`sync_primitives`, `kahn_primitives`, `scheduler`, `scott`) depend on
+`psyre.common`, while `psyre.common` avoids circular imports back into
+`stream`, `graph`, or `scheduler` by communicating through `ContextVar` slots
+(`active_builder`, `active_scheduler`) and internal protocols.
 
 ## Design & Key Invariants
 
@@ -26,10 +26,10 @@ first-class payload value on every stream:
 | Value | Role & Contract |
 |---|---|
 | `Absent` | Synchronous clock-absence marker emitted on inactive subclock ticks under `Semantics.SYNC` (never emitted under `Semantics.KAHN`). Forbidden in static streams, `RingBuffer`, and as a return/yield value from `@psyre_comb`/`@psyre_sequ` (`TypeError`). |
-| `Bottom` | Undefined/uninitialized slot marker (empty `RingBuffer` slots, uninitialized internal primitive state, and post-horizon EOF trace padding). Never written to `Stream.seq` (`Stream.push(Bottom)` raises `TypeError`; observing `Bottom` on `pull()` raises `RuntimeError`). |
+| `Bottom` | Undefined/uninitialized slot marker (empty `RingBuffer` slots, uninitialized internal primitive state, post-horizon EOF trace padding, and slots a [`Domain.SCOTT`](scott.md) run leaves unfilled). Never written to `Stream.seq` (`Stream.push(Bottom)` raises `TypeError`; observing `Bottom` on `pull()` raises `RuntimeError`). |
 | `None` | Ordinary valid stream payload value (e.g., `pre` initial values, `current` default, valid buffered element). |
 | `UNSET` | Internal marker distinguishing omitted optional arguments (such as `default=UNSET` in `merge`/`switch`) from explicit `default=None`. |
-| `UNREADY` | Returned synchronously by `StreamPort.try_pull_ready()` when a dynamic slot has not been pushed yet. |
+| `UNREADY` | Returned synchronously by `StreamPort.try_pull_ready()` when a dynamic slot has not been pushed yet (and by [`ScottPort.try_pull_ready()`](scott.md#scottport) when it has not been filled yet). |
 
 `Absent` and `Bottom` are singleton instances of `_Sentinel` (`__bool__ ->
 False`, `__eq__ -> False` even for `x == x`, `__hash__ = None`). Always test
@@ -59,13 +59,16 @@ Two independent enums configure graph construction and execution. A
   `unwrap_inst_func` (on a primitive dispatcher) and the optimizer's in-place
   rewrites to `switch` / `ifthenelse` look up the registry by timing in the
   same way. `require_sync_semantics` likewise tests the timing.
-- **`Domain.SCOTT` not implemented yet**:
+- **`Domain.SCOTT` under `Timing.SYNC` only**:
   `require_implemented_domain(timing, domain)` raises `NotImplementedError` for
-  `Domain.SCOTT` under either timing. It is called by `GraphBuilder.__init__`
+  `Domain.SCOTT` under `Timing.ASYNC`; under `Timing.SYNC` (or an unspecified
+  timing), a `Domain.SCOTT` graph runs on the
+  [Scott-domain engine](scott.md). It is called by `GraphBuilder.__init__`
   (on the `Graph` it builds or extends, hence by `build_graph`,
   `Scheduler.run`, and standalone `psyre_equations`), by `Scheduler.__init__`
   (hence by `Scheduler.run_graph`), and on assignment of
-  `Scheduler.semantics`. A `Graph` itself may hold `Domain.SCOTT`.
+  `Scheduler.semantics`. A `Graph` itself may hold `Domain.SCOTT` under either
+  timing.
 - **Type checks on entry**: `require_timing_and_domain(caller, timing, domain,
   ...)` raises `TypeError` (naming `caller`, the argument, and the enum's
   members) unless `timing` is a `Timing` and `domain` a `Domain`. `Graph`,
@@ -190,6 +193,26 @@ enforcing first-order streams and preventing double-thunk escape bugs.
 - **Logging hygiene**: `logger = logging.getLogger('psyre')` sets
   `propagate = False` and attaches a handler without mutating the root logger.
 
+### Start Flag of Stateful Nodes (`next_start_flag`)
+
+`next_start_flag(pending, reset_values)` derives the `start` flag that a
+stateful step function receives at each tick (see
+[`sync_primitives`](sync_primitives.md#inactive-tick--reset-protocol)). Both
+`Scheduler._run_node` and the [Scott-domain engine](scott.md) read the values
+of the node's reset ports at the tick themselves and call it with them,
+starting from `pending = True`:
+
+- If any reset value is `Absent`, it returns `(Absent, pending)`: the tick is
+  inactive, and a pending start (the tick-0 start, or a true reset seen on an
+  inactive tick, such as an unlowered constant `True` sibling reset) is kept
+  until the next active tick. Since `lower_resets()` lowers every
+  non-1-periodic reset onto the node's clock, a reset is `Absent` exactly on
+  the node's inactive ticks.
+- Otherwise, any truthy reset value sets `pending`, and it returns
+  `(pending, False)`: `True` restarts the step function, `False` continues
+  it, and the pending start is consumed. With no reset ports, the flag is
+  `True` at tick `0` and `False` afterwards.
+
 ## Public API Reference
 
 ### Sentinels, Enum, Logger & Registries
@@ -257,6 +280,9 @@ enforcing first-order streams and preventing double-thunk escape bugs.
   (plus backwards-compatible aliases `pull = enqueue` and `push = dequeue`).
 - `async def pull(stream: StreamPort) -> Any`,
   `async def pull_all(*args: StreamPort) -> tuple[Any, ...]`.
+- `next_start_flag(pending: bool, reset_values: Iterable[Any]) -> tuple[bool | object, bool]`:
+  Returns `(flag, pending)` for one tick of a stateful node (see
+  [Start Flag](#start-flag-of-stateful-nodes-next_start_flag)).
 - Decorators *(re-exported from `psyre`)*:
   - `psyre_loop(step_func=None, *, prepare=None, stateful=False)`
   - `psyre_comb(func=None, *, prepare=None, pure=False, nout=None, static_argnums=(), static_argnames=(), static_literals=True)`
@@ -285,3 +311,4 @@ or `kahn_primitives`):
 - [`psyre.payload`](payload.md) — First-order payload validation and `CombCallPlan`
 - [`psyre.sync_primitives`](sync_primitives.md) and [`psyre.kahn_primitives`](kahn_primitives.md) — Stage-2 kernel implementations
 - [`psyre.builder`](builder.md) — Stage-1 `GraphBuilder` and `lower_resets`
+- [`psyre.scott`](scott.md) — Scott-domain engine for `Timing.SYNC` + `Domain.SCOTT`
