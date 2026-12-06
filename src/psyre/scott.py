@@ -25,13 +25,16 @@ until the slot is filled.
 The step functions are those of `Domain.KAHN`, on `ScottPort`s, except
 `post` (`psyre.sync_scott_primitives`). A step function may await only
 `psyre.common.pull` and `psyre.common.nth_active_tick`. After a run, the
-unfilled slots read as `Bottom`.
+unfilled slots read as `Bottom`, and `ScottEngine.unfinished` tells why each
+one is unfilled (`Verdict`).
 """
 
 from __future__ import annotations
 
 import collections
 from collections.abc import Callable, Coroutine, Generator, Sequence
+import dataclasses
+import enum
 import inspect
 import logging
 from typing import Any, NamedTuple
@@ -231,12 +234,56 @@ class Computation:
     )
 
 
+class Verdict(enum.Enum):
+  """Why a slot is unfilled when a run ends (`ScottEngine.unfinished`).
+
+  * `HORIZON`: what the slot waits for, followed from computation to
+    computation, ends on a slot at or beyond the horizon, or on a slot of a
+    `post` run in tick order from the tick where its generator stopped (see
+    `_drive`). A longer horizon may give the value.
+  * `CIRCULAR`: the waits come back to a computation already met (a circular
+    wait), or end on a slot that nothing will fill: a slot of a stream that no
+    operator produces, or a slot below the horizon that its operator passed
+    without filling it. No horizon gives the value.
+  """
+
+  HORIZON = enum.auto()
+  CIRCULAR = enum.auto()
+
+
+@dataclasses.dataclass(frozen=True, eq=False)
+class Unfinished:
+  """Why a slot is unfilled when a run ends.
+
+  Attributes:
+    verdict: Cut by the horizon, or circular.
+    cycle: For a circular wait, its computations in wait order: each waits on
+      a slot owed by the next one, the last on a slot owed by the first. Empty
+      when the waits end on a slot.
+    end: The slot the waits end on, or `None` for a circular wait.
+  """
+
+  verdict: Verdict
+  cycle: tuple[Computation, ...] = ()
+  end: SlotKey | None = None
+
+
+class _Owners(NamedTuple):
+  """Index of a finished run: who owes each unfilled slot."""
+
+  producers: dict[int, Node]  # By output stream id.
+  per_tick: dict[tuple[int, int], Computation]  # Suspended, by (node id, tick).
+  drivers: dict[int, Computation]  # Suspended drivers, by node id.
+  # By id: every stream of a node of the run, and those passed to `unfinished`.
+  streams: dict[int, Stream]
+
+
 class ScottEngine:
   """Runs lowered `Timing.SYNC` nodes slot by slot up to a horizon.
 
   Every slot is kept until the end of the run. After `run()` returns, the
   computations that never finished stay listed by `suspended()`, each with the
-  slot it waits on.
+  slot it waits on, and `unfinished()` tells why a slot is unfilled.
   """
 
   def __init__(
@@ -285,6 +332,12 @@ class ScottEngine:
     self._parked: dict[int, Computation] = {}
     self._ready: collections.deque[Computation] = collections.deque()
     self._opened: int = -1
+    # Nodes run in tick order whose generator stopped (a `post`, see
+    # `_drive`), by node id: the tick at which it stopped.
+    self._stopped: dict[int, int] = {}
+    # Built by `unfinished()`, once the run has ended.
+    self._owners: _Owners | None = None
+    self._explained: dict[SlotKey, Unfinished] = {}
 
   def _runs_per_tick(self, node: Node) -> bool:
     """Returns True when `node` gets a new computation and new ports per tick.
@@ -314,6 +367,150 @@ class ScottEngine:
   def suspended(self) -> list[Computation]:
     """Returns the computations waiting for a slot, by slot then arrival."""
     return [comp for comps in self._waiters.values() for comp in comps]
+
+  def unfinished(self, stream: Stream) -> dict[int, Unfinished]:
+    """Returns why each unfilled slot of `stream` below the horizon is unfilled.
+
+    Called once `run()` has returned. The slot is owed by a computation: for a
+    node run per tick, the computation of that tick; for a node run in tick
+    order, its driver, if it waits at that tick or before. That computation
+    waits on one slot, owed in turn by a computation, and so on. The chain
+    ends:
+
+    * on a computation already met: `Verdict.CIRCULAR`, with that cycle;
+    * on a slot that no waiting computation owes: `Verdict.HORIZON` if an
+      operator produces it and its tick is never computed, else
+      `Verdict.CIRCULAR` (see `Verdict`).
+
+    Each slot met is explained once, so explaining every unfilled slot of a
+    run takes time linear in the number of slots and computations met.
+
+    Args:
+      stream: A stream of the run. A static stream has no unfilled slot.
+
+    Returns:
+      For each unfilled slot of `stream` below the horizon, by tick, why it is
+      unfilled.
+    """
+    if stream.static:
+      return {}
+    slots = self._slots.get(stream.id, {})
+    unfilled = [tick for tick in range(self._horizon) if tick not in slots]
+    if not unfilled:
+      return {}
+    if self._owners is None:
+      self._owners = self._index_owners()
+    self._owners.streams.setdefault(stream.id, stream)
+    return {tick: self._explain((stream.id, tick)) for tick in unfilled}
+
+  def describe(self, why: Unfinished) -> str:
+    """Returns why a slot is unfilled, in words, naming the operators involved.
+
+    A circular wait lists its nodes in wait order, from the one with the
+    lowest id, and names those that run their ticks in order. The cycle is
+    called backward when one of its computations waits on a slot at a later
+    tick than its own.
+
+    Args:
+      why: A result of `unfinished()` on this engine.
+    """
+    if not why.cycle:
+      assert why.end is not None and self._owners is not None
+      stream_id, tick = why.end
+      stream = self._owners.streams[stream_id]
+      tag = stream._debug_tag()  # pylint: disable=protected-access
+      producer = self._owners.producers.get(stream_id)
+      if producer is None:
+        return f'wait for {tag}, which no operator produces'
+      if why.verdict is Verdict.HORIZON:
+        if tick < self._horizon:
+          return (
+              f'wait for {tag}@{tick}, which {producer} did not fill: its '
+              'generator stopped where its static input reaches the horizon'
+          )
+        return f'wait for {tag}@{tick}, at or beyond the horizon'
+      return f'wait for {tag}@{tick}, which {producer} did not fill'
+    first = min(
+        range(len(why.cycle)),
+        key=lambda idx: (why.cycle[idx].node.id, why.cycle[idx].tick),
+    )
+    cycle = why.cycle[first:] + why.cycle[:first]
+    path = ' -> '.join(str(comp.node) for comp in (*cycle, cycle[0]))
+    backward = any(
+        comp.waiting is not None and comp.waiting[1] > comp.tick
+        for comp in cycle
+    )
+    in_order = dict.fromkeys(
+        str(comp.node) for comp in cycle if comp.node.id in self._in_order
+    )
+    position = ' and sits on a backward cycle' if backward else ''
+    notes = '; '.join(
+        f'{name} runs its ticks in order{position}' for name in in_order
+    )
+    return f'circular wait {path}' + (f' ({notes})' if notes else '')
+
+  def _index_owners(self) -> _Owners:
+    """Indexes the producers and the suspended computations of the run."""
+    owners = _Owners(
+        producers={node.output.id: node for node in self._nodes},
+        per_tick={},
+        drivers={},
+        streams={
+            stream.id: stream
+            for node in self._nodes
+            for stream in (node.output, *node.inputs, *node.resets)
+        },
+    )
+    for comp in self.suspended():
+      if comp.node.id in self._in_order:
+        owners.drivers[comp.node.id] = comp
+      else:
+        owners.per_tick[(comp.node.id, comp.tick)] = comp
+    return owners
+
+  def _owner(self, key: SlotKey) -> Computation | None:
+    """Returns the suspended computation that owes slot `key`, if any."""
+    assert self._owners is not None
+    stream_id, tick = key
+    node = self._owners.producers.get(stream_id)
+    if node is None:
+      return None
+    if node.id not in self._in_order:
+      return self._owners.per_tick.get((node.id, tick))
+    driver = self._owners.drivers.get(node.id)
+    return driver if driver is not None and driver.tick <= tick else None
+
+  def _explain(self, key: SlotKey) -> Unfinished:
+    """Follows the waits from unfilled slot `key` (see `unfinished`)."""
+    assert self._owners is not None
+    walked: list[SlotKey] = []
+    chain: list[Computation] = []
+    met: dict[Computation, int] = {}
+    while (why := self._explained.get(key)) is None:
+      walked.append(key)
+      owner = self._owner(key)
+      if owner is None:
+        stream_id, tick = key
+        producer = self._owners.producers.get(stream_id)
+        # The ticks of a producer are computed below the horizon, and below
+        # the tick where its generator stopped, if it did.
+        cut = producer is not None and tick >= self._stopped.get(
+            producer.id, self._horizon
+        )
+        why = Unfinished(
+            Verdict.HORIZON if cut else Verdict.CIRCULAR, end=key
+        )
+        break
+      if owner in met:
+        why = Unfinished(Verdict.CIRCULAR, cycle=tuple(chain[met[owner] :]))
+        break
+      met[owner] = len(chain)
+      chain.append(owner)
+      assert owner.waiting is not None
+      key = owner.waiting
+    for slot in walked:
+      self._explained[slot] = why
+    return why
 
   async def pull(self, port: ScottPort) -> Any:
     """Reads the slot under `port`, suspending until it is filled."""
@@ -512,7 +709,7 @@ class ScottEngine:
     function is called once per tick, as `Scheduler._run_node` does. As there,
     a generator that stops is a clean end for `post` only (the `post` of
     `psyre.sync_primitives`, called directly): the driver finishes, and the
-    slots of the node from that tick on stay unfilled.
+    slots of the node from that tick on stay unfilled (`Verdict.HORIZON`).
 
     Args:
       driver: The node's driver, updated with the tick it computes.
@@ -545,6 +742,7 @@ class ScottEngine:
             raise RuntimeError(
                 f'Stateful node {node.name!r} generator stopped unexpectedly.'
             ) from err
+          self._stopped[node.id] = tick
           return
     finally:
       await agen.aclose()

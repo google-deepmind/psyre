@@ -77,10 +77,12 @@ With `i = [2, 6, 8, 5, 1, 4]` and
   select ([cursor discipline](sync_primitives.md#rate-changing--multiplexing-cursor-discipline));
   `ifthenelse`, `switch`, and `@psyre_comb` functions read all their inputs.
   A cycle that nothing cuts, such as `o = ifthenelse(c, i, post(lambda: o))`
-  or `o = post(lambda: o) + 1`, gives only `Bottom`.
+  or `o = post(lambda: o) + 1`, gives only `Bottom`, and
+  `Scheduler.truncated` is set.
 
 If a cycle goes through a `fby` and contains more `post` than `fby`, some of
-its values are not computed: they are `Bottom`.
+its values are not computed: they are `Bottom`, and `Scheduler.deadlocked` is
+set.
 
 ## Public API Reference
 

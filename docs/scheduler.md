@@ -120,7 +120,8 @@ stream receives `out_s.configure_eviction(readers)`:
   `is_standard_reader` and the clock conditions below as its
   `clock_conditions`, and extracts traces, instead of spawning tasks: no
   event loop, no sibling-`merge` fusion, no `Stream` buffer, no eviction, and
-  no deadlock detection (`deadlocked` stays `False`).
+  no deadlock detection (`deadlocked` and `truncated` come from the verdicts
+  below).
 - **Clock conditions (`_clock_conditions`)**: The stateful nodes whose step
   function is marked `@psyre_loop(any_order=True)` (such as `post` under
   `Domain.SCOTT`) [run per tick](scott.md#two-ways-to-run-a-node-_runs_per_tick)
@@ -144,6 +145,21 @@ stream receives `out_s.configure_eviction(readers)`:
   `ScottEngine.trace`: exactly `horizon` entries per stream, `Bottom` wherever
   a slot was left unfilled, and `pad_bottom` plays no role. Streams requested
   through `streams` are read the same way.
+- **Verdicts on unfinished values (`_report_unfinished`)**: Once the engine
+  has run, and before traces are extracted, `_execute_scott` reads
+  [`ScottEngine.unfinished`](scott.md#verdicts-on-unfinished-values-unfinished)
+  on each requested output (`_requested_outputs`: the streams named by
+  `streams`, or else the leaves of `graph.output`, resolved, each once). It
+  sets `deadlocked` when one of their unfilled slots has the verdict
+  `Verdict.CIRCULAR`, and `truncated` when one has `Verdict.HORIZON`; both
+  may hold. Both are reset when the run starts, and stay `False` if it
+  raises. Only the slots of the requested outputs count.
+- **Debug log lines**: Only when the `psyre` logger is enabled for `DEBUG`: one
+  line per distinct description of a `Verdict.CIRCULAR` slot, `'Deadlock
+  detected: <count> unfilled slot(s) of the requested outputs:
+  <description>'`, then, if a slot is cut by the horizon, `'Truncated by the
+  horizon: <count> unfilled slot(s) of the requested outputs wait for ticks at
+  or beyond the horizon (<horizon>)'`.
 - **Phase guard**: `is_executing_tasks()` is also `True` while the engine
   exists (during its run and the final `extract_traces()`), so
   `extract_traces(pad_bottom=True)` raises `RuntimeError` then, as during a
@@ -171,6 +187,7 @@ stream receives `out_s.configure_eviction(readers)`:
 ```python
 class Scheduler:
     deadlocked: bool      # descriptor delegating to active instance on class access
+    truncated: bool       # read-only, delegating like deadlocked
     graph: Graph          # descriptor delegating to active instance on class access
     timing: Timing        # descriptor delegating to active instance on class access
     domain: Domain        # descriptor delegating to active instance on class access
@@ -189,11 +206,19 @@ class Scheduler:
 - **Construction**: Raises `TypeError` unless `timing` is a `Timing` (`None` is
   rejected here) and `domain` a `Domain`, and `NotImplementedError` for
   [`Domain.SCOTT`](common.md#execution-settings-timing--domain) under
-  `Timing.ASYNC`. Also accepts the former `semantics=`, by keyword or as the
-  first positional argument; `semantics` returns the former spelling of
-  `timing`, and assigning it sets the timing and leaves the domain unchanged
-  (`NotImplementedError` when that would pair `Timing.ASYNC` with
-  `Domain.SCOTT`).
+  `Timing.ASYNC`, and `ValueError` when `graph` was built for another domain
+  than `domain` (`run_graph` passes the graph's domain). Also accepts the
+  former `semantics=`, by keyword or as the first positional argument;
+  `semantics` returns the former spelling of `timing`, and assigning it sets
+  the timing and leaves the domain unchanged (`NotImplementedError` when that
+  would pair `Timing.ASYNC` with `Domain.SCOTT`).
+- **Flags of a run**: `deadlocked` is `True` after a `Domain.KAHN` run that
+  ends in a [true deadlock](#o1-deadlock-detection--clean-eof-cancellation),
+  or a `Domain.SCOTT` run that leaves a slot of the requested outputs
+  unfilled with the verdict `Verdict.CIRCULAR`; `truncated` (read-only,
+  always `False` under `Domain.KAHN`) after a `Domain.SCOTT` run that leaves
+  one with the verdict `Verdict.HORIZON` (see
+  [Scott-Domain Runs](#scott-domain-runs-domainscott)).
 - **Class methods**:
   - `Scheduler.current() -> Scheduler`: Returns (or lazily initializes) the
     ambient `active_scheduler` `ContextVar` instance.

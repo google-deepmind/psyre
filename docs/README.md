@@ -154,7 +154,7 @@ their respective submodules.)*
 | `psyre.match` | [match.md](match.md) | Clocked pattern matching (`match`/`case`/`default`), `last`, arm confinement & lowering |
 | `psyre.automaton` | [automaton.md](automaton.md) | Hierarchical mode automata (`automaton`/`state`/`until`/`unless`) |
 | `psyre.scheduler` | [scheduler.md](scheduler.md) | Stage-2 `asyncio` `Scheduler`, sibling-`merge` fusion, EOF/deadlock handling, eviction, trace extraction, `Domain.SCOTT` dispatch |
-| `psyre.scott` | [scott.md](scott.md) | Stage-2 Scott-domain engine for `Timing.SYNC`: slot table, per-tick and tick-order computations, `ScottPort`, active ticks from clocks |
+| `psyre.scott` | [scott.md](scott.md) | Stage-2 Scott-domain engine for `Timing.SYNC`: slot table, per-tick and tick-order computations, `ScottPort`, active ticks from clocks, verdicts on unfinished values |
 
 ### Visualization & Experimental Equations
 

@@ -121,8 +121,10 @@ runs:
   driver. For the `post` of
   [`sync_primitives`](sync_primitives.md#lookahead-post--one-time-priming),
   when a program calls it directly, this is a clean end: its slots from that
-  tick on stay unfilled. For any other node, the run fails with `RuntimeError`
-  (`'Stateful node <name> generator stopped unexpectedly.'`).
+  tick on stay unfilled
+  ([`Verdict.HORIZON`](#verdicts-on-unfinished-values-unfinished)). For any
+  other node, the run fails with `RuntimeError` (`'Stateful node <name>
+  generator stopped unexpectedly.'`).
 
 ### Active Ticks (`nth_active_tick`)
 
@@ -137,7 +139,8 @@ its node is active. The answer comes from the node's clock.
   stops at the first that is `Absent` or does not select the node.
 - Whether the node is active at a tick at or past the horizon is never known,
   on the base clock too. When the count reaches the horizon, the computation
-  waits until the run ends, and its slot stays unfilled.
+  waits until the run ends, and its slot is cut by the horizon
+  ([`Verdict.HORIZON`](#verdicts-on-unfinished-values-unfinished)).
 
 ### End of a Run & Errors
 
@@ -158,6 +161,25 @@ its node is active. The answer comes from the node's clock.
   raised while closing, as the `asyncio.TaskGroup` of a `Domain.KAHN` run
   does. Errors raised while closing also fail the run on their own.
 
+### Verdicts on Unfinished Values (`unfinished`)
+
+After `run()`, `unfinished(stream)` tells why each unfilled slot of `stream`
+below the horizon is unfilled. The slot is owed by a waiting computation: for
+a node run per tick, the one of that tick; for a node run in tick order, its
+driver, if it waits at that tick or before. That computation waits on another
+slot, owed in turn, and so on, until one of two verdicts:
+
+- **`Verdict.HORIZON`**: The waits end on a slot that a node produces, at or
+  beyond the horizon, or from the tick where the generator of a `post` run in
+  tick order stopped. A longer horizon may give the value.
+- **`Verdict.CIRCULAR`**: The waits come back to a computation already met (a
+  circular wait), or end on a slot that nothing will fill: a slot of a stream
+  that no node produces, or a slot below the horizon that its node passed
+  without filling it. No horizon gives the value.
+
+[`Scheduler`](scheduler.md#scott-domain-runs-domainscott) reads the verdicts
+on the requested outputs after each run.
+
 ### Differences from `Domain.KAHN`
 
 For one program run under `Timing.SYNC` in both domains, with the same
@@ -168,10 +190,12 @@ arguments and horizon:
   the program has no impure operator, every step function awaits only `pull`
   or `nth_active_tick`, and no operator raises on a value that only the Scott
   run computes. The Scott run may compute more values.
-- **`Bottom` and `deadlocked`**: A `Domain.KAHN` run stops a node at its
-  first missing value and pads the rest of its trace with `Bottom`, or returns
+- **`Bottom` and flags**: A `Domain.KAHN` run stops a node at its first
+  missing value and pads the rest of its trace with `Bottom`, or returns
   shorter traces and sets `deadlocked` on a deadlock. A Scott run has
-  `Bottom` only where a slot is unfilled, and never sets `deadlocked`.
+  `Bottom` only where a slot is unfilled, and sets `deadlocked` and
+  `truncated` from the
+  [verdicts](#verdicts-on-unfinished-values-unfinished).
 - **Impure operators**: Operators are called tick by tick, in causal order
   within a tick, so impure operators are called in another order than under
   `Domain.KAHN` (random draws land on other slots), the same on every run.
@@ -239,6 +263,23 @@ Condition of one step of a node's clock: the node is active at a tick only if
 the slot of `stream` there is present and `selects` it (see
 [Active Ticks](#active-ticks-nth_active_tick)).
 
+### `Verdict` & `Unfinished`
+
+```python
+@dataclasses.dataclass(frozen=True, eq=False)
+class Unfinished:
+    verdict: Verdict
+    cycle: tuple[Computation, ...] = ()
+    end: SlotKey | None = None
+```
+
+Why one slot is unfilled when a run ends. `Verdict` is an `Enum` with members
+`HORIZON` and `CIRCULAR` (see
+[Verdicts](#verdicts-on-unfinished-values-unfinished)). `cycle` holds the
+computations of a circular wait, each waiting on a slot owed by the next, or
+`()`; `end` is the slot the waits end on, or `None`. Slots whose waits meet
+share one `Unfinished`.
+
 ### `ScottEngine`
 
 ```python
@@ -282,10 +323,13 @@ conditions given for <node>, run per tick.'`).
   slot is unfilled.
 - `suspended() -> list[Computation]`: Computations waiting on a slot, grouped
   by slot, then in arrival order.
+- `unfinished(stream: Stream) -> dict[int, Unfinished]`: After `run()`, why
+  each unfilled slot of `stream` below the horizon is unfilled, by tick.
+- `describe(why: Unfinished) -> str`: A result of `unfinished()`, in words.
 
 ## See Also
 
-- [`psyre.scheduler`](scheduler.md#scott-domain-runs-domainscott) — Engine selection, clock conditions, and trace extraction
+- [`psyre.scheduler`](scheduler.md#scott-domain-runs-domainscott) — Engine selection, clock conditions, trace extraction, and the flags of a run
 - [`psyre.common`](common.md#execution-settings-timing--domain) — `Timing` and `Domain`, `pull`, `nth_active_tick`, `any_order`, and `next_start_flag`
 - [`psyre.stream`](stream.md#streamport) — `StreamPort`, whose interface `ScottPort` follows
 - [`psyre.sync_scott_primitives`](sync_scott_primitives.md) — The per-tick `post` of `Domain.SCOTT`, and recurrences through `post`

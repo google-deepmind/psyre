@@ -68,7 +68,7 @@ from psyre.graph import (
     Node,
     map_output_leaves,
 )
-from psyre.scott import ClockCondition, ScottEngine
+from psyre.scott import ClockCondition, ScottEngine, Verdict
 from psyre.stream import Stream, StreamPort
 
 # pylint: enable=g-importing-member,g-multiple-import
@@ -280,9 +280,17 @@ class _SchedulerAttr[T]:
 
 
 class Scheduler:
-  """Stage-2 coroutine scheduler executing finalized Psyre dataflow Graphs."""
+  """Stage-2 coroutine scheduler executing finalized Psyre dataflow Graphs.
+
+  After a run, `deadlocked` is True when, under `Domain.KAHN`, every task waited
+  on another, or, under `Domain.SCOTT`, a slot of the requested outputs is in a
+  circular wait. `truncated` (`Domain.SCOTT` only, read-only) is True when a
+  slot of the requested outputs is cut by the horizon. Read on the class, both
+  read the active Scheduler.
+  """
 
   deadlocked = _SchedulerAttr[bool]()
+  truncated = _SchedulerAttr[bool]()
   graph = _SchedulerAttr[Graph]()
   timing = _SchedulerAttr[Timing]()
   domain = _SchedulerAttr[Domain]()
@@ -314,14 +322,22 @@ class Scheduler:
     Raises:
       TypeError: If `timing` is not a `Timing` or `domain` not a `Domain`.
       NotImplementedError: If `domain` is not implemented under `timing`.
+      ValueError: If `graph` was built for another domain than `domain`.
     """
     require_timing_and_domain('Scheduler', timing, domain)
     validate_non_negative_int(horizon, 'horizon')
     require_implemented_domain(timing, domain)
+    if graph is not None and graph.domain is not domain:
+      # A graph's step functions are chosen for its domain when it is built.
+      raise ValueError(
+          f'The graph is built for {graph.domain}, but the Scheduler is given '
+          f'domain={domain}; run a graph in the domain it was built for.'
+      )
     self._timing: Timing = timing
     self._domain: Domain = domain
     self._horizon: int = horizon
     self._deadlocked: bool = False
+    self._horizon_cut: int = 0
     self._failed: bool = False
     self._running: bool = False
     self._graph: Graph = (
@@ -346,6 +362,17 @@ class Scheduler:
     timing = timing_of(semantics, 'Scheduler.semantics')
     require_implemented_domain(timing, self._domain)
     self._timing = timing
+
+  @property
+  def _truncated(self) -> bool:
+    """Read-only backing of `truncated`.
+
+    True after a `Domain.SCOTT` run that leaves a slot of the requested
+    outputs unfilled because what it waits for reaches the horizon
+    (`psyre.scott.Verdict.HORIZON`); see `_report_unfinished`. Always False
+    under `Domain.KAHN`.
+    """
+    return self._horizon_cut > 0
 
   @classmethod
   def current(cls) -> Scheduler:
@@ -712,7 +739,11 @@ class Scheduler:
       ordered_nodes: tuple[Node, ...],
       named: dict[str, Stream] | None,
   ) -> Any:
-    """Runs lowered `ordered_nodes` on a `ScottEngine` and extracts traces."""
+    """Runs lowered `ordered_nodes` on a `ScottEngine` and extracts traces.
+
+    Then sets `deadlocked` and `truncated` from the unfilled slots of the
+    requested outputs (`_report_unfinished`).
+    """
     engine = ScottEngine(
         ordered_nodes,
         self._horizon,
@@ -720,13 +751,73 @@ class Scheduler:
         clock_conditions=_clock_conditions(exec_graph, ordered_nodes),
     )
     self._running = True
+    self._deadlocked = False
+    self._horizon_cut = 0
     self._scott = engine
     try:
       self._scott.run()
+      self._report_unfinished(self._requested_outputs(named))
       return self.extract_traces(named)
     finally:
       self._scott = None
       self._running = False
+
+  def _requested_outputs(
+      self, named: dict[str, Stream] | None
+  ) -> tuple[Stream, ...]:
+    """Returns the streams whose traces a run returns, once each.
+
+    The streams named by `streams=`, or else the leaves of the graph's output,
+    resolved: the streams that `_execute` retains under `Domain.KAHN`.
+
+    Args:
+      named: The streams named by `streams=`, or `None`.
+    """
+    leaves = self._graph.output_streams() if named is None else named.values()
+    resolved = (self._graph.resolve_stream(s) for s in leaves)
+    return tuple({s.id: s for s in resolved}.values())
+
+  def _report_unfinished(self, outputs: Iterable[Stream]) -> None:
+    """Sets the flags of a `Domain.SCOTT` run from unfilled slots of `outputs`.
+
+    Only the slots of the requested outputs count. `deadlocked` is set when a
+    slot of `outputs` is unfilled with the verdict `Verdict.CIRCULAR`,
+    `truncated` when one is with the verdict `Verdict.HORIZON`. One debug line
+    gives the number of slots cut by the horizon, one per circular wait names
+    its nodes.
+
+    Args:
+      outputs: Streams of the run, each listed once.
+    """
+    engine = self._scott
+    assert engine is not None
+    debug = logger.isEnabledFor(logging.DEBUG)
+    cut = 0
+    stuck: dict[str, int] = {}
+    for stream in outputs:
+      for why in engine.unfinished(stream).values():
+        if why.verdict is Verdict.HORIZON:
+          cut += 1
+        else:
+          reason = engine.describe(why) if debug else ''
+          stuck[reason] = stuck.get(reason, 0) + 1
+    self._horizon_cut = cut
+    self._deadlocked = bool(stuck)
+    if not debug:
+      return
+    for reason, count in stuck.items():
+      logger.debug(
+          'Deadlock detected: %d unfilled slot(s) of the requested outputs: %s',
+          count,
+          reason,
+      )
+    if cut:
+      logger.debug(
+          'Truncated by the horizon: %d unfilled slot(s) of the requested '
+          'outputs wait for ticks at or beyond the horizon (%d)',
+          cut,
+          self._horizon,
+      )
 
   async def pull(self, port: StreamPort) -> Any:
     """Pulls the next value from `port` with deadlock tracking."""
