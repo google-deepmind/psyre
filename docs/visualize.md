@@ -348,6 +348,10 @@ and `.save_html()`.
   automatically ancestor-closes `expanded_automata` and guarantees the requested
   initial state is present in the bundle. Validates `height_px` as a positive
   non-boolean `int` (`TypeError` / `ValueError`).
+- **Header badge**: Shows the graph's timing and domain (`SYNC + KAHN` or
+  `ASYNC + KAHN`; `Psyre` when `target_graph.timing is None`) and its node
+  count. The label reaches [`psyre.gui`](gui.md#schematicbundle) as
+  `SchematicBundle.semantics_label`.
 
 #### `render_html`
 

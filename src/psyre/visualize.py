@@ -2776,8 +2776,8 @@ def _build_schematic_bundle(
     initial_key = _canonical_state_key(fsm_prefixes)
   prog = _get_dot_binary(dot_prog)
   sem = (
-      target_graph.semantics.name
-      if target_graph.semantics is not None
+      f'{target_graph.timing.name} + {target_graph.domain.name}'
+      if target_graph.timing is not None
       else 'Psyre'
   )
 

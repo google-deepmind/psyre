@@ -30,7 +30,7 @@ from psyre.common import (
     Absent,
     Bottom,
     RingBuffer,
-    Semantics,
+    Timing,
     UNSET,
     active_scheduler,
     prepare_buffer,
@@ -451,4 +451,4 @@ async def post(o_stream, i_stream, *, n: int = 1):
     o_stream.push(i_val)
 
 
-register_primitives(Semantics.SYNC, sys.modules[__name__])
+register_primitives(Timing.SYNC, sys.modules[__name__])

@@ -124,27 +124,40 @@ stream receives `out_s.configure_eviction(readers)`:
 class Scheduler:
     deadlocked: bool      # descriptor delegating to active instance on class access
     graph: Graph          # descriptor delegating to active instance on class access
+    timing: Timing        # descriptor delegating to active instance on class access
+    domain: Domain        # descriptor delegating to active instance on class access
     semantics: Semantics  # descriptor delegating to active instance on class access
 
     def __init__(
         self,
-        semantics: Semantics = Semantics.SYNC,
+        timing: Timing = Timing.SYNC,
         horizon: int = 4,
         graph: Graph | None = None,
+        *,
+        domain: Domain = Domain.KAHN,
     ) -> None
 ```
 
+- **Construction**: Raises `TypeError` unless `timing` is a `Timing` (`None` is
+  rejected here) and `domain` a `Domain`, and `NotImplementedError` for
+  [`Domain.SCOTT`](common.md#execution-settings-timing--domain). Also accepts
+  the former `semantics=`, by keyword or as the first positional argument;
+  `semantics` returns the former spelling of `timing`, and assigning it sets
+  the timing and leaves the domain unchanged.
 - **Class methods**:
   - `Scheduler.current() -> Scheduler`: Returns (or lazily initializes) the
     ambient `active_scheduler` `ContextVar` instance.
-  - `Scheduler.run(main_func, *args, horizon=4, semantics=Semantics.SYNC, causality_analysis=True, clock_calculus=True, streams=None, optimize=True, **kwargs) -> Any`:
+  - `Scheduler.run(main_func, *args, horizon=4, timing=Timing.SYNC, domain=Domain.KAHN, causality_analysis=True, clock_calculus=True, streams=None, optimize=True, **kwargs) -> Any`:
     End-to-end Stage-1 (`build_graph`, optional `check_causality`,
     `check_clocks`) + Stage-2 (`run_graph`) execution returning materialized
     traces matching `graph.output` or `dict[str, list[Any]]` when `streams` is
-    specified.
+    specified. Also accepts the former `semantics=`. `timing` and `domain` are
+    type-checked (`TypeError`) and never forwarded to `main_func`: a program
+    parameter named `timing` or `domain` cannot be passed through `**kwargs`.
   - `Scheduler.run_graph(graph=None, *, horizon=4, streams=None, clocks=None) -> Any`:
     Executes Stage 2 on a finalized `Graph` (defaulting to `cls.current().graph`)
-    using a fresh `Scheduler` instance.
+    using a fresh `Scheduler` instance with the graph's `timing` (`Timing.SYNC`
+    when unspecified) and `domain`.
 - **Instance methods**:
   - `is_active_run() -> bool`, `is_executing_tasks() -> bool`
   - `unblock_task(task: asyncio.Task[Any], stream: Stream) -> None`

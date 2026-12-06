@@ -24,7 +24,7 @@ import sys
 # pylint: disable=g-importing-member,g-multiple-import
 from psyre.common import (
     RingBuffer,
-    Semantics,
+    Timing,
     prepare_buffer,
     prepare_merge,
     prepare_when,
@@ -133,4 +133,4 @@ async def buffer(o_stream, i_stream, i_p_stream, o_p_stream, *, size=1):
       o_stream.push(buf.dequeue())
 
 
-register_primitives(Semantics.KAHN, sys.modules[__name__])
+register_primitives(Timing.ASYNC, sys.modules[__name__])

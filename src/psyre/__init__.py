@@ -22,8 +22,8 @@ bounded buffers; Potop-Butucaru, Cohen, Plotkin & Pompougnac, 2023,
 arXiv:2311.16977).
 
 Top-level export tiers (see `__all__`):
-- **Core DSL & Streams:** `Stream`, `Absent`, `Bottom`, `Semantics`,
-  `EMPTY_WORD`, `StaticWord`, `StaticSequence`, `repeat`, `word_concat`, 21 built-in
+- **Core DSL & Streams:** `Stream`, `Absent`, `Bottom`, `Semantics`, `Timing`,
+  `Domain`, `EMPTY_WORD`, `StaticWord`, `StaticSequence`, `repeat`, `word_concat`, 21 built-in
   primitives, and scalar/tuple math helpers (`axpy`, `exp`, `sumprod`, `tanh`,
   `random_stream`, `top2_softmax`, `grad_top2_softmax`).
 - **Control:** `match` / `automaton` submodules (kept as submodules so
@@ -71,8 +71,10 @@ from psyre.clock import (
 from psyre.common import (
     Absent,
     Bottom,
+    Domain,
     LazyThunk,
     Semantics,
+    Timing,
     buffer,
     counter,
     current,
@@ -160,11 +162,13 @@ __all__ = (
     # Core DSL & Streams
     'Absent',
     'Bottom',
+    'Domain',
     'EMPTY_WORD',
     'Semantics',
     'StaticSequence',
     'StaticWord',
     'Stream',
+    'Timing',
     'axpy',
     'buffer',
     'counter',

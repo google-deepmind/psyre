@@ -45,13 +45,20 @@ from psyre.clock import (
 )
 from psyre.common import (
     Absent,
+    Domain,
     MergeSelector,
     Semantics,
+    Timing,
     UNREADY,
+    accepts_semantics,
     active_builder,
     active_scheduler,
     is_builtin_primitive_step,
     logger,
+    require_implemented_domain,
+    require_timing_and_domain,
+    semantics_of,
+    timing_of,
     validate_non_negative_int,
 )
 from psyre.graph import (
@@ -239,6 +246,8 @@ class Scheduler:
 
   deadlocked = _SchedulerAttr[bool]()
   graph = _SchedulerAttr[Graph]()
+  timing = _SchedulerAttr[Timing]()
+  domain = _SchedulerAttr[Domain]()
   semantics = _SchedulerAttr[Semantics]()
 
   @property
@@ -246,26 +255,58 @@ class Scheduler:
     """Returns the finite execution horizon configured for this Scheduler."""
     return self._horizon
 
+  @accepts_semantics
   def __init__(
       self,
-      semantics: Semantics = Semantics.SYNC,
+      timing: Timing = Timing.SYNC,
       horizon: int = _DEFAULT_HORIZON,
       graph: Graph | None = None,
+      *,
+      domain: Domain = Domain.KAHN,
   ):
-    """Initializes a Scheduler instance with its own Stage-2 runtime state."""
+    """Initializes a Scheduler instance with its own Stage-2 runtime state.
+
+    Args:
+      timing: Whether streams carry `Absent` (`Timing.SYNC` or `Timing.ASYNC`).
+      horizon: Number of ticks to run.
+      graph: Graph to run; a new empty Graph with `timing` and `domain` when
+        omitted.
+      domain: In which order stream values are computed.
+
+    Raises:
+      TypeError: If `timing` is not a `Timing` or `domain` not a `Domain`.
+      NotImplementedError: If `domain` is not implemented under `timing`.
+    """
+    require_timing_and_domain('Scheduler', timing, domain)
     validate_non_negative_int(horizon, 'horizon')
-    self._semantics: Semantics = semantics
+    require_implemented_domain(timing, domain)
+    self._timing: Timing = timing
+    self._domain: Domain = domain
     self._horizon: int = horizon
     self._deadlocked: bool = False
     self._failed: bool = False
     self._running: bool = False
-    self._graph: Graph = Graph(semantics=semantics) if graph is None else graph
+    self._graph: Graph = (
+        Graph(timing=timing, domain=domain) if graph is None else graph
+    )
     self._tasks: set[asyncio.Task[Any]] = set()
     self._blocked: dict[asyncio.Task[Any], StreamPort] = {}
     self._producer_tasks: dict[int, asyncio.Task[Any]] = {}
     self._task_nodes: dict[asyncio.Task[Any], Node] = {}
     self._eof_cancelled: set[asyncio.Task[Any]] = set()
     self._eof_streams: set[int] = set()
+
+  @property
+  def _semantics(self) -> Semantics | None:
+    """Backing of `semantics`, the former spelling of `timing`."""
+    return semantics_of(self._timing)
+
+  @_semantics.setter
+  def _semantics(self, semantics: Semantics) -> None:
+    """Sets the timing that `semantics` stands for; the domain is unchanged."""
+    timing = timing_of(semantics, 'Scheduler.semantics')
+    require_implemented_domain(timing, self._domain)
+    self._timing = timing
 
   @classmethod
   def current(cls) -> Scheduler:
@@ -292,12 +333,14 @@ class Scheduler:
       )
 
   @classmethod
+  @accepts_semantics
   def run(
       cls,
       main_func: Callable[..., Any],
       *args: Any,
       horizon: int = _DEFAULT_HORIZON,
-      semantics: Semantics = Semantics.SYNC,
+      timing: Timing = Timing.SYNC,
+      domain: Domain = Domain.KAHN,
       causality_analysis: bool = True,
       clock_calculus: bool = True,
       streams: Iterable[str] | None = None,
@@ -306,14 +349,28 @@ class Scheduler:
   ) -> Any:
     """Constructs and checks the Psyre graph (Stage 1), then runs it (Stage 2).
 
-    Static clock analysis (`check_clocks`) is mandatory under `Semantics.SYNC`
-    (`clock_calculus=False` raises `ValueError`). Under `Semantics.KAHN`,
+    Static clock analysis (`check_clocks`) is mandatory under `Timing.SYNC`
+    (`clock_calculus=False` raises `ValueError`). Under `Timing.ASYNC`,
     `clock_calculus=False` may skip static clock analysis when the graph does
-    not require `lower_resets()`.
+    not require `lower_resets()`. `domain` must be implemented under `timing`
+    (see `require_implemented_domain`). `timing` and `domain` are arguments of
+    this method: a keyword argument of `main_func` named `timing` or `domain`
+    cannot be passed through `**kwargs`.
+
+    Raises:
+      TypeError: If `timing` is neither a `Timing` nor `None` (the former
+        `semantics=None`), or `domain` is not a `Domain`.
     """
     cls._require_not_reentrant()
+    require_timing_and_domain(
+        'Scheduler.run',
+        timing,
+        domain,
+        timing_may_be_none=True,
+        forwards_kwargs=True,
+    )
     validate_non_negative_int(horizon, 'horizon')
-    if not clock_calculus and semantics == Semantics.SYNC:
+    if not clock_calculus and timing is Timing.SYNC:
       raise ValueError(
           'Clock analysis is mandatory under Semantics.SYNC; '
           'clock_calculus=False is only supported under Semantics.KAHN.'
@@ -322,7 +379,8 @@ class Scheduler:
     graph = build_graph(
         main_func,
         *args,
-        semantics=semantics,
+        timing=timing,
+        domain=domain,
         optimize=optimize,
         extra_roots=stream_names,
         **kwargs,
@@ -345,9 +403,10 @@ class Scheduler:
   ) -> Any:
     """Executes Stage 2 scheduling on a fresh Scheduler instance.
 
-    Under `Semantics.SYNC`, static clock analysis (`check_clocks`) and
+    Runs under the graph's `timing` (`Timing.SYNC` when unspecified) and
+    `domain`. Under `Timing.SYNC`, static clock analysis (`check_clocks`) and
     `lower_resets()` always run when `clocks` is omitted. Under
-    `Semantics.KAHN`, omitting `clocks` skips static clock checking unless the
+    `Timing.ASYNC`, omitting `clocks` skips static clock checking unless the
     graph requires `lower_resets()`.
     """
     cls._require_not_reentrant()
@@ -356,8 +415,12 @@ class Scheduler:
     if graph is None:
       graph = cls.current().graph
     graph.require_finalized()
-    semantics = graph.semantics or Semantics.SYNC
-    sched = cls(semantics=semantics, horizon=horizon, graph=graph)
+    sched = cls(
+        timing=graph.timing or Timing.SYNC,
+        domain=graph.domain,
+        horizon=horizon,
+        graph=graph,
+    )
     active_scheduler.set(sched)
     return sched._execute(streams=stream_names, clocks=clocks)
 
@@ -448,7 +511,7 @@ class Scheduler:
     )
     if clocks is not None:
       exec_graph = lower_resets(self._graph, clocks)
-    elif self._semantics == Semantics.SYNC:
+    elif self._timing is Timing.SYNC:
       exec_graph = lower_resets(self._graph, check_clocks(self._graph))
     else:
       if requires_clock_analysis(self._graph):
@@ -461,9 +524,9 @@ class Scheduler:
       exec_graph = self._graph
 
     ordered_nodes = causal_node_order(exec_graph)
-    # Skip fusion when KAHN runs with `clock_calculus=False` so unchecked,
+    # Skip fusion when ASYNC runs with `clock_calculus=False` so unchecked,
     # intentionally starved sibling merges preserve exact deadlock behavior.
-    if self._semantics == Semantics.SYNC or clocks is not None:
+    if self._timing is Timing.SYNC or clocks is not None:
       fused_by_spawn_id, fused_member_ids = _group_sibling_merges(
           exec_graph, ordered_nodes
       )
@@ -590,7 +653,7 @@ class Scheduler:
         out_s.configure_eviction(readers_by_stream.get(out_s.id, []))
     try:
       asyncio.run(inner())
-      pad_bottom = self._semantics == Semantics.SYNC and not self._deadlocked
+      pad_bottom = self._timing is Timing.SYNC and not self._deadlocked
       return self.extract_traces(named, pad_bottom=pad_bottom)
     finally:
       self._running = False
@@ -646,9 +709,9 @@ class Scheduler:
     prod_task = self._producer_tasks.get(port.stream.id)
     if prod_task is None or prod_task in self._tasks:
       return False
-    if self._semantics == Semantics.SYNC:
+    if self._timing is Timing.SYNC:
       return True
-    # Under KAHN, separate benign horizon-EOF truncation from local starvation
+    # Under ASYNC, separate benign horizon-EOF truncation from local starvation
     # (e.g. `when(False, counter()) + 1`, which sits un-reset at `index == 0`):
     # a blocked consumer is treated as clean EOF iff its producer exited via
     # clean EOF, or the consumer is arm-scoped, resettable, a lookahead `post`,
@@ -801,7 +864,7 @@ class Scheduler:
     # all member outputs; under `SYNC`, `Absent` selector ticks propagate
     # `Absent` and advance every inactive arm cursor via `skip_absent()`.
     lookup = group[0].kwargs['lookup']
-    is_sync = self._semantics == Semantics.SYNC
+    is_sync = self._timing is Timing.SYNC
     try:
       for _ in range(self._horizon):
         try:

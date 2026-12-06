@@ -104,10 +104,10 @@ facade:
   `psyre_comb`, `psyre_sequ`, `psyre_loop`, `psyre_node`, `is_pure_step_func`,
   `register_pytree_node`, `unregister_pytree_node`
 - **Stage-1 IR, analysis & optimization**: `Graph`, `Node`, `GraphBuilder`,
-  `build_graph`, `lower_resets`, `is_building`, `Semantics`,
-  `register_primitives`, `require_sync_semantics`, `CausalityError`,
-  `check_causality`, `find_instantaneous_cycle`, `causal_node_order`,
-  `topological_sort`,
+  `build_graph`, `lower_resets`, `is_building`, `Timing`, `Domain`,
+  `Semantics`, `register_primitives`, `require_sync_semantics`,
+  `CausalityError`, `check_causality`, `find_instantaneous_cycle`,
+  `causal_node_order`, `topological_sort`,
   `BASE_CLOCK`, `Clock`, `ClockStep`, `ClockAnalysis`, `ClockError`,
   `check_clocks`, `optimize_graph`, `eliminate_dead_code`, `find_live_nodes`,
   `find_dead_nodes`
@@ -127,7 +127,7 @@ their respective submodules.)*
 | Module | Document | Summary |
 |---|---|---|
 | `psyre.payload` | [payload.md](payload.md) | Zero-dep payload validation, array inspection, PyTrees, `CombCallPlan`, and lifting factories |
-| `psyre.common` | [common.md](common.md) | Sentinels, `Semantics`, selectors, Stage-1 stacks, `RingBuffer`, decorators, `same_step_func`, primitive dispatchers |
+| `psyre.common` | [common.md](common.md) | Sentinels, `Timing`/`Domain` (and the former `Semantics`), selectors, Stage-1 stacks, `RingBuffer`, decorators, `same_step_func`, primitive dispatchers |
 | `psyre.common_primitives` | [common_primitives.md](common_primitives.md) | Semantics-independent pure combinational & PyTree-packing primitives (`ifthenelse`, `is_`, `is_not`, casts, `pack_stream`/`unpack_stream`) |
 | `psyre.static_stream` | [static_stream.md](static_stream.md) | Symbolic `StaticWord` grammar, `StaticSequence`, `same_const_value`, resettable `static_stream` kernel |
 | `psyre.stream` | [stream.md](stream.md) | Unified `Stream` channel (`Stream.on_base`), operators, NEP-13/NEP-18 hooks, `StreamPort`, sliding-window eviction |

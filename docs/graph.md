@@ -56,7 +56,7 @@ When [`optimize_graph`](optimization.md) folds or deduplicates a node via
 - `retain_nodes()` prunes dead nodes and transitively cleans dangling alias
   targets.
 - Every structural mutation (`pin_base_clock`, `add_node`, `rewire_node`,
-  `replace_stream`, `retain_nodes`) clears `_lowered_semantics` so
+  `replace_stream`, `retain_nodes`) clears `_lowered_timings` so
   [`builder.lower_resets`](builder.md#lower_resets) idempotence checks never
   serve stale state.
 
@@ -100,8 +100,27 @@ named `merge`, `when`, `fby`, `ifthenelse`, etc.:
   caller-supplied rate-prefix guards (`can_unwrap_when`, `can_unwrap_node`,
   `can_unwrap_poly`).
 
+### Execution Settings (`timing`, `domain`)
+
+- Every `Graph` stores a `timing` and a `domain` (see
+  [`psyre.common`](common.md#execution-settings-timing--domain)), both
+  type-checked by `Graph.__init__` (`TypeError` unless `timing` is a `Timing`
+  or `None` and `domain` a `Domain`). `timing=None` (the default) leaves the
+  timing unspecified, which runs as `Timing.SYNC`; `domain` defaults to
+  `Domain.KAHN`.
+- `semantics` remains as a property for the
+  [former spelling](common.md#former-semantics-spelling-accepts_semantics): it
+  returns `semantics_of(timing)`, and assigning it sets the timing and leaves
+  the domain unchanged.
+- `mark_resets_lowered` / `is_resets_lowered_for` key the
+  [`lower_resets`](builder.md#lower_resets) idempotence marks by `Timing`
+  (`_lowered_timings`).
+
 ### Cloning Utilities
 
+- `empty_like()`: Returns an empty `Graph` with the same `timing` and `domain`;
+  `clone_unfinalized()` and `clone_streams()` start from it, so no copy falls
+  back to the default settings.
 - `clone_unfinalized()`: Shallow-copies nodes and metadata while sharing
   `Stream` instances (used by `lower_resets` to preserve stream identity).
 - `clone_streams(exclude_ids=...)`: Allocates fresh detached `Stream` clones
@@ -140,18 +159,22 @@ Re-exported from top-level `psyre`.
 
 Re-exported from top-level `psyre`.
 
-- **Attribute & properties**: `semantics: Semantics | None`, `output`,
+- **Constructor**: `Graph(timing: Timing | None = None, *, domain: Domain = Domain.KAHN)`
+  (also accepts the former `semantics=`, by keyword or positionally).
+- **Attributes & properties**: `timing: Timing | None`, `domain: Domain`,
+  `semantics: Semantics | None` (former spelling of `timing`), `output`,
   `nodes: tuple[Node, ...]`, `streams: tuple[Stream, ...]`, `is_finalized`.
 - **Construction & mutation**: `add_stream(stream)`, `add_node(...)`,
   `rewire_node(node, *, inputs, resets=())`, `set_output(output)`,
   `mark_finalized()`, `pin_base_clock(stream)`,
-  `mark_resets_lowered(semantics)`, `add_stream_name(stream, name)`,
+  `mark_resets_lowered(timing)`, `add_stream_name(stream, name)`,
   `replace_stream(old_stream, new_stream)`, `retain_nodes(live_nodes) -> int`.
-- **Cloning**: `clone_unfinalized()`, `clone_streams(*, exclude_ids=frozenset())`,
+- **Cloning**: `empty_like()`, `clone_unfinalized()`,
+  `clone_streams(*, exclude_ids=frozenset())`,
   `remap_arms(scopes, stream_map)`, `copy_node_into(node, stream_map, *, step_func=None, kwargs=None)`.
 - **Queries & lookups**: `require_finalized()`, `validate_node(node)`,
   `has_stream(stream)`, `is_base_clock_pinned(stream)`,
-  `is_resets_lowered_for(semantics)`, `is_polymorphic_static(stream)`,
+  `is_resets_lowered_for(timing)`, `is_polymorphic_static(stream)`,
   `stream_names(stream)`, `is_explicit_stream_name(stream, name)`,
   `explicit_stream_names()`, `resolve_stream(stream)`,
   `resolve_stream_id(stream_id)`, `resolve_named_streams(names)`,

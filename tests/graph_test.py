@@ -40,6 +40,7 @@ from psyre.common import (
     Bottom,
     LazyThunk,
     Semantics,
+    Timing,
     active_scheduler,
     buffer,
     counter,
@@ -2928,8 +2929,8 @@ class GraphTest(absltest.TestCase):
     self.assertEqual(Scheduler.run_graph(g, horizon=4), [-1, 0, -1, 20])
 
     # `register_primitives` respects `sync_primitives.__all__` (no `sys` leak).
-    self.assertNotIn('sys', common.primitives_registry[Semantics.SYNC])
-    self.assertIn('fby', common.primitives_registry[Semantics.SYNC])
+    self.assertNotIn('sys', common.primitives_registry[Timing.SYNC])
+    self.assertIn('fby', common.primitives_registry[Timing.SYNC])
 
     # `RingBuffer.enqueue`/`dequeue` work alongside `pull`/`push` aliases.
     rb = common.RingBuffer(2)

@@ -582,8 +582,8 @@ def _set_node_primitive(
     kwargs: dict[str, Any],
 ) -> None:
   """Rewrites `node` in place to registered builtin primitive `op`."""
-  sem = graph.semantics or common.Semantics.SYNC
-  step_func = common.get_step_func(common.primitives_registry[sem][op])
+  timing = graph.timing or common.Timing.SYNC
+  step_func = common.get_step_func(common.primitives_registry[timing][op])
   assert step_func is not None
   node.op = op
   node.step_func = step_func
@@ -985,8 +985,8 @@ def _prune_trailing_const_false_resets(
   if (
       not node.is_stateful
       or not node.resets
-      or graph.is_resets_lowered_for(common.Semantics.SYNC)
-      or graph.is_resets_lowered_for(common.Semantics.KAHN)
+      or graph.is_resets_lowered_for(common.Timing.SYNC)
+      or graph.is_resets_lowered_for(common.Timing.ASYNC)
   ):
     return False
   node_clk = clocks.node_clock(node)
@@ -1039,8 +1039,8 @@ def _simplify_static_stream(
   # concrete rate input or same-clock reset so their clock cannot collapse.
   if (
       not node.is_static_stream()
-      or graph.is_resets_lowered_for(common.Semantics.SYNC)
-      or graph.is_resets_lowered_for(common.Semantics.KAHN)
+      or graph.is_resets_lowered_for(common.Timing.SYNC)
+      or graph.is_resets_lowered_for(common.Timing.ASYNC)
   ):
     return None
   source = node.kwargs.get('source')

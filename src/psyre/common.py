@@ -166,11 +166,205 @@ UNREADY = object()
 _DEBUG = logging.DEBUG
 
 
+class Timing(enum.Enum):
+  """Whether streams carry `Absent` (selects the node primitives).
+
+  * `SYNC`: synchronous (Lustre-style) streams; slot k is tick k on every
+    stream, and holds `Absent` where the stream's clock is inactive.
+  * `ASYNC`: asynchronous (Kahn Process Network-style) streams without
+    `Absent`; a stream holds its present values only.
+  """
+
+  SYNC = enum.auto()
+  ASYNC = enum.auto()
+
+
+class Domain(enum.Enum):
+  """In which order the values of a stream are computed.
+
+  * `KAHN`: in index order (Kahn, *IFIP* 1974): value k+1 of a stream is
+    computed after value k.
+  * `SCOTT`: slot by slot, in any order: value k may wait for value k+1. Not
+    implemented yet.
+  """
+
+  KAHN = enum.auto()
+  SCOTT = enum.auto()
+
+
+def require_implemented_domain(timing: Timing | None, domain: Domain) -> None:
+  """Raises NotImplementedError unless `domain` can run under `timing`.
+
+  Called when a `GraphBuilder` or a `Scheduler` is created. Only
+  `Domain.KAHN` is implemented, under either timing.
+
+  Args:
+    timing: Timing of the graph (`None` stands for the default `Timing.SYNC`).
+    domain: Domain of the graph.
+
+  Raises:
+    NotImplementedError: If `domain` is `Domain.SCOTT`.
+  """
+  if domain is Domain.SCOTT:
+    raise NotImplementedError(
+        'Domain.SCOTT is not implemented yet (requested with '
+        f'Timing.{(timing or Timing.SYNC).name}).'
+    )
+
+
+def require_timing_and_domain(
+    caller: str,
+    timing: Any,
+    domain: Any,
+    *,
+    timing_may_be_none: bool = False,
+    forwards_kwargs: bool = False,
+) -> None:
+  """Raises TypeError unless `timing` is a `Timing` and `domain` a `Domain`.
+
+  Called on entry by `Graph`, `GraphBuilder`, `build_graph`, `Scheduler` and
+  `Scheduler.run`.
+
+  Args:
+    caller: Name of the entry point, for the message.
+    timing: The `timing` argument.
+    domain: The `domain` argument.
+    timing_may_be_none: Whether `None` (an unspecified timing) is accepted.
+    forwards_kwargs: Whether `caller` passes its other keyword arguments on to
+      the program; the message then says that `timing=` and `domain=` are not
+      passed on.
+
+  Raises:
+    TypeError: If `timing` or `domain` is not a member of its enum.
+  """
+  if not isinstance(timing, Timing) and not (
+      timing_may_be_none and timing is None
+  ):
+    arg, value, enum_cls = 'timing', timing, Timing
+  elif not isinstance(domain, Domain):
+    arg, value, enum_cls = 'domain', domain, Domain
+  else:
+    return
+  members = ' or '.join(str(member) for member in enum_cls)
+  or_none = ' or None' if enum_cls is Timing and timing_may_be_none else ''
+  note = (
+      f' timing= and domain= are arguments of {caller}() itself: they are '
+      'not passed on to the program.'
+      if forwards_kwargs
+      else ''
+  )
+  raise TypeError(
+      f'{caller}({arg}=...) must be a {enum_cls.__name__} value ({members})'
+      f'{or_none}, got {type(value).__name__}.{note}'
+  )
+
+
+# Compatibility with the former single switch `Semantics`. Only this block, the
+# `@accepts_semantics` decorators on entry points, and the `semantics`
+# attributes of `Graph`, `GraphBuilder` (read-only) and `Scheduler` refer to
+# it; everything else uses `Timing` and `Domain`. Assigning `semantics` on a
+# `Graph` or a `Scheduler` sets its timing and leaves its domain unchanged.
+
+
 class Semantics(enum.Enum):
-  """Execution semantics for Psyre node primitives."""
+  """Former execution switch, kept so that the old spelling keeps working.
+
+  `Semantics.SYNC` stands for `Timing.SYNC` and `Semantics.KAHN` for
+  `Timing.ASYNC`, both in `Domain.KAHN`. New code passes `timing=` and
+  `domain=` instead.
+  """
 
   KAHN = enum.auto()
   SYNC = enum.auto()
+
+
+_SEMANTICS_TIMING: dict[Semantics, Timing] = {
+    Semantics.SYNC: Timing.SYNC,
+    Semantics.KAHN: Timing.ASYNC,
+}
+_TIMING_SEMANTICS: dict[Timing, Semantics] = {
+    timing: semantics for semantics, timing in _SEMANTICS_TIMING.items()
+}
+
+
+def semantics_of(timing: Timing | None) -> Semantics | None:
+  """Returns the `Semantics` member spelling `timing` (`None` stays `None`)."""
+  return _TIMING_SEMANTICS.get(timing)
+
+
+def timing_of(semantics: Semantics, label: str) -> Timing:
+  """Returns the timing that `semantics` stands for.
+
+  Args:
+    semantics: A `Semantics` member.
+    label: What `semantics` was passed as, for the message.
+
+  Raises:
+    TypeError: If `semantics` is not a `Semantics` member.
+  """
+  if not isinstance(semantics, Semantics):
+    raise TypeError(
+        f'{label} must be a Semantics value, got {type(semantics).__name__}.'
+    )
+  return _SEMANTICS_TIMING[semantics]
+
+
+def accepts_semantics(fn: Callable[..., Any]) -> Callable[..., Any]:
+  """Lets entry point `fn` also take the former `semantics` argument.
+
+  `fn` has a `timing` parameter and may have a `domain` parameter. A call
+  passing `semantics=s`, or a `Semantics` member where `timing` goes
+  positionally, reaches `fn` with `timing` translated from `s` and, if `fn` has
+  a `domain` parameter, `domain=Domain.KAHN`. `semantics=None` (the former
+  default of `Graph`, `GraphBuilder` and `psyre_equations`) reaches `fn` as
+  `timing=None`, an unspecified timing, as it did before.
+
+  Args:
+    fn: Function or method taking `timing` (and optionally `domain`).
+
+  Returns:
+    A wrapper of `fn` that raises `TypeError` when `semantics` is not a
+    `Semantics` member, or is passed together with `timing` or `domain`.
+  """
+  params = inspect.signature(fn).parameters
+  timing_index = list(params).index('timing')
+  timing_positional = (
+      params['timing'].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+  )
+  has_domain = 'domain' in params
+
+  @functools.wraps(fn)
+  def wrapper(*args: Any, **kwargs: Any) -> Any:
+    in_slot = timing_positional and len(args) > timing_index
+    if in_slot and isinstance(args[timing_index], Semantics):
+      semantics = args[timing_index]
+      clash = 'semantics' in kwargs or 'timing' in kwargs
+    elif 'semantics' in kwargs:
+      semantics = kwargs.pop('semantics')
+      clash = in_slot or 'timing' in kwargs
+    else:
+      return fn(*args, **kwargs)
+    if clash or 'domain' in kwargs:
+      raise TypeError(
+          f'{fn.__qualname__}() takes either semantics= or timing=/domain=, '
+          'not both.'
+      )
+    if semantics is None:
+      kwargs['timing'] = None
+      return fn(*args, **kwargs)
+    timing = timing_of(semantics, f'{fn.__qualname__}(semantics=...)')
+    if in_slot:
+      args = (*args[:timing_index], timing, *args[timing_index + 1 :])
+    else:
+      kwargs['timing'] = timing
+    if has_domain:
+      kwargs['domain'] = Domain.KAHN
+    return fn(*args, **kwargs)
+
+  return wrapper
+
+
+# End of the `Semantics` compatibility block.
 
 
 BOOL_PRODUCER_OPS = frozenset({
@@ -681,12 +875,12 @@ def unwrap_inst_func(fn: Callable[..., Any]) -> Callable[..., Any]:
   prim_name = getattr(fn, '_psyre_primitive_name', None)
   if prim_name is not None:
     builder = active_builder.get()
-    sem = (
-        builder.semantics
-        if builder is not None and builder.semantics is not None
-        else Semantics.SYNC
+    timing = (
+        builder.timing
+        if builder is not None and builder.timing is not None
+        else Timing.SYNC
     )
-    prim = primitives_registry.get(sem, {}).get(prim_name)
+    prim = primitives_registry.get(timing, {}).get(prim_name)
     if prim is not None:
       inst = getattr(prim, '_psyre_inst_func', None)
       if inst is not None:
@@ -1088,7 +1282,7 @@ def require_open_arm_context(expected_kind: str, caller: str) -> BlockContext:
 reset = push_reset
 
 PrepareFn = Callable[..., tuple[tuple[Any, ...], dict[str, Any]]]
-primitives_registry: dict[Semantics, dict[str, Any]] = {}
+primitives_registry: dict[Timing, dict[str, Any]] = {}
 
 
 def is_pure_step_func(step_func: Callable[..., Any]) -> bool:
@@ -1156,15 +1350,16 @@ def is_builtin_primitive_step(
   )
 
 
-def register_primitives(semantics: Semantics, module: Any) -> None:
-  """Registers a primitives module for the given semantics."""
+@accepts_semantics
+def register_primitives(timing: Timing, module: Any) -> None:
+  """Registers a primitives module for the given timing."""
   exported = getattr(module, '__all__', None)
   if exported is not None:
-    primitives_registry[semantics] = {
+    primitives_registry[timing] = {
         k: getattr(module, k) for k in exported if hasattr(module, k)
     }
   else:
-    primitives_registry[semantics] = vars(module)
+    primitives_registry[timing] = vars(module)
 
 
 def is_building() -> bool:
@@ -1176,11 +1371,11 @@ def require_sync_semantics(construct: str = '') -> None:
   """Raises RuntimeError unless the active GraphBuilder/Scheduler uses SYNC."""
   builder = active_builder.get()
   if builder is not None:
-    sem = builder.semantics
+    timing = builder.timing
   else:
     sched = active_scheduler.get()
-    sem = Semantics.SYNC if sched is None else sched.semantics
-  if sem != Semantics.SYNC:
+    timing = Timing.SYNC if sched is None else sched.timing
+  if timing is not Timing.SYNC:
     subject = construct or 'Operation'
     raise RuntimeError(f'{subject} is only supported under SYNC semantics.')
 
@@ -1757,11 +1952,11 @@ def make_primitive(
   """Creates a Stage-1 primitive dispatcher for `name`."""
 
   def dispatch(*args, **kwargs) -> Any:
-    sem = require_builder().semantics or Semantics.SYNC
-    prim = primitives_registry.get(sem, {}).get(name)
+    timing = require_builder().timing or Timing.SYNC
+    prim = primitives_registry.get(timing, {}).get(name)
     if prim is None:
       raise RuntimeError(
-          f'{name} is not supported under {sem.name} semantics.'
+          f'{name} is not supported under Timing.{timing.name}.'
       )
     return prim(*args, **kwargs)
 

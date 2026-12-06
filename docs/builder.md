@@ -53,10 +53,11 @@ Its two primary responsibilities are:
 
 `lower_resets` validates that `graph` is finalized and matches `clocks.graph`
 (`TypeError`/`ValueError`). If no lowering is required (or
-`graph.is_resets_lowered_for(semantics)` is already `True`), it marks the graph
-lowered and returns `graph` unchanged. Otherwise, it shallow-clones via
-`graph.clone_unfinalized()` (preserving dynamic `Stream` identities) and applies
-four composable lowerings:
+`graph.is_resets_lowered_for(timing)` is already `True`, with
+`timing = graph.timing or Timing.SYNC`), it marks the graph lowered and returns
+`graph` unchanged. Otherwise, it shallow-clones via `graph.clone_unfinalized()`
+(preserving dynamic `Stream` identities and the graph's `timing` and `domain`)
+and applies four composable lowerings:
 
 1. **Polymorphic static input lowering**:
    - Under both `SYNC` and `KAHN`: lowers port `0` of subclocked `merge`,
@@ -120,14 +121,24 @@ class GraphBuilder:
 
     def __init__(
         self,
-        semantics: Semantics | None = None,
+        timing: Timing | None = None,
         *,
+        domain: Domain = Domain.KAHN,
         graph: Graph | None = None,
     ) -> None
 ```
 
+- Construction: Builds a new `Graph(timing=timing, domain=domain)`, or extends
+  `graph`, whose own `timing` and `domain` then apply (the two arguments are
+  ignored). Raises `TypeError` unless `timing` is a `Timing` or `None` and
+  `domain` a `Domain`, and `NotImplementedError` when the graph's domain is
+  [not implemented](common.md#execution-settings-timing--domain)
+  (`Domain.SCOTT`). Also accepts the former `semantics=`, by keyword or
+  positionally.
 - Classmethods: `current() -> GraphBuilder | None`, `is_building() -> bool`.
-- Properties: `graph -> Graph`, `semantics -> Semantics | None`.
+- Properties (read-only): `graph -> Graph`, `timing -> Timing | None`,
+  `domain -> Domain` (both read from `graph`), and
+  `semantics -> Semantics | None` (former spelling of `timing`).
 - Methods:
   - `next_fsm_id() -> int`: Allocates sequential IDs for anonymous `automaton()`
     prefixes (`fsm_0`, `fsm_1`, …).
@@ -155,7 +166,8 @@ class GraphBuilder:
 def build_graph(
     main_func: Callable[..., Any],
     *args: Any,
-    semantics: Semantics = Semantics.SYNC,
+    timing: Timing = Timing.SYNC,
+    domain: Domain = Domain.KAHN,
     optimize: bool = True,
     extra_roots: Iterable[Any] | None = None,
     **kwargs: Any,
@@ -163,7 +175,12 @@ def build_graph(
 ```
 
 Executes Stage 1 to construct, finalize, and optionally optimize a `Graph` from
-`main_func(*args, **kwargs)`. Defaults to `Semantics.SYNC` and `optimize=True`.
+`main_func(*args, **kwargs)`. Defaults to `Timing.SYNC`, `Domain.KAHN`, and
+`optimize=True` (`timing=None` leaves the graph's timing unspecified; the
+former `semantics=` is still accepted). `timing` and `domain` are type-checked
+(`TypeError`) and never forwarded to `main_func`, so a program parameter named
+`timing` or `domain` cannot be passed through `**kwargs`. `Domain.SCOTT` raises
+`NotImplementedError`.
 
 ### `lower_resets`
 
