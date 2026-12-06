@@ -40,7 +40,7 @@ from psyre.clock import (
 from psyre.common import (
     Absent,
     Bottom,
-    Semantics,
+    Timing,
     buffer,
     counter,
     current,
@@ -96,7 +96,7 @@ class ClockTest(absltest.TestCase):
     test_utils.assert_no_sentinels(self, trace)
 
   def _assert_sync_kahn_elision(self, sync_tr, kahn_tr):
-    """Asserts SYNC and KAHN agree after Absent/Bottom elision."""
+    """Asserts SYNC and ASYNC agree after Absent/Bottom elision."""
     test_utils.assert_absent_bottom_elision(self, sync_tr, kahn_tr)
 
   def _assert_lower_resets_idempotent(self, g, clocks=None):
@@ -233,8 +233,8 @@ class ClockTest(absltest.TestCase):
           mode_m.out,
       )
 
-    for sem in (Semantics.KAHN, Semantics.SYNC):
-      graph = build_graph(well_clocked, semantics=sem)
+    for sem in (Timing.ASYNC, Timing.SYNC):
+      graph = build_graph(well_clocked, timing=sem)
       check_causality(graph)
       clocks = check_clocks(graph)
       self.assertIs(clocks.graph, graph)
@@ -437,23 +437,23 @@ class ClockTest(absltest.TestCase):
     )
     for prog in bad_programs:
       with self.subTest(program=prog.__name__):
-        sync_g = build_graph(prog, semantics=Semantics.SYNC)
+        sync_g = build_graph(prog, timing=Timing.SYNC)
         with self.assertRaisesRegex(ClockError, 'Clock error'):
           check_clocks(sync_g)
         with self.assertRaisesRegex(ClockError, 'Clock error'):
-          Scheduler.run(prog, horizon=4, semantics=Semantics.KAHN)
+          Scheduler.run(prog, horizon=4, timing=Timing.ASYNC)
 
     # Supersampled outer reset around match or outside match/when is valid in
-    # both SYNC and KAHN when clock analysis is provided, and fails explicitly
-    # in KAHN when clock analysis is omitted.
+    # both SYNC and ASYNC when clock analysis is provided, and fails explicitly
+    # in ASYNC when clock analysis is omitted.
     self.assertEqual(
         Scheduler.run(
-            cross_activity_reset, horizon=4, semantics=Semantics.SYNC
+            cross_activity_reset, horizon=4, timing=Timing.SYNC
         ),
         [0, 0, 0, 0],
     )
     kahn_g = build_graph(
-        cross_activity_reset, semantics=Semantics.KAHN
+        cross_activity_reset, timing=Timing.ASYNC
     )
     kahn_clocks = check_clocks(kahn_g)
     self.assertEqual(
@@ -466,20 +466,20 @@ class ClockTest(absltest.TestCase):
       Scheduler.run(
           cross_activity_reset,
           horizon=4,
-          semantics=Semantics.KAHN,
+          timing=Timing.ASYNC,
           clock_calculus=False,
       )
 
     # Resetting a subclock stateful node outside `when` or `match`:
     self.assertEqual(
         Scheduler.run(
-            coarse_reset_without_match, horizon=4, semantics=Semantics.SYNC
+            coarse_reset_without_match, horizon=4, timing=Timing.SYNC
         ),
         ([0, Absent, 0, Absent], [1, Absent, 3, Absent]),
     )
     self.assertEqual(
         Scheduler.run(
-            coarse_reset_without_match, horizon=4, semantics=Semantics.KAHN
+            coarse_reset_without_match, horizon=4, timing=Timing.ASYNC
         ),
         ([0, 0], [1, 3]),
     )
@@ -487,7 +487,7 @@ class ClockTest(absltest.TestCase):
     # resets all match their consumer node clocks (idempotent) without mutating
     # the original graph:
     coarse_g = build_graph(
-        coarse_reset_without_match, semantics=Semantics.KAHN
+        coarse_reset_without_match, timing=Timing.ASYNC
     )
     orig_len = len(coarse_g.nodes)
     coarse_clocks = check_clocks(coarse_g)
@@ -503,18 +503,18 @@ class ClockTest(absltest.TestCase):
         ),
         ([0, 0], [1, 3]),
     )
-    with self.assertRaisesRegex(ValueError, 'mandatory under Semantics.SYNC'):
+    with self.assertRaisesRegex(ValueError, 'mandatory under Timing.SYNC'):
       Scheduler.run(
           coarse_reset_without_match,
           horizon=4,
-          semantics=Semantics.SYNC,
+          timing=Timing.SYNC,
           clock_calculus=False,
       )
     with self.assertRaisesRegex(ClockError, 'requires clock analysis'):
       Scheduler.run(
           coarse_reset_without_match,
           horizon=4,
-          semantics=Semantics.KAHN,
+          timing=Timing.ASYNC,
           clock_calculus=False,
       )
 
@@ -549,9 +549,9 @@ class ClockTest(absltest.TestCase):
       holders['fsm_out'] = fsm.out
       return fsm.out
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
-      with self.subTest(semantics=sem):
-        graph = build_graph(well_clocked_automaton, semantics=sem)
+    for sem in (Timing.SYNC, Timing.ASYNC):
+      with self.subTest(timing=sem):
+        graph = build_graph(well_clocked_automaton, timing=sem)
         check_causality(graph)
         clocks = check_clocks(graph)
         self.assertEqual(clocks.stream_clock(holders['fsm_out']), BASE_CLOCK)
@@ -587,7 +587,7 @@ class ClockTest(absltest.TestCase):
       return fsm.out
 
     sub_out_g = build_graph(
-        subclock_state_output, semantics=Semantics.SYNC
+        subclock_state_output, timing=Timing.SYNC
     )
     with self.assertRaisesRegex(ClockError, 'merge arm 0'):
       check_clocks(sub_out_g)
@@ -603,7 +603,7 @@ class ClockTest(absltest.TestCase):
       return fsm.out
 
     until_g = build_graph(
-        subclock_until_guard, semantics=Semantics.SYNC
+        subclock_until_guard, timing=Timing.SYNC
     )
     with self.assertRaisesRegex(ClockError, 'merge arm 0'):
       check_clocks(until_g)
@@ -618,7 +618,7 @@ class ClockTest(absltest.TestCase):
       return fsm.out
 
     unless_g = build_graph(
-        subclock_unless_guard, semantics=Semantics.SYNC
+        subclock_unless_guard, timing=Timing.SYNC
     )
     with self.assertRaisesRegex(
         ClockError, 'outside a matching activation scope'
@@ -636,7 +636,7 @@ class ClockTest(absltest.TestCase):
       return fsm.out
 
     sub_rst_g = build_graph(
-        subclock_state_reset, semantics=Semantics.SYNC
+        subclock_state_reset, timing=Timing.SYNC
     )
     with self.assertRaisesRegex(ClockError, 'incompatible input clocks'):
       check_clocks(sub_rst_g)
@@ -653,7 +653,7 @@ class ClockTest(absltest.TestCase):
       return fsm.out
 
     sub_rst_dyn_g = build_graph(
-        subclock_state_reset_dyn_input, semantics=Semantics.SYNC
+        subclock_state_reset_dyn_input, timing=Timing.SYNC
     )
     with self.assertRaisesRegex(
         ClockError, 'incompatible with reset scope clock'
@@ -679,9 +679,9 @@ class ClockTest(absltest.TestCase):
           outer.out = -1
       return outer.out
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
-      with self.subTest(hierarchical_semantics=sem):
-        hier_g = build_graph(hierarchical_modular_reset, semantics=sem)
+    for sem in (Timing.SYNC, Timing.ASYNC):
+      with self.subTest(hierarchical_timing=sem):
+        hier_g = build_graph(hierarchical_modular_reset, timing=sem)
         check_causality(hier_g)
         hier_clocks = check_clocks(hier_g)
         self.assertEqual(hier_clocks.stream_clock(hier_g.output), BASE_CLOCK)
@@ -689,7 +689,7 @@ class ClockTest(absltest.TestCase):
             Scheduler.run_graph(hier_g, horizon=4, clocks=hier_clocks),
             [1, 10, -1, 1],
         )
-        if sem == Semantics.SYNC:
+        if sem == Timing.SYNC:
           self.assertEqual(
               Scheduler.run_graph(hier_g, horizon=4),
               [1, 10, -1, 1],
@@ -749,7 +749,7 @@ class ClockTest(absltest.TestCase):
     sub_names = ('fby_held', 'pre_out', 'scan_out', 'psum_out')
     graph = build_graph(
         supersampled_program,
-        semantics=Semantics.SYNC,
+        timing=Timing.SYNC,
         extra_roots=sub_names,
     )
     check_causality(graph)
@@ -819,13 +819,13 @@ class ClockTest(absltest.TestCase):
 
     # Check static clock typing of supersampling `buffer(..., tick_0, True)` to
     # `BASE_CLOCK` and confirm executing the unmatched `push_p=True` raises
-    # `BufferError` (underflow) in both SYNC and KAHN.
+    # `BufferError` (underflow) in both SYNC and ASYNC.
     def kahn_buffered():
       t0 = (counter(name='k_cnt') % 3) == 0
       t1 = (counter(name='k_cnt_out') % 3) == 1
       return buffer(Stream([10, 20], name='slow_in'), t0, t1, size=2)
 
-    kahn_g = build_graph(kahn_buffered, semantics=Semantics.KAHN)
+    kahn_g = build_graph(kahn_buffered, timing=Timing.ASYNC)
     kahn_tr = Scheduler.run_graph(kahn_g, horizon=6)
     self.assertFalse(Scheduler.deadlocked)
     self.assertEqual(kahn_tr, [10, 20])
@@ -834,8 +834,8 @@ class ClockTest(absltest.TestCase):
       t0 = (counter(name='u_cnt') % 3) == 0
       return buffer(Stream([10, 20], name='slow_in'), t0, True, size=2)
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
-      ug = build_graph(unmatched_supersample, semantics=sem)
+    for sem in (Timing.SYNC, Timing.ASYNC):
+      ug = build_graph(unmatched_supersample, timing=sem)
       u_clks = check_clocks(ug)
       self.assertEqual(u_clks.stream_clock(ug.output), BASE_CLOCK)
       with self.assertRaises(ExceptionGroup) as eg:
@@ -865,7 +865,7 @@ class ClockTest(absltest.TestCase):
       )
       return w_pos, w_neg, sw, id_sw, unif_sw
 
-    g = build_graph(prog, semantics=Semantics.SYNC)
+    g = build_graph(prog, timing=Timing.SYNC)
     clocks = check_clocks(g)
     self.assertEqual(
         str(clocks.stream_clock(holders['w_pos'])), ". on (sel in {'A', 'B'})"
@@ -890,7 +890,7 @@ class ClockTest(absltest.TestCase):
       x = counter(start=1, name='x')
       return switch(c, when(c, x), x)
 
-    bad_g = build_graph(bad_switch, semantics=Semantics.SYNC)
+    bad_g = build_graph(bad_switch, timing=Timing.SYNC)
     with self.assertRaisesRegex(ClockError, 'incompatible input clocks'):
       check_clocks(bad_g)
 
@@ -915,7 +915,7 @@ class ClockTest(absltest.TestCase):
           m.out = -1
       return m.out
 
-    g = build_graph(prog, semantics=Semantics.SYNC)
+    g = build_graph(prog, timing=Timing.SYNC)
     clocks = check_clocks(g)
     self.assertEqual(
         str(clocks.stream_clock(holders['acc'])), '. on arm_c on sub_c'
@@ -945,7 +945,7 @@ class ClockTest(absltest.TestCase):
             custom_seq(),
         )
 
-    g = build_graph(prog, semantics=Semantics.SYNC)
+    g = build_graph(prog, timing=Timing.SYNC)
     clocks = check_clocks(g)
     for out in g.output:
       self.assertEqual(str(clocks.stream_clock(out)), '. on c')
@@ -957,7 +957,7 @@ class ClockTest(absltest.TestCase):
         [100, Absent, 101, 100, Absent, 101],
     )
     self.assertEqual(Scheduler.run_graph(g, horizon=6, clocks=clocks), expected)
-    kahn_out = Scheduler.run(prog, horizon=6, semantics=Semantics.KAHN)
+    kahn_out = Scheduler.run(prog, horizon=6, timing=Timing.ASYNC)
     self.assertEqual(
         kahn_out, tuple(present_values(trace) for trace in expected)
     )
@@ -999,8 +999,8 @@ class ClockTest(absltest.TestCase):
           outer.out = 0
       return m_pre.out, m_cur.out, f_sub, outer.out
 
-    sync_res = Scheduler.run(prog, horizon=6, semantics=Semantics.SYNC)
-    kahn_res = Scheduler.run(prog, horizon=6, semantics=Semantics.KAHN)
+    sync_res = Scheduler.run(prog, horizon=6, timing=Timing.SYNC)
+    kahn_res = Scheduler.run(prog, horizon=6, timing=Timing.ASYNC)
     self.assertEqual(sync_res[0], [10, -1, 10, 11, 12, 13])
     self.assertEqual(sync_res[1], [1, 0, 1, 1, 1, 1])
     self.assertEqual(sync_res[2], [99, Absent, 99, 3, 4, 5])
@@ -1040,18 +1040,18 @@ class ClockTest(absltest.TestCase):
         f_tag_true = fby(0, when(mixed, x, values=[True]))
       return f_mod, f_int, f_wn_pre, f_flag, f_tag_true
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
-      g = build_graph(truthy_selectors, semantics=sem)
+    for sem in (Timing.SYNC, Timing.ASYNC):
+      g = build_graph(truthy_selectors, timing=sem)
       clks = check_clocks(g)
       lowered = lower_resets(g, clks)
       check_causality(lowered)
       l_clks = check_clocks(lowered)
       self.assertIs(lower_resets(lowered, l_clks), lowered)
     sync_t = Scheduler.run(
-        truthy_selectors, horizon=6, semantics=Semantics.SYNC
+        truthy_selectors, horizon=6, timing=Timing.SYNC
     )
     kahn_t = Scheduler.run(
-        truthy_selectors, horizon=6, semantics=Semantics.KAHN
+        truthy_selectors, horizon=6, timing=Timing.ASYNC
     )
     # mod_sel=[0,1,0,1,0,1], reset at t=1 (active!): ticks 1,3,5 -> [0, 20, 40]
     self.assertEqual(kahn_t[0], [0, 20, 40])
@@ -1075,7 +1075,7 @@ class ClockTest(absltest.TestCase):
 
     with self.assertRaisesRegex(ClockError, 'incompatible input clocks'):
       check_clocks(
-          build_graph(truthy_vs_tag_conflict, semantics=Semantics.SYNC)
+          build_graph(truthy_vs_tag_conflict, timing=Timing.SYNC)
       )
 
     # 2. Empty boolean subclocks: values=[] and unreachable default() after
@@ -1095,15 +1095,15 @@ class ClockTest(absltest.TestCase):
             m.out = counter(start=99)
       return w_empty, m.out
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
+    for sem in (Timing.SYNC, Timing.ASYNC):
       for opt in (False, True):
-        g = build_graph(empty_bool_subclocks, semantics=sem, optimize=opt)
+        g = build_graph(empty_bool_subclocks, timing=sem, optimize=opt)
         clks = check_clocks(g)
         lowered = lower_resets(g, clks)
         check_causality(lowered)
         l_clks = check_clocks(lowered)
         res = Scheduler.run_graph(lowered, horizon=4, clocks=l_clks)
-        if sem == Semantics.SYNC:
+        if sem == Timing.SYNC:
           self.assertEqual(res[0], [Absent, Absent, Absent, Absent])
         else:
           self.assertEqual(res[0], [])
@@ -1130,10 +1130,10 @@ class ClockTest(absltest.TestCase):
       return m1.out, m2.out
 
     sync_m1, sync_m2 = Scheduler.run(
-        bool_int_tag_mix, horizon=6, semantics=Semantics.SYNC
+        bool_int_tag_mix, horizon=6, timing=Timing.SYNC
     )
     kahn_m1, kahn_m2 = Scheduler.run(
-        bool_int_tag_mix, horizon=6, semantics=Semantics.KAHN
+        bool_int_tag_mix, horizon=6, timing=Timing.ASYNC
     )
     # m1: t=0(0)->10, t=1(False,r=True)->10, t=2(0)->11, t=3(False)->12
     self.assertEqual(sync_m1, [10, 10, 11, 12, -1, -1])
@@ -1165,9 +1165,9 @@ class ClockTest(absltest.TestCase):
             m.out = 0
       return m.out
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
+    for sem in (Timing.SYNC, Timing.ASYNC):
       for opt in (False, True):
-        g = build_graph(nested_const_selector, semantics=sem, optimize=opt)
+        g = build_graph(nested_const_selector, timing=sem, optimize=opt)
         lowered, l_clks = self._assert_lower_resets_idempotent(g)
         out = Scheduler.run_graph(lowered, horizon=4, clocks=l_clks)
         self.assertFalse(Scheduler.deadlocked)
@@ -1197,7 +1197,7 @@ class ClockTest(absltest.TestCase):
             m1.out = -1
       return m1.out
 
-    g = build_graph(nested_never_active, semantics=Semantics.KAHN)
+    g = build_graph(nested_never_active, timing=Timing.ASYNC)
     clks = check_clocks(g)
     self.assertEqual(
         Scheduler.run_graph(g, horizon=4, clocks=clks), [-1, -1, -1, -1]
@@ -1251,30 +1251,30 @@ class ClockTest(absltest.TestCase):
         delayed = fby(0, w)
       return delayed + w
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
-      with self.subTest(case='merge_delayed', semantics=sem):
+    for sem in (Timing.SYNC, Timing.ASYNC):
+      with self.subTest(case='merge_delayed', timing=sem):
         p_out, f_out = Scheduler.run(
-            merge_delayed_arms, horizon=5, semantics=sem
+            merge_delayed_arms, horizon=5, timing=sem
         )
         self.assertEqual(p_out, [None, 20, 10, 40, 30])
         self.assertEqual(f_out, [0, 20, 10, 40, 30])
-      with self.subTest(case='buffer_of_pre', semantics=sem):
-        g_buf = build_graph(buffer_of_pre, semantics=sem)
+      with self.subTest(case='buffer_of_pre', timing=sem):
+        g_buf = build_graph(buffer_of_pre, timing=sem)
         check_clocks(g_buf)
-      with self.subTest(case='multi_hop', semantics=sem):
+      with self.subTest(case='multi_hop', timing=sem):
         ra, rb, rc, rd = Scheduler.run(
-            multi_hop_forward_fby, horizon=6, semantics=sem
+            multi_hop_forward_fby, horizon=6, timing=sem
         )
-        if sem == Semantics.KAHN:
+        if sem == Timing.ASYNC:
           for tr in (ra, rb, rc, rd):
             self._assert_no_sentinels(tr)
         self.assertEqual(present_values(rc), [0, 1, 3])
         self.assertEqual(present_values(rb), [0, 0, 1])
         self.assertEqual(present_values(ra), [0, 0, 0])
         self.assertEqual(present_values(rd), [0, 1, 2])
-      with self.subTest(case='delayed_plus', semantics=sem):
-        dp = Scheduler.run(delayed_plus_same_subclock, horizon=4, semantics=sem)
-        if sem == Semantics.KAHN:
+      with self.subTest(case='delayed_plus', timing=sem):
+        dp = Scheduler.run(delayed_plus_same_subclock, horizon=4, timing=sem)
+        if sem == Timing.ASYNC:
           self._assert_no_sentinels(dp)
         self.assertEqual(present_values(dp), [1, 4])
 
@@ -1533,15 +1533,15 @@ class ClockTest(absltest.TestCase):
           when(t2, x, values='B') + when(t2, y, values='B'),
       )
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
-      with self.subTest(case='const_matches', semantics=sem):
-        g_const = build_graph(two_const_matches, semantics=sem, optimize=True)
+    for sem in (Timing.SYNC, Timing.ASYNC):
+      with self.subTest(case='const_matches', timing=sem):
+        g_const = build_graph(two_const_matches, timing=sem, optimize=True)
         # Constant tagged match('A') collapses `when` and `merge` completely.
         self.assertEmpty(
             [n for n in g_const.nodes if n.op in {'when', 'merge'}]
         )
         o1, o2 = Scheduler.run(
-            two_const_matches, horizon=3, semantics=sem, optimize=True
+            two_const_matches, horizon=3, timing=sem, optimize=True
         )
         self.assertEqual(o1, [1, 2, 3])
         self.assertEqual(o2, [2, 3, 4])
@@ -1593,7 +1593,7 @@ class ClockTest(absltest.TestCase):
       # instantiates it independently at each clock.
       return m, m_shared, b, t_arm + 1
 
-    s_g = build_graph(merge_and_buffer_prog, semantics=Semantics.SYNC)
+    s_g = build_graph(merge_and_buffer_prog, timing=Timing.SYNC)
     s_clks = check_clocks(s_g)
     named_s_map = s_g.resolve_named_streams(('c', 't_arm', 'f_arm', 'buf_in'))
     for nm in ('c', 't_arm', 'f_arm', 'buf_in'):
@@ -1612,7 +1612,7 @@ class ClockTest(absltest.TestCase):
         s_g, horizon=7, clocks=s_clks
     )
     km, km_shared, kb, kt_plus = Scheduler.run(
-        merge_and_buffer_prog, horizon=7, semantics=Semantics.KAHN
+        merge_and_buffer_prog, horizon=7, timing=Timing.ASYNC
     )
     self.assertEqual(sm, [10, 100, 20, 200, 30, 300, 20])
     self.assertEqual(km, sm)
@@ -1643,10 +1643,10 @@ class ClockTest(absltest.TestCase):
       return w + s_rhs, s_lhs + w, wn + s_rhs
 
     sr, sl, swn = Scheduler.run(
-        subclock_add, horizon=5, semantics=Semantics.SYNC
+        subclock_add, horizon=5, timing=Timing.SYNC
     )
     kr, kl, kwn = Scheduler.run(
-        subclock_add, horizon=5, semantics=Semantics.KAHN
+        subclock_add, horizon=5, timing=Timing.ASYNC
     )
     self.assertEqual(sr, [11, Absent, 23, Absent, 35])
     self.assertEqual(sl, [101, Absent, 203, Absent, 305])
@@ -1663,7 +1663,7 @@ class ClockTest(absltest.TestCase):
       return when(c, counter(0)) + shared, whennot(c, counter(0)) + shared
 
     with self.assertRaisesRegex(ClockError, 'incompatible input clocks'):
-      check_clocks(build_graph(shared_dyn_conflict, semantics=Semantics.SYNC))
+      check_clocks(build_graph(shared_dyn_conflict, timing=Timing.SYNC))
 
     # 3. Nested match() reusing static selectors, data, and intermediate reset,
     #    contrasting pre-built polymorphic static `shared_s` vs anchored wire.
@@ -1702,13 +1702,13 @@ class ClockTest(absltest.TestCase):
         sv, sc, sd, sp = Scheduler.run(
             nested_match_scopes,
             horizon=6,
-            semantics=Semantics.SYNC,
+            timing=Timing.SYNC,
             optimize=opt,
         )
         kv, kc, kd, kp = Scheduler.run(
             nested_match_scopes,
             horizon=6,
-            semantics=Semantics.KAHN,
+            timing=Timing.ASYNC,
             optimize=opt,
         )
         # `leaf = Stream([10, 20])` was constructed inside `with reset(r_mid):`,
@@ -1741,8 +1741,8 @@ class ClockTest(absltest.TestCase):
           m1.out = 0
       return m1.out
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
-      g_same = build_graph(nested_same_static_selector, semantics=sem)
+    for sem in (Timing.SYNC, Timing.ASYNC):
+      g_same = build_graph(nested_same_static_selector, timing=sem)
       c_same = check_clocks(g_same)
       self._assert_lower_resets_idempotent(g_same, c_same)
       # Outer c active ticks: t=0, 2, 4, 5 -> inner c sees [T, F, T, F].
@@ -1761,12 +1761,12 @@ class ClockTest(absltest.TestCase):
         r_t = fby(99, when(c, [1, 0, 2, 0, 3]))
       return r_f, r_t
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
-      g_cr = build_graph(const_reset_subclock, semantics=sem)
+    for sem in (Timing.SYNC, Timing.ASYNC):
+      g_cr = build_graph(const_reset_subclock, timing=sem)
       cl_cr = check_clocks(g_cr)
       self._assert_lower_resets_idempotent(g_cr, cl_cr)
       rf, rt = Scheduler.run_graph(g_cr, horizon=5, clocks=cl_cr)
-      if sem == Semantics.SYNC:
+      if sem == Timing.SYNC:
         self.assertEqual(rf, [0, Absent, 1, Absent, 2])
         self.assertEqual(rt, [99, Absent, 99, Absent, 99])
       else:
@@ -1789,7 +1789,7 @@ class ClockTest(absltest.TestCase):
 
       return prog
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
+    for sem in (Timing.SYNC, Timing.ASYNC):
       for reset_on_exit, expected in (
           (True, [10, 20, 100, 200, 10, 20]),
           (False, [10, 20, 100, 200, 30, 30]),
@@ -1798,13 +1798,13 @@ class ClockTest(absltest.TestCase):
             Scheduler.run(
                 make_automaton_statics(reset_on_exit),
                 horizon=6,
-                semantics=sem,
+                timing=sem,
             ),
             expected,
         )
 
     # 7. Never-active arm expression over static stream emits `Absent` in SYNC
-    #    and `[]` in KAHN (both 1-periodic and multi-element `Stream`).
+    #    and `[]` in ASYNC (both 1-periodic and multi-element `Stream`).
     def dead_arm_static():
       with match(Stream(False)) as m:
         with case(True):
@@ -1821,7 +1821,7 @@ class ClockTest(absltest.TestCase):
       res_dead = Scheduler.run(
           dead_arm_static,
           horizon=3,
-          semantics=Semantics.SYNC,
+          timing=Timing.SYNC,
           streams=('dead_expr', 'const_expr'),
           optimize=opt,
       )
@@ -1830,7 +1830,7 @@ class ClockTest(absltest.TestCase):
       res_dead_k = Scheduler.run(
           dead_arm_static,
           horizon=3,
-          semantics=Semantics.KAHN,
+          timing=Timing.ASYNC,
           streams=('dead_expr', 'const_expr'),
           optimize=opt,
       )
@@ -1844,7 +1844,7 @@ class ClockTest(absltest.TestCase):
 
     # 8b. Subclocked all-static stateless ops, static-selector `when`/`whennot`/
     #     `merge`, and `post(when(...))` are finite-horizon bounded in BOTH SYNC
-    #     and KAHN, including `Bottom`-padded tails and `lower_resets`
+    #     and ASYNC, including `Bottom`-padded tails and `lower_resets`
     #     idempotency.
     def subclock_all_static_bounds():
       c = Stream([True, False, True, False], name='c_sub')
@@ -1867,10 +1867,10 @@ class ClockTest(absltest.TestCase):
 
     bound_names = ('s_add', 's_ite', 's_w', 's_wn', 's_pw', 's_px', 's_ms')
     for opt in (False, True):
-      for sem in (Semantics.SYNC, Semantics.KAHN):
+      for sem in (Timing.SYNC, Timing.ASYNC):
         bg = build_graph(
             subclock_all_static_bounds,
-            semantics=sem,
+            timing=sem,
             optimize=opt,
             extra_roots=bound_names,
         )
@@ -1881,7 +1881,7 @@ class ClockTest(absltest.TestCase):
       bs = Scheduler.run(
           subclock_all_static_bounds,
           horizon=4,
-          semantics=Semantics.SYNC,
+          timing=Timing.SYNC,
           streams=bound_names,
           optimize=opt,
       )
@@ -1889,7 +1889,7 @@ class ClockTest(absltest.TestCase):
       bk = Scheduler.run(
           subclock_all_static_bounds,
           horizon=4,
-          semantics=Semantics.KAHN,
+          timing=Timing.ASYNC,
           streams=bound_names,
           optimize=opt,
       )
@@ -1919,7 +1919,7 @@ class ClockTest(absltest.TestCase):
     r_tr = Scheduler.run(
         random_in_match,
         horizon=4,
-        semantics=Semantics.SYNC,
+        timing=Timing.SYNC,
         streams=('r_val',),
     )['r_val']
     self.assertIsNot(r_tr[0], Absent)
@@ -1928,7 +1928,7 @@ class ClockTest(absltest.TestCase):
     self.assertIs(r_tr[3], Absent)
 
     # 10. Subclocked polymorphic statics in `merge` and `buffer` preserve dense
-    #     static elements under both `SYNC` and `KAHN` clock lowering.
+    #     static elements under both `SYNC` and `ASYNC` clock lowering.
     def poly_merge_buffer():
       c = Stream([True, False, True, False, True])
       return (
@@ -1939,14 +1939,14 @@ class ClockTest(absltest.TestCase):
     um, ub = Scheduler.run(
         poly_merge_buffer,
         horizon=5,
-        semantics=Semantics.SYNC,
+        timing=Timing.SYNC,
     )
     self.assertEqual(um, [10, 100, 20, 200, 30])
     self.assertEqual(ub, [1, Absent, 2, Absent, 3])
     km, kb = Scheduler.run(
         poly_merge_buffer,
         horizon=5,
-        semantics=Semantics.KAHN,
+        timing=Timing.ASYNC,
         clock_calculus=False,
     )
     self.assertEqual(km, [10, 100, 20, 200, 30])
@@ -1990,8 +1990,8 @@ class ClockTest(absltest.TestCase):
       return m.out
 
     for prog in (shared_op_merge, shared_ip_when, shared_false_pred_buffer):
-      sync_g = build_graph(prog, semantics=Semantics.SYNC)
-      kahn_g = build_graph(prog, semantics=Semantics.KAHN)
+      sync_g = build_graph(prog, timing=Timing.SYNC)
+      kahn_g = build_graph(prog, timing=Timing.ASYNC)
       sync_res = Scheduler.run_graph(
           sync_g, horizon=6, clocks=check_clocks(sync_g)
       )
@@ -1999,8 +1999,8 @@ class ClockTest(absltest.TestCase):
           kahn_g, horizon=6, clocks=check_clocks(kahn_g)
       )
       self._assert_sync_kahn_elision(sync_res, kahn_res)
-      for sem, g in ((Semantics.SYNC, sync_g), (Semantics.KAHN, kahn_g)):
-        with self.subTest(prog=prog.__name__, semantics=sem):
+      for sem, g in ((Timing.SYNC, sync_g), (Timing.ASYNC, kahn_g)):
+        with self.subTest(prog=prog.__name__, timing=sem):
           self._assert_lower_resets_idempotent(g)
 
   def test_run_graph_without_clocks_rejects_unlowered_subclocked_statics(self):
@@ -2038,14 +2038,14 @@ class ClockTest(absltest.TestCase):
           fsm.v = 2
       return fsm.v
 
-    with self.assertRaisesRegex(ValueError, 'mandatory under Semantics.SYNC'):
+    with self.assertRaisesRegex(ValueError, 'mandatory under Timing.SYNC'):
       Scheduler.run(
           sub_add_static,
           horizon=4,
-          semantics=Semantics.SYNC,
+          timing=Timing.SYNC,
           clock_calculus=False,
       )
-    sync_sub_g = build_graph(sub_add_static, semantics=Semantics.SYNC)
+    sync_sub_g = build_graph(sub_add_static, timing=Timing.SYNC)
     # Under SYNC, `run_graph(..., clocks=None)` automatically checks and lowers
     # clocks on well-clocked graphs.
     self.assertEqual(
@@ -2058,7 +2058,7 @@ class ClockTest(absltest.TestCase):
         ),
         [11, Absent, 23, Absent],
     )
-    other_g = build_graph(lambda: counter(0), semantics=Semantics.SYNC)
+    other_g = build_graph(lambda: counter(0), timing=Timing.SYNC)
     with self.assertRaisesRegex(ValueError, 'different Graph'):
       Scheduler.run_graph(sync_sub_g, horizon=4, clocks=check_clocks(other_g))
     with self.assertRaisesRegex(ValueError, 'different Graph'):
@@ -2068,35 +2068,35 @@ class ClockTest(absltest.TestCase):
 
     for prog in (match_all_static, automaton_static_until):
       with self.subTest(prog=prog.__name__):
-        sync_g = build_graph(prog, semantics=Semantics.SYNC)
+        sync_g = build_graph(prog, timing=Timing.SYNC)
         with self.assertRaisesRegex(
-            ValueError, 'mandatory under Semantics.SYNC'
+            ValueError, 'mandatory under Timing.SYNC'
         ):
           Scheduler.run(
-              prog, horizon=4, semantics=Semantics.SYNC, clock_calculus=False
+              prog, horizon=4, timing=Timing.SYNC, clock_calculus=False
           )
         self.assertEqual(
             Scheduler.run_graph(sync_g, horizon=4),
-            Scheduler.run(prog, horizon=4, semantics=Semantics.SYNC),
+            Scheduler.run(prog, horizon=4, timing=Timing.SYNC),
         )
-        kahn_g = build_graph(prog, semantics=Semantics.KAHN)
+        kahn_g = build_graph(prog, timing=Timing.ASYNC)
         with self.assertRaisesRegex(ClockError, 'requires clock analysis'):
           Scheduler.run_graph(kahn_g, horizon=4)
         with self.assertRaisesRegex(ClockError, 'requires clock analysis'):
           Scheduler.run(
-              prog, horizon=4, semantics=Semantics.KAHN, clock_calculus=False
+              prog, horizon=4, timing=Timing.ASYNC, clock_calculus=False
           )
 
     # `dead_arm_static` retains its unlowered dead arm when optimize=False
-    # (triggering the KAHN guard), while optimize=True folds it away.
+    # (triggering the ASYNC guard), while optimize=True folds it away.
     raw_dead_sync = build_graph(
-        dead_arm_static, semantics=Semantics.SYNC, optimize=False
+        dead_arm_static, timing=Timing.SYNC, optimize=False
     )
     self.assertEqual(
         Scheduler.run_graph(raw_dead_sync, horizon=4), [0, 0, 0, 0]
     )
     raw_dead_kahn = build_graph(
-        dead_arm_static, semantics=Semantics.KAHN, optimize=False
+        dead_arm_static, timing=Timing.ASYNC, optimize=False
     )
     with self.assertRaisesRegex(ClockError, 'requires clock analysis'):
       Scheduler.run_graph(raw_dead_kahn, horizon=4)
@@ -2104,32 +2104,32 @@ class ClockTest(absltest.TestCase):
       Scheduler.run(
           dead_arm_static,
           horizon=4,
-          semantics=Semantics.KAHN,
+          timing=Timing.ASYNC,
           optimize=False,
           clock_calculus=False,
       )
-    for sem in (Semantics.SYNC, Semantics.KAHN):
-      opt_dead = build_graph(dead_arm_static, semantics=sem, optimize=True)
+    for sem in (Timing.SYNC, Timing.ASYNC):
+      opt_dead = build_graph(dead_arm_static, timing=sem, optimize=True)
       self.assertEmpty(opt_dead.nodes)
       self.assertEqual(
           Scheduler.run_graph(opt_dead, horizon=4), [0, 0, 0, 0]
       )
 
     # Clock-mismatched `nat + odd` is rejected under SYNC (both `run` and
-    # `run_graph`), while unclocked KAHN runs exhibiting FIFO token drift.
+    # `run_graph`), while unclocked ASYNC runs exhibiting FIFO token drift.
     def relaxed_nat_plus_odd():
       nat = counter(0)
       odd = when((nat % 2) == 1, nat)
       return nat + odd
 
-    bad_sync_g = build_graph(relaxed_nat_plus_odd, semantics=Semantics.SYNC)
+    bad_sync_g = build_graph(relaxed_nat_plus_odd, timing=Timing.SYNC)
     with self.assertRaisesRegex(ClockError, 'incompatible input clocks'):
       Scheduler.run_graph(bad_sync_g, horizon=4)
     self.assertEqual(
         Scheduler.run(
             relaxed_nat_plus_odd,
             horizon=4,
-            semantics=Semantics.KAHN,
+            timing=Timing.ASYNC,
             clock_calculus=False,
         ),
         [1, 4],
@@ -2141,13 +2141,13 @@ class ClockTest(absltest.TestCase):
       with reset(Stream.once(1)):
         return fby(0, when(c, Stream([1, 2, 3, 4])))
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
-      raw_g = build_graph(sub_reset_prog, semantics=sem)
+    for sem in (Timing.SYNC, Timing.ASYNC):
+      raw_g = build_graph(sub_reset_prog, timing=sem)
       lowered, _ = self._assert_lower_resets_idempotent(raw_g)
-      expected = [0, Absent, 0, Absent] if sem == Semantics.SYNC else [0, 0]
+      expected = [0, Absent, 0, Absent] if sem == Timing.SYNC else [0, 0]
       self.assertEqual(Scheduler.run_graph(lowered, horizon=4), expected)
 
-    # Base-clock reset next to an unrelated `when()` runs in unclocked KAHN.
+    # Base-clock reset next to an unrelated `when()` runs in unclocked ASYNC.
     def unrelated_when_and_base_reset():
       c = Stream([True, False, True, False])
       with reset(Stream.once(2)):
@@ -2157,7 +2157,7 @@ class ClockTest(absltest.TestCase):
     cnt_tr, w_tr = Scheduler.run(
         unrelated_when_and_base_reset,
         horizon=4,
-        semantics=Semantics.KAHN,
+        timing=Timing.ASYNC,
         clock_calculus=False,
     )
     self.assertEqual(cnt_tr, [1, 2, 1, 2])
@@ -2178,11 +2178,11 @@ class ClockTest(absltest.TestCase):
 
       return prog
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
+    for sem in (Timing.SYNC, Timing.ASYNC):
       for lhs_first in (True, False):
-        with self.subTest(semantics=sem, lhs_first=lhs_first):
-          res = Scheduler.run(make_prog(lhs_first), horizon=5, semantics=sem)
-          expected = [0, Absent, 1, 3, Absent] if sem == Semantics.SYNC else [
+        with self.subTest(timing=sem, lhs_first=lhs_first):
+          res = Scheduler.run(make_prog(lhs_first), horizon=5, timing=sem)
+          expected = [0, Absent, 1, 3, Absent] if sem == Timing.SYNC else [
               0, 1, 3
           ]
           self.assertEqual(res, expected)
@@ -2198,7 +2198,7 @@ class ClockTest(absltest.TestCase):
       return acc
 
     self.assertEqual(
-        Scheduler.run(multihop_lhs, horizon=4, semantics=Semantics.SYNC),
+        Scheduler.run(multihop_lhs, horizon=4, timing=Timing.SYNC),
         [0, Absent, 11, 32],
     )
 
@@ -2211,7 +2211,7 @@ class ClockTest(absltest.TestCase):
       return acc
 
     with self.assertRaisesRegex(ClockError, 'incompatible input clocks'):
-      check_clocks(build_graph(invalid_base_init_fby, semantics=Semantics.SYNC))
+      check_clocks(build_graph(invalid_base_init_fby, timing=Timing.SYNC))
 
   def test_current_prefix_clock_contract_and_counter_tick_clocks(self):
     def valid_subclock_currents():
@@ -2253,7 +2253,7 @@ class ClockTest(absltest.TestCase):
           'inner_cur': m.inner_cur,
       }
 
-    sync_g = build_graph(valid_subclock_currents, semantics=Semantics.SYNC)
+    sync_g = build_graph(valid_subclock_currents, timing=Timing.SYNC)
     clks = check_clocks(sync_g)
     for key, s in sync_g.output.items():
       self.assertEqual(clks.stream_clock(s), BASE_CLOCK, msg=key)
@@ -2286,15 +2286,15 @@ class ClockTest(absltest.TestCase):
         (cur_sub_node.inputs[0], cur_sub_node.inputs[2]),
     )
 
-    # KAHN lowering of subclocked `current` is idempotent and clock-clean.
-    kahn_g = build_graph(valid_subclock_currents, semantics=Semantics.KAHN)
+    # ASYNC lowering of subclocked `current` is idempotent and clock-clean.
+    kahn_g = build_graph(valid_subclock_currents, timing=Timing.ASYNC)
     with self.assertRaisesRegex(ClockError, 'requires clock analysis'):
       Scheduler.run_graph(kahn_g, horizon=6)
     with self.assertRaisesRegex(ClockError, 'requires clock analysis'):
       Scheduler.run(
           valid_subclock_currents,
           horizon=6,
-          semantics=Semantics.KAHN,
+          timing=Timing.ASYNC,
           clock_calculus=False,
       )
     lowered, _ = self._assert_lower_resets_idempotent(kahn_g)
@@ -2343,7 +2343,7 @@ class ClockTest(absltest.TestCase):
         (mismatched_counter_tick_clock, 'stateful node executes on subclock'),
     ):
       with self.subTest(bad=bad_fn.__name__):
-        g = build_graph(bad_fn, semantics=Semantics.SYNC)
+        g = build_graph(bad_fn, timing=Timing.SYNC)
         with self.assertRaisesRegex(ClockError, regex):
           check_clocks(g)
 
@@ -2355,7 +2355,7 @@ class ClockTest(absltest.TestCase):
 
     with self.assertRaisesRegex(ClockError, 'incompatible input clocks'):
       check_clocks(
-          build_graph(counter_tick_vs_start_mismatch, semantics=Semantics.SYNC)
+          build_graph(counter_tick_vs_start_mismatch, timing=Timing.SYNC)
       )
 
   def test_non_const_poly_static_not_unwrapped_across_strict_prefix(self):
@@ -2396,11 +2396,11 @@ class ClockTest(absltest.TestCase):
       return prog
 
     for opt in (False, True):
-      for sem in (Semantics.SYNC, Semantics.KAHN):
+      for sem in (Timing.SYNC, Timing.ASYNC):
         with self.subTest(case='merge_current', opt=opt, sem=sem):
           self.assertEqual(
               Scheduler.run(
-                  merge_current_prog, horizon=6, semantics=sem, optimize=opt
+                  merge_current_prog, horizon=6, timing=sem, optimize=opt
               ),
               [10, 10, -99, 10, 13, 13],
           )
@@ -2409,7 +2409,7 @@ class ClockTest(absltest.TestCase):
               Scheduler.run(
                   nested_reset_prog(False),
                   horizon=6,
-                  semantics=sem,
+                  timing=sem,
                   optimize=opt,
               ),
               [0, -1, 0, 99, -1, 99],
@@ -2419,7 +2419,7 @@ class ClockTest(absltest.TestCase):
               Scheduler.run(
                   nested_reset_prog(True),
                   horizon=6,
-                  semantics=sem,
+                  timing=sem,
                   optimize=opt,
               ),
               [99, -1, 99, 0, -1, 1],
@@ -2445,7 +2445,7 @@ class ClockTest(absltest.TestCase):
         with self.subTest(bad=bad_fn.__name__, opt=opt):
           with self.assertRaisesRegex(ClockError, 'incompatible input clocks'):
             check_clocks(
-                build_graph(bad_fn, semantics=Semantics.SYNC, optimize=opt)
+                build_graph(bad_fn, timing=Timing.SYNC, optimize=opt)
             )
 
     def tautological_tagged_merge():
@@ -2474,7 +2474,7 @@ class ClockTest(absltest.TestCase):
       sub = when(mid == 10, mid)
       return cur
 
-    gk = build_graph(prog, semantics=Semantics.KAHN, optimize=False)
+    gk = build_graph(prog, timing=Timing.ASYNC, optimize=False)
     gl = lower_resets(gk, check_clocks(gk))
     for node in gl.nodes:
       for idx, scope in enumerate(node.arms):
@@ -2488,7 +2488,7 @@ class ClockTest(absltest.TestCase):
       c2 = when(Stream(True), Stream([False, True]))
       return when(c1, counter(0)) + when(c2, counter(1))
 
-    g = build_graph(plain_mismatch, semantics=Semantics.SYNC, optimize=False)
+    g = build_graph(plain_mismatch, timing=Timing.SYNC, optimize=False)
     with self.assertRaises(ClockError) as ctx:
       check_clocks(g)
     self.assertNotIn('enclosing activity clock', str(ctx.exception))
@@ -2552,14 +2552,14 @@ class ClockTest(absltest.TestCase):
       return merge(Stream([True, False, False, True]), inner, 0)
 
     self.assertEqual(
-        Scheduler.run(merge_reset_loop, horizon=4, semantics=Semantics.KAHN),
+        Scheduler.run(merge_reset_loop, horizon=4, timing=Timing.ASYNC),
         [0, 0, 0, 0],
     )
     with self.assertRaisesRegex(ClockError, 'requires clock analysis'):
       Scheduler.run(
           merge_reset_loop,
           horizon=4,
-          semantics=Semantics.KAHN,
+          timing=Timing.ASYNC,
           clock_calculus=False,
       )
 

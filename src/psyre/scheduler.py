@@ -13,10 +13,13 @@
 # limitations under the License.
 """Psyre Stage-2 demand-driven coroutine scheduler.
 
-Executes finalized dataflow graphs under both `Semantics.SYNC` (synchronous
-Lustre-style cycle stepping; Halbwachs et al., *Proc. IEEE* 1991) and
-`Semantics.KAHN` (demand-driven Kahn Process Network coroutines; Kahn, *IFIP*
-1974; Kahn & MacQueen, *IFIP* 1977).
+Executes finalized dataflow graphs under both timings, `Timing.SYNC`
+(synchronous Lustre-style cycle stepping; Halbwachs et al., *Proc. IEEE* 1991)
+and `Timing.ASYNC` (demand-driven Kahn Process Network coroutines; Kahn,
+*IFIP* 1974; Kahn & MacQueen, *IFIP* 1977), in `Domain.KAHN` with one coroutine
+per node. Under `Timing.SYNC`, a `Domain.SCOTT` graph runs instead on the Scott
+engine (`psyre.scott.ScottEngine`), which computes each value of a stream once,
+in any order.
 """
 
 from __future__ import annotations
@@ -47,10 +50,8 @@ from psyre.common import (
     Absent,
     Domain,
     MergeSelector,
-    Semantics,
     Timing,
     UNREADY,
-    accepts_semantics,
     active_builder,
     active_scheduler,
     is_any_order_step_func,
@@ -59,8 +60,6 @@ from psyre.common import (
     next_start_flag,
     require_implemented_domain,
     require_timing_and_domain,
-    semantics_of,
-    timing_of,
     validate_non_negative_int,
 )
 from psyre.graph import (
@@ -192,7 +191,7 @@ def _group_sibling_merges(
     # a shared task would cancel sibling outputs that have no `post` lookahead.
     if eof_ids and any(s.id in eof_ids for s in node.inputs[1:]):
       continue
-    # Include `bool(node.arms)` so every member shares the same KAHN EOF
+    # Include `bool(node.arms)` so every member shares the same ASYNC EOF
     # classification in `_is_waiting_on_completed_producer`.
     key = (
         node.inputs[0].id,
@@ -294,14 +293,12 @@ class Scheduler:
   graph = _SchedulerAttr[Graph]()
   timing = _SchedulerAttr[Timing]()
   domain = _SchedulerAttr[Domain]()
-  semantics = _SchedulerAttr[Semantics]()
 
   @property
   def horizon(self) -> int:
     """Returns the finite execution horizon configured for this Scheduler."""
     return self._horizon
 
-  @accepts_semantics
   def __init__(
       self,
       timing: Timing = Timing.SYNC,
@@ -352,18 +349,6 @@ class Scheduler:
     self._scott: ScottEngine | None = None
 
   @property
-  def _semantics(self) -> Semantics | None:
-    """Backing of `semantics`, the former spelling of `timing`."""
-    return semantics_of(self._timing)
-
-  @_semantics.setter
-  def _semantics(self, semantics: Semantics) -> None:
-    """Sets the timing that `semantics` stands for; the domain is unchanged."""
-    timing = timing_of(semantics, 'Scheduler.semantics')
-    require_implemented_domain(timing, self._domain)
-    self._timing = timing
-
-  @property
   def _truncated(self) -> bool:
     """Read-only backing of `truncated`.
 
@@ -399,7 +384,6 @@ class Scheduler:
       )
 
   @classmethod
-  @accepts_semantics
   def run(
       cls,
       main_func: Callable[..., Any],
@@ -424,8 +408,8 @@ class Scheduler:
     cannot be passed through `**kwargs`.
 
     Raises:
-      TypeError: If `timing` is neither a `Timing` nor `None` (the former
-        `semantics=None`), or `domain` is not a `Domain`.
+      TypeError: If `timing` is neither a `Timing` nor `None` (an
+        unspecified timing), or `domain` is not a `Domain`.
     """
     cls._require_not_reentrant()
     require_timing_and_domain(
@@ -438,8 +422,8 @@ class Scheduler:
     validate_non_negative_int(horizon, 'horizon')
     if not clock_calculus and timing is Timing.SYNC:
       raise ValueError(
-          'Clock analysis is mandatory under Semantics.SYNC; '
-          'clock_calculus=False is only supported under Semantics.KAHN.'
+          'Clock analysis is mandatory under Timing.SYNC; '
+          'clock_calculus=False is only supported under Timing.ASYNC.'
       )
     stream_names = _normalize_streams_arg(streams)
     graph = build_graph(
@@ -588,7 +572,7 @@ class Scheduler:
     else:
       if requires_clock_analysis(self._graph):
         raise ClockError(
-            'KAHN execution with subclocked resets, static streams, or '
+            'ASYNC execution with subclocked resets, static streams, or '
             'current() inputs requires clock analysis '
             '(pass clock_calculus=True to Scheduler.run() or clocks=... to '
             'Scheduler.run_graph()).'

@@ -16,8 +16,8 @@
 Applies clock-preserving algebraic simplifications (`when`/`whennot`, `merge`/
 `switch`, `ifthenelse`, boolean identities), pure combinational CSE, and
 backward reachability DCE to a fixed point, preserving Lustre/Lucid Synchrone
-clock polymorphism and synchronous/Kahn equivalence (Halbwachs et al., *Proc.
-IEEE*, 1991; Caspi & Pouzet, ICFP 1996; Colaço & Pouzet, EMSOFT 2003).
+clock polymorphism and synchronous/asynchronous equivalence (Halbwachs et al.,
+*Proc. IEEE*, 1991; Caspi & Pouzet, ICFP 1996; Colaço & Pouzet, EMSOFT 2003).
 """
 
 import collections
@@ -218,7 +218,7 @@ def _clock_compatible(
   """Returns True when `replacement` preserves `node.output`'s clock.
 
   Unpinned static streams are clock-polymorphic (`∀ 'a. 'a`) and have no
-  `Absent` ticks or finite-horizon `KAHN` token-count cap of their own, so they
+  `Absent` ticks or finite-horizon `ASYNC` token-count cap of their own, so they
   may replace a `Node` only when `node.output` executes on `BASE_CLOCK` (`.`).
   Dynamic streams and base-clock-pinned anchors must match `node.output`'s exact
   inferred clock.

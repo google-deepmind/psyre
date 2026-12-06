@@ -11,10 +11,10 @@ whole-graph clock validation.
 input port, reset port, and `match`/`automaton` arm prefix in a finalized
 [`Graph`](graph.md).
 
-Static clock analysis is **mandatory under `Semantics.SYNC`** (enforced by
+Static clock analysis is **mandatory under `Timing.SYNC`** (enforced by
 [`Scheduler`](scheduler.md)) and also drives [`optimize_graph`](optimization.md)
 (clock-compatible folding and CSE), [`builder.lower_resets`](builder.md#lower_resets)
-(lowering ancestor resets, polymorphic static ports, and `KAHN` subclocked
+(lowering ancestor resets, polymorphic static ports, and `ASYNC` subclocked
 `current()` inputs), [`psyre.visualize`](visualize.md) (subclock cluster boxes),
 and [`psyre.jax.jit`](jax_jit.md) (same-clock island fusion).
 

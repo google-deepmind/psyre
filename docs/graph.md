@@ -116,10 +116,6 @@ named `merge`, `when`, `fby`, `ifthenelse`, etc.:
   or `None` and `domain` a `Domain`). `timing=None` (the default) leaves the
   timing unspecified, which runs as `Timing.SYNC`; `domain` defaults to
   `Domain.KAHN`.
-- `semantics` remains as a property for the
-  [former spelling](common.md#former-semantics-spelling-accepts_semantics): it
-  returns `semantics_of(timing)`, and assigning it sets the timing and leaves
-  the domain unchanged.
 - `mark_resets_lowered` / `is_resets_lowered_for` key the
   [`lower_resets`](builder.md#lower_resets) idempotence marks by `Timing`
   (`_lowered_timings`).
@@ -168,11 +164,10 @@ Re-exported from top-level `psyre`.
 
 Re-exported from top-level `psyre`.
 
-- **Constructor**: `Graph(timing: Timing | None = None, *, domain: Domain = Domain.KAHN)`
-  (also accepts the former `semantics=`, by keyword or positionally).
+- **Constructor**: `Graph(timing: Timing | None = None, *, domain: Domain = Domain.KAHN)`.
 - **Attributes & properties**: `timing: Timing | None`, `domain: Domain`,
-  `semantics: Semantics | None` (former spelling of `timing`), `output`,
-  `nodes: tuple[Node, ...]`, `streams: tuple[Stream, ...]`, `is_finalized`.
+  `output`, `nodes: tuple[Node, ...]`, `streams: tuple[Stream, ...]`,
+  `is_finalized`.
 - **Construction & mutation**: `add_stream(stream)`, `add_node(...)`,
   `rewire_node(node, *, inputs, resets=())`, `set_output(output)`,
   `mark_finalized()`, `pin_base_clock(stream)`,

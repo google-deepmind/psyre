@@ -34,10 +34,10 @@ instantiates the static stream independently on its own local clock:
   or `merge(c, s, s)`). Each distinct `(stream, target_clock)` instantiation
   consumes `s`'s dense values `s[0], s[1], s[2], ...` starting from index `0`
   on *its own* active ticks.
-* Under `Semantics.SYNC`, `builder.lower_resets` realizes every subclocked
+* Under `Timing.SYNC`, `builder.lower_resets` realizes every subclocked
   polymorphic static stream instantiation with a gated `static_stream` node
   that emits `s[0], s[1], ...` on active ticks and `Absent` on inactive ticks.
-* Under `Semantics.KAHN`, each consumer port's `StreamPort` cursor advances
+* Under `Timing.ASYNC`, each consumer port's `StreamPort` cursor advances
   only on that consumer's active ticks (so no `Absent` insertion is needed),
   and `builder.lower_resets` inserts `static_stream` emitters where required
   to bound finite-horizon token counts (subclocked `merge`/`when`/`whennot`/

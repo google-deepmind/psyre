@@ -21,7 +21,7 @@ from absl.testing import absltest
 from psyre.builder import build_graph
 from psyre.clock import BASE_CLOCK, check_clocks
 from psyre.common import (
-    Semantics,
+    Timing,
     counter,
     fby,
     ifthenelse,
@@ -106,7 +106,7 @@ class SystolicTest(absltest.TestCase):
       return skewed, mod.deskew(skewed, valid=valid, prefix='test_deskew')
 
     skewed_tr, deskewed_tr = Scheduler.run(
-        program, horizon=7, semantics=Semantics.SYNC
+        program, horizon=7, timing=Timing.SYNC
     )
     self.assertEmpty([n for n in Scheduler.graph.nodes if n.op == 'buffer'])
     self.assertLen([n for n in Scheduler.graph.nodes if n.op == 'fby'], 6)
@@ -136,7 +136,7 @@ class SystolicTest(absltest.TestCase):
       return pe.acc, pe.row_out, pe.col_out, pe.phase, pe.valid
 
     acc_tr, row_tr, col_tr, phase_tr, valid_tr = Scheduler.run(
-        program, horizon=8, semantics=Semantics.SYNC
+        program, horizon=8, timing=Timing.SYNC
     )
     self.assertEqual(acc_tr, [6.0, 26.0, 29.0, 30.0, 81.0, 9.0, 11.0, 19.0])
     self.assertEqual(row_tr, [0.0, 2.0, 4.0, 1.5, 2.0, 0.0, 3.0, 1.0])
@@ -490,10 +490,10 @@ class SystolicTest(absltest.TestCase):
       return sys_out.drain.actual_matrix, sys_out.verified
 
     sync_act, sync_ver = Scheduler.run(
-        prog, horizon=horizon, semantics=Semantics.SYNC
+        prog, horizon=horizon, timing=Timing.SYNC
     )
     kahn_act, kahn_ver = Scheduler.run(
-        prog, horizon=horizon, semantics=Semantics.KAHN
+        prog, horizon=horizon, timing=Timing.ASYNC
     )
     self.assertEqual(present_values(kahn_ver), present_values(sync_ver))
     self.assertEqual(present_values(kahn_act), present_values(sync_act))

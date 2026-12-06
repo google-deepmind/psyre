@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Unit tests for asynchronous (Kahn) Psyre stream primitives and execution."""
+"""Unit tests for asynchronous (ASYNC) Psyre stream primitives and execution."""
 
 import io
 import logging
@@ -31,7 +31,7 @@ from psyre.automaton import (
 )
 from psyre.common import (
     Bottom,
-    Semantics,
+    Timing,
     buffer,
     counter,
     current,
@@ -86,7 +86,7 @@ class KahnTest(absltest.TestCase):
   def _assert_absent_bottom_elision(
       self, sync_vals: list[Any], kahn_vals: list[Any]
   ) -> None:
-    """Asserts unpadded KAHN trace has no Absent/Bottom and matches SYNC."""
+    """Asserts unpadded ASYNC trace has no Absent/Bottom and matches SYNC."""
     test_utils.assert_absent_bottom_elision(self, sync_vals, kahn_vals)
 
   def _run_and_assert_elision(
@@ -97,11 +97,11 @@ class KahnTest(absltest.TestCase):
       streams: tuple[str, ...] | None = None,
       label: str = 'output',
   ) -> tuple[Any, Any]:
-    """Runs `prog` in SYNC and KAHN and checks Absent/Bottom-elision match."""
+    """Runs `prog` in SYNC and ASYNC and checks Absent/Bottom-elision match."""
     sync_res = Scheduler.run(
         prog,
         horizon=horizon,
-        semantics=Semantics.SYNC,
+        timing=Timing.SYNC,
         clock_calculus=True,
         streams=streams,
     )
@@ -109,7 +109,7 @@ class KahnTest(absltest.TestCase):
     kahn_res = Scheduler.run(
         prog,
         horizon=horizon,
-        semantics=Semantics.KAHN,
+        timing=Timing.ASYNC,
         clock_calculus=True,
         streams=streams,
     )
@@ -141,7 +141,7 @@ class KahnTest(absltest.TestCase):
     logger.setLevel(logging.INFO)
     try:
       self.assertEqual(
-          Scheduler.run(inner, horizon=6, semantics=Semantics.KAHN),
+          Scheduler.run(inner, horizon=6, timing=Timing.ASYNC),
           [0, 1, 1, 1, 20, 20],
       )
     finally:
@@ -201,7 +201,7 @@ class KahnTest(absltest.TestCase):
           'rge': 3 >= s,
       }
 
-    actual = Scheduler.run(inner, horizon=3, semantics=Semantics.KAHN)
+    actual = Scheduler.run(inner, horizon=3, timing=Timing.ASYNC)
     expected = {
         'add': [7, 8, 9],
         'sub': [1, 2, 3],
@@ -256,7 +256,7 @@ class KahnTest(absltest.TestCase):
       return ifthenelse(cond, true_branch, false_branch)
 
     self.assertEqual(
-        Scheduler.run(inner, horizon=4, semantics=Semantics.KAHN),
+        Scheduler.run(inner, horizon=4, timing=Timing.ASYNC),
         [1, 20, 3, 40],
     )
 
@@ -270,7 +270,7 @@ class KahnTest(absltest.TestCase):
       )
 
     int_add, float_mul, max_s, min_s = Scheduler.run(
-        inner, horizon=4, semantics=Semantics.KAHN
+        inner, horizon=4, timing=Timing.ASYNC
     )
     self.assertEqual(int_add, [1, 3, 6, 10])
     self.assertEqual(float_mul, [2.0, 1.0, 3.0, -6.0])
@@ -283,7 +283,7 @@ class KahnTest(absltest.TestCase):
       inp = [10, 20, 30, 40, 50]
       return when(cond, inp), whennot(cond, inp)
 
-    w_out, wn_out = Scheduler.run(inner, horizon=5, semantics=Semantics.KAHN)
+    w_out, wn_out = Scheduler.run(inner, horizon=5, timing=Timing.ASYNC)
     self.assertEqual(w_out, [10, 30, 50])
     self.assertEqual(wn_out, [20, 40])
 
@@ -315,7 +315,7 @@ class KahnTest(absltest.TestCase):
           ),
       }
 
-    res = Scheduler.run(inner, horizon=5, semantics=Semantics.KAHN)
+    res = Scheduler.run(inner, horizon=5, timing=Timing.ASYNC)
     self.assertEqual(res['merge'], [1, 10, 20, 2, 30])
     self.assertEqual(res['roundtrip'], [100, 200, 300, 400, 500])
     self.assertEqual(res['multi_merge'], [1, 10, 100, 2, -1])
@@ -329,7 +329,7 @@ class KahnTest(absltest.TestCase):
                 Stream([True, False]), [1, 2], [3, 4], default=[-1]
             ),
             horizon=2,
-            semantics=Semantics.KAHN,
+            timing=Timing.ASYNC,
         )
 
   def test_fby(self):
@@ -348,7 +348,7 @@ class KahnTest(absltest.TestCase):
       )
 
     fby_out, fby_rst, fby_n_out, fby_n_rst = Scheduler.run(
-        inner, horizon=5, semantics=Semantics.KAHN
+        inner, horizon=5, timing=Timing.ASYNC
     )
     self.assertEqual(fby_out, [10, 1, 2, 3, 4])
     self.assertEqual(fby_rst, [10, 1, 2, 40, 4])
@@ -362,7 +362,7 @@ class KahnTest(absltest.TestCase):
       return y
 
     self.assertEqual(
-        Scheduler.run(post_feedback, horizon=8, semantics=Semantics.KAHN),
+        Scheduler.run(post_feedback, horizon=8, timing=Timing.ASYNC),
         [1, 1, 1, 2, 3, 4, 5, 6],
     )
     self.assertFalse(Scheduler.deadlocked)
@@ -374,10 +374,10 @@ class KahnTest(absltest.TestCase):
       out_p = [False, False, True, True, False, True, True]
       return buffer(inp, inp_p, out_p, size=2)
 
-    size_two = Scheduler.run(inner, horizon=7, semantics=Semantics.KAHN)
+    size_two = Scheduler.run(inner, horizon=7, timing=Timing.ASYNC)
     self.assertEqual(size_two, [10, 20, 30, 40])
 
-    # Valid `None` stream values flow cleanly through `buffer` in KAHN.
+    # Valid `None` stream values flow cleanly through `buffer` in ASYNC.
     def none_payload():
       inp = [None, 20, None, 40]
       inp_p = [True, True, False, False, True, False, True]
@@ -385,7 +385,7 @@ class KahnTest(absltest.TestCase):
       return buffer(inp, inp_p, out_p, size=2)
 
     self.assertEqual(
-        Scheduler.run(none_payload, horizon=7, semantics=Semantics.KAHN),
+        Scheduler.run(none_payload, horizon=7, timing=Timing.ASYNC),
         [None, 20, None, 40],
     )
 
@@ -403,7 +403,7 @@ class KahnTest(absltest.TestCase):
     ):
       with self.subTest(pattern=pattern):
         test_utils.assert_buffer_error(
-            self, prog, horizon, pattern, semantics=Semantics.KAHN
+            self, prog, horizon, pattern, timing=Timing.ASYNC
         )
 
   def test_once_stream(self):
@@ -414,7 +414,7 @@ class KahnTest(absltest.TestCase):
       return Stream.once(0), Stream.once(2), Stream.once(4), once_1_rst
 
     o0, o2, o4, o1_rst = Scheduler.run(
-        inner, horizon=5, semantics=Semantics.KAHN
+        inner, horizon=5, timing=Timing.ASYNC
     )
     self.assertEqual(o0, [True, False, False, False, False])
     self.assertEqual(o2, [False, False, True, False, False])
@@ -426,7 +426,7 @@ class KahnTest(absltest.TestCase):
       return Stream.periodic([1, 2], [10, 20]), Stream.periodic([], [7, 8, 9])
 
     with_prefix, empty_prefix = Scheduler.run(
-        inner, horizon=6, semantics=Semantics.KAHN
+        inner, horizon=6, timing=Timing.ASYNC
     )
     self.assertEqual(with_prefix, [1, 2, 10, 20, 10, 20])
     self.assertEqual(empty_prefix, [7, 8, 9, 7, 8, 9])
@@ -436,7 +436,7 @@ class KahnTest(absltest.TestCase):
         Scheduler.run(
             lambda: (pre([10, 20, 30, 40]), pre([10, 20, 30, 40], 2)),
             horizon=4,
-            semantics=Semantics.KAHN,
+            timing=Timing.ASYNC,
         ),
         ([None, 10, 20, 30], [None, None, 10, 20]),
     )
@@ -452,7 +452,7 @@ class KahnTest(absltest.TestCase):
       )
 
     p, p_pre, pn, pn_pre = Scheduler.run(
-        inner, horizon=4, semantics=Semantics.KAHN
+        inner, horizon=4, timing=Timing.ASYNC
     )
     self.assertEqual(p, [20, 30, 40])
     self.assertEqual(p_pre, [10, 20, 30])
@@ -468,7 +468,7 @@ class KahnTest(absltest.TestCase):
             fby(0, post(Stream([10, 20]), 4)),
         ),
         horizon=4,
-        semantics=Semantics.KAHN,
+        timing=Timing.ASYNC,
     )
     self.assertFalse(Scheduler.deadlocked)
     self.assertEqual(chain_out, [])
@@ -477,7 +477,7 @@ class KahnTest(absltest.TestCase):
     fby_h1 = Scheduler.run(
         lambda: fby(0, post(Stream([10, 20]), 1)),
         horizon=1,
-        semantics=Semantics.KAHN,
+        timing=Timing.ASYNC,
     )
     self.assertFalse(Scheduler.deadlocked)
     self.assertEqual(fby_h1, [0])
@@ -485,7 +485,7 @@ class KahnTest(absltest.TestCase):
     Scheduler.run(
         lambda: when(False, counter()) + 1,
         horizon=4,
-        semantics=Semantics.KAHN,
+        timing=Timing.ASYNC,
     )
     self.assertTrue(Scheduler.deadlocked)
 
@@ -500,7 +500,7 @@ class KahnTest(absltest.TestCase):
       return morph(first, rest), m_rst, morph(first, rest, 2), m2_rst
 
     m, m_rst, m2, m2_rst = Scheduler.run(
-        inner, horizon=5, semantics=Semantics.KAHN
+        inner, horizon=5, timing=Timing.ASYNC
     )
     self.assertEqual(m, [10, 2, 3, 4, 5])
     self.assertEqual(m_rst, [10, 2, 3, 40, 5])
@@ -514,7 +514,7 @@ class KahnTest(absltest.TestCase):
       return current(cond, inp), current(cond, inp, default=-1)
 
     default_d, custom_d = Scheduler.run(
-        inner, horizon=6, semantics=Semantics.KAHN
+        inner, horizon=6, timing=Timing.ASYNC
     )
     self.assertEqual(default_d, [None, 20, 20, 20, 50, 50])
     self.assertEqual(custom_d, [-1, 20, 20, 20, 50, 50])
@@ -530,7 +530,7 @@ class KahnTest(absltest.TestCase):
       return counter(), counter(start=10), with_rst, nested_rst
 
     def_s, cust_s, with_rst, nested_rst = Scheduler.run(
-        inner, horizon=5, semantics=Semantics.KAHN
+        inner, horizon=5, timing=Timing.ASYNC
     )
     self.assertEqual(def_s, [0, 1, 2, 3, 4])
     self.assertEqual(cust_s, [10, 11, 12, 13, 14])
@@ -546,7 +546,7 @@ class KahnTest(absltest.TestCase):
       return prefix_sum(inp), prefix_sum(inp, start=10), with_rst
 
     def_s, cust_s, with_rst = Scheduler.run(
-        inner, horizon=5, semantics=Semantics.KAHN
+        inner, horizon=5, timing=Timing.ASYNC
     )
     self.assertEqual(def_s, [1, 3, 6, 10, 15])
     self.assertEqual(cust_s, [11, 13, 16, 20, 25])
@@ -578,7 +578,7 @@ class KahnTest(absltest.TestCase):
           'when_fby': when_fby_r,
       }
 
-    res = Scheduler.run(inner, horizon=5, semantics=Semantics.KAHN)
+    res = Scheduler.run(inner, horizon=5, timing=Timing.ASYNC)
     self.assertEqual(res['scan'], [10, 30, 30, 70, 120])
     self.assertEqual(res['scan_max'], [3, 5, 1, 4, 4])
     self.assertEqual(res['fby'], [100, 1, 300, 3, 4])
@@ -612,7 +612,7 @@ class KahnTest(absltest.TestCase):
     res = Scheduler.run(
         inner,
         horizon=6,
-        semantics=Semantics.KAHN,
+        timing=Timing.ASYNC,
         streams=('when_in_case', 'gated_counter', 'nested_counter'),
     )
     self.assertFalse(Scheduler.deadlocked)
@@ -677,7 +677,7 @@ class KahnTest(absltest.TestCase):
       return enum_m, div_m, nested_m.out
 
     enum_res, div_res, nested_out = Scheduler.run(
-        inner, horizon=5, semantics=Semantics.KAHN
+        inner, horizon=5, timing=Timing.ASYNC
     )
     self.assertFalse(Scheduler.deadlocked)
     self.assertEqual(enum_res['out'], [20, 110, 41, 121, 60])
@@ -739,7 +739,7 @@ class KahnTest(absltest.TestCase):
           'hier_accum': hier_m.out,
       }
 
-    res = Scheduler.run(inner, horizon=6, semantics=Semantics.KAHN)
+    res = Scheduler.run(inner, horizon=6, timing=Timing.ASYNC)
     self.assertFalse(Scheduler.deadlocked)
     self.assertEqual(res['obs']['p'], [None, 10, -1, -1, 20, -1])
     self.assertEqual(res['obs']['f'], [0, 10, -1, -1, 20, -1])
@@ -817,7 +817,7 @@ class KahnTest(absltest.TestCase):
     self.assertEqual(kahn_res['manual_fby'], [99, 99, 30, 99])
     self.assertEqual(kahn_res['buf_fby'], [99, 99, 30, 40])
 
-    # Base-clock KAHN programs with resets still run when clock_calculus=False:
+    # Base-clock ASYNC programs with resets still run when clock_calculus=False:
     def base_clock_reset():
       r = Stream([False, False, True, False, False, False])
       with reset(r):
@@ -826,7 +826,7 @@ class KahnTest(absltest.TestCase):
     base_cnt = Scheduler.run(
         base_clock_reset,
         horizon=6,
-        semantics=Semantics.KAHN,
+        timing=Timing.ASYNC,
         clock_calculus=False,
     )
     self.assertFalse(Scheduler.deadlocked)
@@ -840,7 +840,7 @@ class KahnTest(absltest.TestCase):
       return starved, short, healthy
 
     starved, short, healthy = Scheduler.run(
-        causal_starvation, horizon=8, semantics=Semantics.KAHN
+        causal_starvation, horizon=8, timing=Timing.ASYNC
     )
     self.assertTrue(Scheduler.deadlocked)
     self.assertEqual(starved, [])
@@ -857,7 +857,7 @@ class KahnTest(absltest.TestCase):
     starved_s, cyc_s, short_s, healthy_s = Scheduler.run(
         local_starvation_with_progress,
         horizon=8,
-        semantics=Semantics.KAHN,
+        timing=Timing.ASYNC,
         causality_analysis=False,
     )
     self.assertTrue(Scheduler.deadlocked)
@@ -874,7 +874,7 @@ class KahnTest(absltest.TestCase):
       bool(s_any)
 
     with self.assertRaises(ExceptionGroup) as single_arg_ctx:
-      Scheduler.run(s_any.max, horizon=1, semantics=Semantics.KAHN)
+      Scheduler.run(s_any.max, horizon=1, timing=Timing.ASYNC)
     self.assertFalse(Scheduler.deadlocked)
     self.assertIsInstance(single_arg_ctx.exception.exceptions[0], TypeError)
 
@@ -898,7 +898,7 @@ class KahnTest(absltest.TestCase):
           'clamped': clamped,
       }
 
-    res = Scheduler.run(inner, horizon=4, semantics=Semantics.KAHN)
+    res = Scheduler.run(inner, horizon=4, timing=Timing.ASYNC)
     self.assertEqual(res['scalar_max'], [7, 7, 7, 7])
     self.assertEqual(res['max_l'], [0, 0, 5, 0])
     self.assertEqual(res['max_r'], [0, 0, 5, 0])
@@ -936,7 +936,7 @@ class KahnTest(absltest.TestCase):
         once_rst = Stream.once(1)
 
       # Subclock sampling + merge (gated by match/case when computing on
-      # subclocks so all Kahn nodes complete the base horizon without EOF
+      # subclocks so all ASYNC nodes complete the base horizon without EOF
       # starvation):
       w_true = when(cond, (xs + 1) * 2)
       w_false = whennot(cond, -ys)
@@ -1182,7 +1182,7 @@ class KahnTest(absltest.TestCase):
 
     self._run_and_assert_elision(ungated_subclock_pipeline, horizon=6)
 
-    # Horizon-shortened `post` pipelines (where downstream consumers in KAHN
+    # Horizon-shortened `post` pipelines (where downstream consumers in ASYNC
     # block at the horizon boundary after `post` drops initial token(s)) also
     # satisfy Absent/Bottom-elision across all emitted values:
     def horizon_shortened_post_pipelines():
@@ -1242,7 +1242,7 @@ class KahnTest(absltest.TestCase):
       return p, c1, c2, c3
 
     p_tr, c1_tr, c2_tr, c3_tr = Scheduler.run(
-        shared_post_and_comb, 1, horizon=4, semantics=Semantics.KAHN
+        shared_post_and_comb, 1, horizon=4, timing=Timing.ASYNC
     )
     self.assertFalse(Scheduler.deadlocked)
     self.assertEqual(p_tr, [11, 12, 13])
@@ -1253,7 +1253,7 @@ class KahnTest(absltest.TestCase):
     # Zero-token `post` (`lookahead == horizon`) is clean horizon EOF, not a
     # deadlock, so sibling non-`post` consumers cleanly unwind too.
     ep, ec1, ec2, ec3 = Scheduler.run(
-        shared_post_and_comb, 4, horizon=4, semantics=Semantics.KAHN
+        shared_post_and_comb, 4, horizon=4, timing=Timing.ASYNC
     )
     self.assertFalse(Scheduler.deadlocked)
     self.assertEqual((ep, ec1, ec2, ec3), ([], [], [], []))
@@ -1271,7 +1271,7 @@ class KahnTest(absltest.TestCase):
     sp, sc1, sc2, sc3 = Scheduler.run(
         shared_starved_and_comb,
         horizon=4,
-        semantics=Semantics.KAHN,
+        timing=Timing.ASYNC,
         clock_calculus=False,
     )
     self.assertTrue(Scheduler.deadlocked)
@@ -1292,7 +1292,7 @@ class KahnTest(absltest.TestCase):
     arm_tr, outer_tr, tail_tr = Scheduler.run(
         shared_when_arm_and_outer_consumer,
         horizon=4,
-        semantics=Semantics.KAHN,
+        timing=Timing.ASYNC,
     )
     self.assertFalse(Scheduler.deadlocked)
     self.assertEqual(arm_tr, [11, 0, 0, 0])
@@ -1310,12 +1310,12 @@ class KahnTest(absltest.TestCase):
         raise ValueError(f'later boom at {val}')
       return val + 1
 
-    for sem in (Semantics.KAHN, Semantics.SYNC):
+    for sem in (Timing.ASYNC, Timing.SYNC):
       for label, fn, match_msg in (
           ('tick0', boom_tick0, 'boom at 0'),
           ('tick2', boom_tick2, 'later boom at 2'),
       ):
-        with self.subTest(semantics=sem, case=label):
+        with self.subTest(timing=sem, case=label):
           handles: dict[str, Stream] = {}
 
           def cyclic_fail(step_fn, out_handles):
@@ -1333,7 +1333,7 @@ class KahnTest(absltest.TestCase):
                   fn,
                   handles,
                   horizon=5,
-                  semantics=sem,
+                  timing=sem,
               )
           self.assertFalse(Scheduler.deadlocked)
           self.assertIsInstance(eg.exception.exceptions[0], ValueError)
@@ -1351,16 +1351,16 @@ class KahnTest(absltest.TestCase):
       return merge(t, {0: lambda: w, 1: lambda: w, 2: w2})
 
     self.assertEqual(
-        Scheduler.run(mux_thunk_dedup, horizon=6, semantics=Semantics.SYNC),
+        Scheduler.run(mux_thunk_dedup, horizon=6, timing=Timing.SYNC),
         [10, 11, 102, 13, 14, 105],
     )
     for cc in (True, False):
-      with self.subTest(case='mux_thunk', semantics=Semantics.KAHN, cc=cc):
+      with self.subTest(case='mux_thunk', timing=Timing.ASYNC, cc=cc):
         self.assertEqual(
             Scheduler.run(
                 mux_thunk_dedup,
                 horizon=6,
-                semantics=Semantics.KAHN,
+                timing=Timing.ASYNC,
                 clock_calculus=cc,
             ),
             [10, 11, 102, 13, 14, 105],
@@ -1382,10 +1382,10 @@ class KahnTest(absltest.TestCase):
       }
 
     kahn_res = Scheduler.run(
-        post_discard_prog, horizon=6, semantics=Semantics.KAHN
+        post_discard_prog, horizon=6, timing=Timing.ASYNC
     )
     sync_res = Scheduler.run(
-        post_discard_prog, horizon=6, semantics=Semantics.SYNC
+        post_discard_prog, horizon=6, timing=Timing.SYNC
     )
     self.assertEqual(kahn_res, sync_res)
     self.assertEqual(kahn_res['fby1'], [14, 0, 1, 2, 3, 4])
@@ -1410,9 +1410,9 @@ class KahnTest(absltest.TestCase):
           m.tag = None
       return fsm.out, m.tag
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
-      with self.subTest(semantics=sem):
-        out, tag = Scheduler.run(prog, horizon=4, semantics=sem)
+    for sem in (Timing.SYNC, Timing.ASYNC):
+      with self.subTest(timing=sem):
+        out, tag = Scheduler.run(prog, horizon=4, timing=sem)
         self.assertEqual(out, [None, None, 1, 1])
         self.assertEqual(tag, ['none', 'none', None, None])
 
@@ -1501,8 +1501,8 @@ class KahnTest(absltest.TestCase):
           'match_rst_cur': m_rst.out,
       }
 
-    sync_res = Scheduler.run(prog, horizon=8, semantics=Semantics.SYNC)
-    kahn_res = Scheduler.run(prog, horizon=8, semantics=Semantics.KAHN)
+    sync_res = Scheduler.run(prog, horizon=8, timing=Timing.SYNC)
+    kahn_res = Scheduler.run(prog, horizon=8, timing=Timing.ASYNC)
     for key in sync_res:
       with self.subTest(stream=key):
         self._assert_absent_bottom_elision(sync_res[key], kahn_res[key])
@@ -1528,10 +1528,10 @@ class KahnTest(absltest.TestCase):
       return current(b, sub_p, default=-1)
 
     kahn_eof = Scheduler.run(
-        eof_post_subclock, horizon=4, semantics=Semantics.KAHN
+        eof_post_subclock, horizon=4, timing=Timing.ASYNC
     )
     sync_eof = Scheduler.run(
-        eof_post_subclock, horizon=4, semantics=Semantics.SYNC
+        eof_post_subclock, horizon=4, timing=Timing.SYNC
     )
     self._assert_absent_bottom_elision(sync_eof, kahn_eof)
 
@@ -1551,7 +1551,7 @@ class KahnTest(absltest.TestCase):
       return m.a, m.b, m.c
 
     g_kahn = scheduler_lib.build_graph(
-        multi_output_fsm, semantics=Semantics.KAHN
+        multi_output_fsm, timing=Timing.ASYNC
     )
     clks = scheduler_lib.check_clocks(g_kahn)
     lowered = scheduler_lib.lower_resets(g_kahn, clks)
@@ -1562,7 +1562,7 @@ class KahnTest(absltest.TestCase):
     self.assertLen(next(iter(groups.values())), 3)
 
     sync_out = Scheduler.run(
-        multi_output_fsm, horizon=6, semantics=Semantics.SYNC
+        multi_output_fsm, horizon=6, timing=Timing.SYNC
     )
     kahn_out = Scheduler.run_graph(g_kahn, horizon=6, clocks=clks)
     self.assertFalse(Scheduler.deadlocked)
@@ -1576,7 +1576,7 @@ class KahnTest(absltest.TestCase):
         ),
     )
 
-    # Unhandled discrete tag raises `KeyError` under KAHN fused merges too.
+    # Unhandled discrete tag raises `KeyError` under ASYNC fused merges too.
     def missing_tag():
       sel = Stream.on_base(['A', 'BAD'])
       m1 = merge(sel, {'A': when(sel, Stream(1), values='A')})
@@ -1584,7 +1584,7 @@ class KahnTest(absltest.TestCase):
       return m1, m2
 
     with self.assertRaises(ExceptionGroup) as cm:
-      Scheduler.run(missing_tag, horizon=2, semantics=Semantics.KAHN)
+      Scheduler.run(missing_tag, horizon=2, timing=Timing.ASYNC)
     self.assertTrue(
         any(isinstance(exc, KeyError) for exc in cm.exception.exceptions)
     )

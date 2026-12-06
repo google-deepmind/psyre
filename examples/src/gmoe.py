@@ -24,7 +24,7 @@ Pagano & Pouzet, EMSOFT '05):
    `DIMENSION` ticks of a pass. Parameters, RTRL states, and gradients travel as
    packed `NamedTuple` payloads on single `Stream`s, keeping the Stage-1 graph
    compact and strictly causal (zero `post` lookahead), running identically
-   under `Semantics.SYNC` and `Semantics.KAHN` (up to `Absent` elision):
+   under `Timing.SYNC` and `Timing.ASYNC` (up to `Absent` elision):
    - Forward inference has a **1-pass** (`DIMENSION`-tick) latency: pass `p`
      accumulates gate logits; pass `p + 1` latches those logits, dispatches the
      top-2 experts on delayed input `x_1`, and emits the prediction at tick

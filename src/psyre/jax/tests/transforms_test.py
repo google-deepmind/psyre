@@ -38,7 +38,7 @@ else:  # pragma: no cover
 
 from psyre.automaton import automaton, state, until
 from psyre.builder import build_graph
-from psyre.common import Semantics, fby, psyre_comb, psyre_sequ
+from psyre.common import Timing, fby, psyre_comb, psyre_sequ
 from psyre.equations import psyre_equations
 from psyre.scheduler import Scheduler
 from psyre.stream import Stream
@@ -235,7 +235,7 @@ class JaxTransformsTest(absltest.TestCase):
       ])
       return srjax.batch_streams(lane_fsm, xs, size=3, name='fsm_lanes')
 
-    ts = Scheduler.run(prog, horizon=3, semantics=Semantics.SYNC)
+    ts = Scheduler.run(prog, horizon=3, timing=Timing.SYNC)
     np.testing.assert_allclose(ts[0], [0.0, 0.0, 0.0])
     np.testing.assert_allclose(ts[1], [-1.0, 1.0, 2.0])
     np.testing.assert_allclose(ts[2], [-1.0, -1.0, 4.0])
@@ -291,7 +291,7 @@ class JaxTransformsTest(absltest.TestCase):
       next_params = sgd(params, grads)
       return {'loss': loss, 'pred': pred, 'params': params, 'grads': grads}
 
-    g_eager = build_graph(prog, semantics=Semantics.SYNC, optimize=True)
+    g_eager = build_graph(prog, timing=Timing.SYNC, optimize=True)
     g_jit, islands = srjax.fuse_jit_islands(g_eager)
     self.assertLen(islands, 1)
     t_eager = Scheduler.run_graph(g_eager, horizon=3)

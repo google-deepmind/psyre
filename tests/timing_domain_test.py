@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Tests for the `Timing` and `Domain` axes and the former `Semantics` name."""
+"""Tests for the `Timing` and `Domain` axes."""
 
 import re
 import types
@@ -27,7 +27,6 @@ from psyre.clock import check_clocks
 from psyre.common import (
     Absent,
     Domain,
-    Semantics,
     Timing,
     counter,
     is_building,
@@ -71,22 +70,15 @@ _TRACES = {
     Timing.ASYNC: [0, 2, 3],
 }
 
-_OLD_TO_NEW = (
-    (Semantics.SYNC, Timing.SYNC),
-    (Semantics.KAHN, Timing.ASYNC),
-)
-
 
 class TimingDomainTest(absltest.TestCase):
 
   def test_enums_are_exported(self):
     self.assertEqual([m.name for m in Timing], ['SYNC', 'ASYNC'])
     self.assertEqual([m.name for m in Domain], ['KAHN', 'SCOTT'])
-    self.assertEqual({m.name for m in Semantics}, {'SYNC', 'KAHN'})
     for name, enum_cls in (
         ('Timing', Timing),
         ('Domain', Domain),
-        ('Semantics', Semantics),
     ):
       with self.subTest(name=name):
         self.assertIn(name, psyre.__all__)
@@ -108,7 +100,6 @@ class TimingDomainTest(absltest.TestCase):
       with self.subTest(type=type(graph_or_builder).__name__):
         self.assertIsNone(graph_or_builder.timing)
         self.assertIs(graph_or_builder.domain, Domain.KAHN)
-        self.assertIsNone(graph_or_builder.semantics)
 
   def test_entry_points_take_timing_and_domain(self):
     for timing, expected in _TRACES.items():
@@ -152,98 +143,12 @@ class TimingDomainTest(absltest.TestCase):
         )
         self.assertEqual(Scheduler.run_graph(eq.graph, horizon=4), expected)
 
-  def test_old_spelling_translates_to_timing_in_kahn_domain(self):
-    for semantics, timing in _OLD_TO_NEW:
-      with self.subTest(semantics=semantics):
-        self.assertEqual(
-            Scheduler.run(_sampled_counter, horizon=4, semantics=semantics),
-            _TRACES[timing],
-        )
-        self.assertIs(Scheduler.timing, timing)
-        self.assertIs(Scheduler.domain, Domain.KAHN)
-        graph = build_graph(_sampled_counter, semantics=semantics)
-        self.assertEqual((graph.timing, graph.domain), (timing, Domain.KAHN))
-        for name, made in (
-            ('Graph', Graph(semantics=semantics)),
-            ('Graph positional', Graph(semantics)),
-            ('GraphBuilder', GraphBuilder(semantics=semantics)),
-            ('GraphBuilder positional', GraphBuilder(semantics)),
-            ('Scheduler', Scheduler(semantics=semantics)),
-            ('Scheduler positional', Scheduler(semantics, 7)),
-        ):
-          with self.subTest(name=name):
-            self.assertEqual((made.timing, made.domain), (timing, Domain.KAHN))
-        positional = Scheduler(semantics, 7)
-        self.assertEqual(positional._horizon, 7)  # pylint: disable=protected-access
-        with psyre_equations(semantics=semantics) as eq:
-
-          class _:
-            __output__ = Stream([1])
-
-        assert eq.graph is not None
-        self.assertEqual(
-            (eq.graph.timing, eq.graph.domain), (timing, Domain.KAHN)
-        )
-    # `semantics=None` still leaves the timing unspecified (it runs as SYNC).
-    self.assertIsNone(Graph(semantics=None).timing)
-    self.assertIsNone(GraphBuilder(semantics=None).timing)
-    graph = build_graph(_sampled_counter, semantics=None)
-    self.assertEqual((graph.timing, graph.domain), (None, Domain.KAHN))
-    self.assertEqual(
-        Scheduler.run_graph(graph, horizon=4), _TRACES[Timing.SYNC]
-    )
-
-  def test_semantics_attributes_derive_from_timing(self):
-    for semantics, timing in _OLD_TO_NEW:
-      with self.subTest(timing=timing):
-        graph = build_graph(_sampled_counter, timing=timing)
-        self.assertIs(graph.semantics, semantics)
-        self.assertIs(GraphBuilder(timing).semantics, semantics)
-        self.assertIs(GraphBuilder(graph=graph).semantics, semantics)
-        self.assertIs(Scheduler(timing).semantics, semantics)
-        Scheduler.run_graph(graph, horizon=1)
-        self.assertIs(Scheduler.semantics, semantics)
-    # `GraphBuilder.semantics` was already read-only before the two axes.
-    with self.assertRaises(AttributeError):
-      GraphBuilder().semantics = Semantics.SYNC  # type: ignore[misc]
-
-  def test_assigning_semantics_sets_the_timing_only(self):
-    for semantics, timing in _OLD_TO_NEW:
-      with self.subTest(semantics=semantics):
-        graph = Graph(domain=Domain.SCOTT)
-        graph.semantics = semantics
-        self.assertEqual((graph.timing, graph.domain), (timing, Domain.SCOTT))
-        self.assertIs(graph.semantics, semantics)
-        sched = Scheduler(domain=Domain.KAHN)
-        sched.semantics = semantics
-        self.assertEqual((sched.timing, sched.domain), (timing, Domain.KAHN))
-        self.assertIs(sched.semantics, semantics)
-    # A graph may have an unspecified timing, as with `Graph(semantics=None)`.
-    graph = Graph(Timing.SYNC)
-    graph.semantics = None
-    self.assertIsNone(graph.timing)
-    with self.assertRaisesRegex(
-        TypeError, r'Graph\.semantics must be a Semantics value, got Timing'
-    ):
-      graph.semantics = Timing.SYNC
-    self.assertIsNone(graph.timing)
-    sched = Scheduler(Timing.ASYNC)
-    with self.assertRaisesRegex(
-        TypeError, r'Scheduler\.semantics must be a Semantics value, got str'
-    ):
-      sched.semantics = 'SYNC'
-    self.assertIs(sched.timing, Timing.ASYNC)
-    scott = Scheduler(domain=Domain.SCOTT)
-    with self.assertRaisesRegex(NotImplementedError, 'Domain.SCOTT'):
-      scott.semantics = Semantics.KAHN
-    self.assertIs(scott.timing, Timing.SYNC)
-
-  def test_lowering_marks_and_registry_take_either_spelling(self):
+  def test_lowering_marks_and_registry_are_keyed_by_timing(self):
     graph = Graph()
     graph.mark_resets_lowered(Timing.SYNC)
-    self.assertTrue(graph.is_resets_lowered_for(Semantics.SYNC))
+    self.assertTrue(graph.is_resets_lowered_for(Timing.SYNC))
     self.assertFalse(graph.is_resets_lowered_for(Timing.ASYNC))
-    graph.mark_resets_lowered(Semantics.KAHN)
+    graph.mark_resets_lowered(Timing.ASYNC)
     self.assertTrue(graph.is_resets_lowered_for(Timing.ASYNC))
 
     self.assertEqual(
@@ -252,7 +157,7 @@ class TimingDomainTest(absltest.TestCase):
     )
     fake = types.ModuleType('fake_primitives')
     with mock.patch.dict(common.primitives_registry):
-      register_primitives(Semantics.KAHN, fake)
+      register_primitives(Timing.ASYNC, fake)
       self.assertIs(common.primitives_registry[Timing.ASYNC], vars(fake))
       register_primitives(timing=Timing.SYNC, module=fake)
       self.assertIs(common.primitives_registry[Timing.SYNC], vars(fake))
@@ -265,51 +170,6 @@ class TimingDomainTest(absltest.TestCase):
     self.assertEqual(Scheduler.run(prog, horizon=2, timing=Timing.SYNC), [0, 1])
     with self.assertRaisesRegex(RuntimeError, 'prog is only supported'):
       build_graph(prog, timing=Timing.ASYNC)
-
-  def test_semantics_with_timing_or_domain_is_a_type_error(self):
-    sem = Semantics.SYNC
-    calls = {
-        'Scheduler.run timing': lambda: Scheduler.run(
-            _sampled_counter, semantics=sem, timing=Timing.SYNC
-        ),
-        'Scheduler.run domain': lambda: Scheduler.run(
-            _sampled_counter, semantics=sem, domain=Domain.KAHN
-        ),
-        'build_graph timing': lambda: build_graph(
-            _sampled_counter, semantics=sem, timing=Timing.SYNC
-        ),
-        'build_graph domain': lambda: build_graph(
-            _sampled_counter, semantics=sem, domain=Domain.KAHN
-        ),
-        'Scheduler keywords': lambda: Scheduler(
-            semantics=sem, timing=Timing.SYNC
-        ),
-        'Scheduler positional timing': lambda: Scheduler(
-            Timing.SYNC, semantics=sem
-        ),
-        'Scheduler positional semantics': lambda: Scheduler(
-            sem, domain=Domain.KAHN
-        ),
-        'GraphBuilder': lambda: GraphBuilder(
-            semantics=sem, domain=Domain.KAHN
-        ),
-        'Graph': lambda: Graph(sem, timing=Timing.SYNC),
-        'mark_resets_lowered': lambda: Graph().mark_resets_lowered(
-            Timing.SYNC, semantics=sem
-        ),
-        'psyre_equations': lambda: psyre_equations(
-            semantics=sem, domain=Domain.KAHN
-        ),
-    }
-    for name, call in calls.items():
-      with self.subTest(call=name):
-        with self.assertRaisesRegex(
-            TypeError, 'either semantics= or timing=/domain=, not both'
-        ):
-          call()
-    with self.assertRaisesRegex(TypeError, 'must be a Semantics value'):
-      build_graph(_sampled_counter, semantics='SYNC')
-    self.assertFalse(is_building())
 
   def test_timing_and_domain_are_type_checked(self):
     calls = {

@@ -13,12 +13,15 @@
 # limitations under the License.
 """Common Psyre definitions, decorators, primitives, and scope stacks.
 
-Defines the two execution semantics (`Semantics.SYNC` following Lustre —
-Halbwachs et al., *Proc. IEEE* 1991 — and `Semantics.KAHN` following Kahn
-Process Networks — Kahn, *IFIP* 1974), the two non-value sentinels (`Absent`
-for synchronous clock absence and `Bottom` for undefined/uninitialized slots
-or horizon-truncated traces), combinational/sequential node wrappers, and
-shared Stage-1 scope stacks (`reset`, `prefix`, `match`/`automaton` arms).
+Defines the two independent axes of execution: the timing (`Timing.SYNC`
+following Lustre — Halbwachs et al., *Proc. IEEE* 1991 — with `Absent` on
+inactive ticks, or `Timing.ASYNC` following Kahn Process Networks — Kahn,
+*IFIP* 1974 — without it) and the domain (`Domain.KAHN`, the values of a
+stream computed in index order, or `Domain.SCOTT`, each value on its own).
+Also defines the two non-value sentinels (`Absent` for synchronous clock
+absence and `Bottom` for undefined/uninitialized slots or horizon-truncated
+traces), combinational/sequential node wrappers, and shared Stage-1 scope
+stacks (`reset`, `prefix`, `match`/`automaton` arms).
 """
 
 from __future__ import annotations
@@ -257,114 +260,6 @@ def require_timing_and_domain(
       f'{caller}({arg}=...) must be a {enum_cls.__name__} value ({members})'
       f'{or_none}, got {type(value).__name__}.{note}'
   )
-
-
-# Compatibility with the former single switch `Semantics`. Only this block, the
-# `@accepts_semantics` decorators on entry points, and the `semantics`
-# attributes of `Graph`, `GraphBuilder` (read-only) and `Scheduler` refer to
-# it; everything else uses `Timing` and `Domain`. Assigning `semantics` on a
-# `Graph` or a `Scheduler` sets its timing and leaves its domain unchanged.
-
-
-class Semantics(enum.Enum):
-  """Former execution switch, kept so that the old spelling keeps working.
-
-  `Semantics.SYNC` stands for `Timing.SYNC` and `Semantics.KAHN` for
-  `Timing.ASYNC`, both in `Domain.KAHN`. New code passes `timing=` and
-  `domain=` instead.
-  """
-
-  KAHN = enum.auto()
-  SYNC = enum.auto()
-
-
-_SEMANTICS_TIMING: dict[Semantics, Timing] = {
-    Semantics.SYNC: Timing.SYNC,
-    Semantics.KAHN: Timing.ASYNC,
-}
-_TIMING_SEMANTICS: dict[Timing, Semantics] = {
-    timing: semantics for semantics, timing in _SEMANTICS_TIMING.items()
-}
-
-
-def semantics_of(timing: Timing | None) -> Semantics | None:
-  """Returns the `Semantics` member spelling `timing` (`None` stays `None`)."""
-  return _TIMING_SEMANTICS.get(timing)
-
-
-def timing_of(semantics: Semantics, label: str) -> Timing:
-  """Returns the timing that `semantics` stands for.
-
-  Args:
-    semantics: A `Semantics` member.
-    label: What `semantics` was passed as, for the message.
-
-  Raises:
-    TypeError: If `semantics` is not a `Semantics` member.
-  """
-  if not isinstance(semantics, Semantics):
-    raise TypeError(
-        f'{label} must be a Semantics value, got {type(semantics).__name__}.'
-    )
-  return _SEMANTICS_TIMING[semantics]
-
-
-def accepts_semantics(fn: Callable[..., Any]) -> Callable[..., Any]:
-  """Lets entry point `fn` also take the former `semantics` argument.
-
-  `fn` has a `timing` parameter and may have a `domain` parameter. A call
-  passing `semantics=s`, or a `Semantics` member where `timing` goes
-  positionally, reaches `fn` with `timing` translated from `s` and, if `fn` has
-  a `domain` parameter, `domain=Domain.KAHN`. `semantics=None` (the former
-  default of `Graph`, `GraphBuilder` and `psyre_equations`) reaches `fn` as
-  `timing=None`, an unspecified timing, as it did before.
-
-  Args:
-    fn: Function or method taking `timing` (and optionally `domain`).
-
-  Returns:
-    A wrapper of `fn` that raises `TypeError` when `semantics` is not a
-    `Semantics` member, or is passed together with `timing` or `domain`.
-  """
-  params = inspect.signature(fn).parameters
-  timing_index = list(params).index('timing')
-  timing_positional = (
-      params['timing'].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
-  )
-  has_domain = 'domain' in params
-
-  @functools.wraps(fn)
-  def wrapper(*args: Any, **kwargs: Any) -> Any:
-    in_slot = timing_positional and len(args) > timing_index
-    if in_slot and isinstance(args[timing_index], Semantics):
-      semantics = args[timing_index]
-      clash = 'semantics' in kwargs or 'timing' in kwargs
-    elif 'semantics' in kwargs:
-      semantics = kwargs.pop('semantics')
-      clash = in_slot or 'timing' in kwargs
-    else:
-      return fn(*args, **kwargs)
-    if clash or 'domain' in kwargs:
-      raise TypeError(
-          f'{fn.__qualname__}() takes either semantics= or timing=/domain=, '
-          'not both.'
-      )
-    if semantics is None:
-      kwargs['timing'] = None
-      return fn(*args, **kwargs)
-    timing = timing_of(semantics, f'{fn.__qualname__}(semantics=...)')
-    if in_slot:
-      args = (*args[:timing_index], timing, *args[timing_index + 1 :])
-    else:
-      kwargs['timing'] = timing
-    if has_domain:
-      kwargs['domain'] = Domain.KAHN
-    return fn(*args, **kwargs)
-
-  return wrapper
-
-
-# End of the `Semantics` compatibility block.
 
 
 BOOL_PRODUCER_OPS = frozenset({
@@ -911,7 +806,7 @@ class RingBuffer:
   full (`slots[pull_idx] is not Bottom`) when `pull_idx == push_idx` without a
   separate occupancy counter.
 
-  Both `sync_primitives.buffer` and `kahn_primitives.buffer` execute `pull`
+  Both `sync_primitives.buffer` and `async_primitives.buffer` execute `pull`
   *before* `push` on each active tick, so a full buffer of capacity `size`
   cannot accept a simultaneous `pull` and `push` (raises `BufferError`).
   `pull()` rejects `Absent`/`Bottom` and raises `BufferError` on overflow;
@@ -1427,7 +1322,6 @@ def _exported_primitives(module: Any) -> dict[str, Any]:
   return vars(module)
 
 
-@accepts_semantics
 def register_primitives(timing: Timing, module: Any) -> None:
   """Registers a primitives module for the given timing."""
   primitives_registry[timing] = _exported_primitives(module)
@@ -1477,7 +1371,7 @@ def require_sync_semantics(construct: str = '') -> None:
     timing = Timing.SYNC if sched is None else sched.timing
   if timing is not Timing.SYNC:
     subject = construct or 'Operation'
-    raise RuntimeError(f'{subject} is only supported under SYNC semantics.')
+    raise RuntimeError(f'{subject} is only supported under Timing.SYNC.')
 
 
 async def _comb(
@@ -1499,7 +1393,7 @@ async def _comb(
   # Inline arities 0, 1, and 2 avoid per-tick `pull_all` coroutine/list/tuple
   # and `any(...)` allocations on hot operators (including `CombCallPlan` nodes
   # such as `stream[k]`, `relu`, `axpy`, and `pack_stream`). Under
-  # `Semantics.SYNC`, every port is pulled before checking `Absent` so port
+  # `Timing.SYNC`, every port is pulled before checking `Absent` so port
   # cursors and EOF barriers stay aligned.
   i_vals: tuple[Any, ...] = ()
   if n == 0:

@@ -54,7 +54,7 @@ from psyre.common import (
     Bottom,
     LazyThunk,
     MergeSelector,
-    Semantics,
+    Timing,
     fby,
     format_tag,
     ifthenelse,
@@ -457,7 +457,7 @@ class PayloadTest(absltest.TestCase):
       odd_p = (x & 1) == 1
       return when(odd_p, x), whennot(~odd_p, x)
 
-    g_clk = build_graph(clock_prog, semantics=Semantics.SYNC, optimize=True)
+    g_clk = build_graph(clock_prog, timing=Timing.SYNC, optimize=True)
     check_clocks(g_clk)
     self.assertEqual(
         Scheduler.run_graph(g_clk, horizon=4),
@@ -646,7 +646,7 @@ class PayloadTest(absltest.TestCase):
       sub2 = pure_scale((wx, wy), factor=1)
       return out, sub1, sub2
 
-    g_tree = build_graph(tree_prog, semantics=Semantics.SYNC, optimize=False)
+    g_tree = build_graph(tree_prog, timing=Timing.SYNC, optimize=False)
     optimize_graph(g_tree)
     self.assertIs(g_tree.output[1], g_tree.output[2])
     check_clocks(g_tree)
@@ -721,8 +721,8 @@ class PayloadTest(absltest.TestCase):
           m.val = -1
       return sa, sb, m.val
 
-    sync_res = Scheduler.run(prog, horizon=4, semantics=Semantics.SYNC)
-    kahn_res = Scheduler.run(prog, horizon=4, semantics=Semantics.KAHN)
+    sync_res = Scheduler.run(prog, horizon=4, timing=Timing.SYNC)
+    kahn_res = Scheduler.run(prog, horizon=4, timing=Timing.ASYNC)
     self.assertEqual(sync_res, kahn_res)
     self.assertEqual(sync_res[0], [3, 9, 9, 21])
     self.assertEqual(sync_res[1], [11, 33, 33, 77])
@@ -900,7 +900,7 @@ class NumpyInteropTest(absltest.TestCase):
           m.out = np.multiply(x_dyn, 10.0)
       return m.out, (x > 2.0) & False, when(c, np.sum(x))
 
-    g = build_graph(sync_prog, semantics=Semantics.SYNC, optimize=True)
+    g = build_graph(sync_prog, timing=Timing.SYNC, optimize=True)
     self.assertFalse(g.is_bool_stream(g.output[1]))
     self.assertFalse(g.output[1].static)
     m_out, mask_f, sub_sum = Scheduler.run_graph(
@@ -976,7 +976,7 @@ class JaxInteropTest(absltest.TestCase):
           idxs,
       )
 
-    g = build_graph(prog, semantics=Semantics.SYNC, optimize=True)
+    g = build_graph(prog, timing=Timing.SYNC, optimize=True)
     self.assertFalse(g.is_bool_stream(g.output[2]))
     self.assertFalse(g.output[2].static)
     t_ap, t_mm, t_mask, k_t, vals_t, idxs_t = Scheduler.run_graph(g, horizon=3)
@@ -1283,7 +1283,7 @@ class JaxInteropTest(absltest.TestCase):
       self.assertFalse(contains_stream([1, 'abc', {'k': (2, 3)}]))
       return m.out
 
-    build_graph(prog, semantics=Semantics.SYNC)
+    build_graph(prog, timing=Timing.SYNC)
 
 if __name__ == '__main__':
   absltest.main()

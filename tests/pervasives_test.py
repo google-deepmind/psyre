@@ -37,7 +37,7 @@ from psyre.clock import (
     check_clocks,
 )
 from psyre.common import (
-    Semantics,
+    Timing,
     UNSET,
     buffer,
     counter,
@@ -321,7 +321,7 @@ class PervasivesTest(absltest.TestCase):
       make_prog: Callable[[bool], Callable[[], dict[str, Any]]],
       *,
       horizon: int,
-      semantics: tuple[Semantics, ...] = (Semantics.KAHN, Semantics.SYNC),
+      timing: tuple[Timing, ...] = (Timing.ASYNC, Timing.SYNC),
       clock_calculus: bool = True,
       causality_analysis: bool = True,
       streams: Sequence[str] | None = None,
@@ -330,13 +330,13 @@ class PervasivesTest(absltest.TestCase):
     stream_batches: tuple[Sequence[str] | None, ...] = (
         (None,) if streams is None else (None, streams)
     )
-    for sem in semantics:
+    for sem in timing:
       for cap_streams in stream_batches:
-        with self.subTest(semantics=sem, streams=cap_streams):
+        with self.subTest(timing=sem, streams=cap_streams):
           prim_res = Scheduler.run(
               make_prog(True),
               horizon=horizon,
-              semantics=sem,
+              timing=sem,
               causality_analysis=causality_analysis,
               clock_calculus=clock_calculus,
               streams=cap_streams,
@@ -345,14 +345,14 @@ class PervasivesTest(absltest.TestCase):
           perv_res = Scheduler.run(
               make_prog(False),
               horizon=horizon,
-              semantics=sem,
+              timing=sem,
               causality_analysis=causality_analysis,
               clock_calculus=clock_calculus,
               streams=cap_streams,
           )
           self.assertFalse(Scheduler.deadlocked)
           for key, prim_trace in prim_res.items():
-            with self.subTest(semantics=sem, output=key):
+            with self.subTest(timing=sem, output=key):
               self.assertEqual(prim_trace, perv_res[key])
 
   def test_primitive_node_count_reduction(self):
@@ -378,9 +378,9 @@ class PervasivesTest(absltest.TestCase):
 
       return prog
 
-    for sem in (Semantics.KAHN, Semantics.SYNC):
-      prim_graph = build_graph(build_variant(True), semantics=sem)
-      perv_graph = build_graph(build_variant(False), semantics=sem)
+    for sem in (Timing.ASYNC, Timing.SYNC):
+      prim_graph = build_graph(build_variant(True), timing=sem)
+      perv_graph = build_graph(build_variant(False), timing=sem)
       check_causality(prim_graph)
       check_causality(perv_graph)
       check_clocks(prim_graph)
@@ -462,8 +462,8 @@ class PervasivesTest(absltest.TestCase):
       return prog
 
     self._assert_equivalent(make_prog, horizon=8)
-    for sem in (Semantics.KAHN, Semantics.SYNC):
-      res = Scheduler.run(make_prog(True), horizon=8, semantics=sem)
+    for sem in (Timing.ASYNC, Timing.SYNC):
+      res = Scheduler.run(make_prog(True), horizon=8, timing=sem)
       self.assertEqual(res['cnt_0'], [0, 1, 2, 3, 4, 5, 6, 7])
       self.assertEqual(res['cnt_max'], [1, 2, 3, 4, 4, 4, 4, 4])
       self.assertEqual(res['cnt_over'], [4, 4, 4, 4, 4, 4, 4, 4])
@@ -716,13 +716,13 @@ class PervasivesTest(absltest.TestCase):
     sync_traces = Scheduler.run(
         make_prog(False),
         horizon=10,
-        semantics=Semantics.SYNC,
+        timing=Timing.SYNC,
         clock_calculus=True,
     )
     kahn_traces = Scheduler.run(
         make_prog(False),
         horizon=10,
-        semantics=Semantics.KAHN,
+        timing=Timing.ASYNC,
         clock_calculus=True,
     )
     for key, sync_vals in sync_traces.items():
@@ -784,14 +784,14 @@ class PervasivesTest(absltest.TestCase):
     for label, builder_fn, hz, word in bad_cases:
       for use_prim in (True, False):
         op_fn = buffer if use_prim else self.OPS.buffer
-        for sem in (Semantics.SYNC, Semantics.KAHN):
-          with self.subTest(case=label, primitive=use_prim, semantics=sem):
+        for sem in (Timing.SYNC, Timing.ASYNC):
+          with self.subTest(case=label, primitive=use_prim, timing=sem):
             test_utils.assert_buffer_error(
                 self,
                 lambda fn=builder_fn, op=op_fn: fn(op),
                 hz,
                 word,
-                semantics=sem,
+                timing=sem,
             )
 
   def test_buffer_pervasive_supersampled_reset_and_validation(self):
@@ -831,7 +831,7 @@ class PervasivesTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, 'buffer size must be >= 1'):
       build_graph(
           lambda: self.OPS.buffer(when(True, 1), True, True, size=0),
-          semantics=Semantics.SYNC,
+          timing=Timing.SYNC,
       )
 
     # Unsampled base-clock producer (`counter()`) instead of `. on ip` is
@@ -842,7 +842,7 @@ class PervasivesTest(absltest.TestCase):
       return self.OPS.buffer(counter(), ip, op, size=2)
 
     with self.assertRaises(ClockError):
-      check_clocks(build_graph(bad_clock, semantics=Semantics.SYNC))
+      check_clocks(build_graph(bad_clock, timing=Timing.SYNC))
 
     # Instantaneous cut-through self-loop is rejected by check_causality just
     # like primitive `buffer`:
@@ -852,7 +852,7 @@ class PervasivesTest(absltest.TestCase):
 
     with self.assertRaises(CausalityError):
       check_causality(
-          build_graph(bad_cycle, semantics=Semantics.SYNC)
+          build_graph(bad_cycle, timing=Timing.SYNC)
       )
 
   def test_iterated_pre_fby_post_match_pervasives(self):
@@ -1086,7 +1086,7 @@ class PervasivesTest(absltest.TestCase):
     self._assert_equivalent(
         make_subclock_iterated_prog,
         horizon=10,
-        semantics=(Semantics.SYNC, Semantics.KAHN),
+        timing=(Timing.SYNC, Timing.ASYNC),
         streams=('sub_post', 'rst_post'),
     )
 
@@ -1102,7 +1102,7 @@ class PervasivesTest(absltest.TestCase):
           lambda n=bad_n: self.OPS.morph(0, 1, n),
       ):
         with self.assertRaisesRegex(ValueError, 'integer >= 1'):
-          build_graph(fn, semantics=Semantics.SYNC)
+          build_graph(fn, timing=Timing.SYNC)
 
   def test_counter_tick_and_subclock_current_equivalence(self):
     def make_prog(use_primitives: bool):

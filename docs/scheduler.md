@@ -1,9 +1,9 @@
 # `psyre.scheduler`
 
 Stage-2 demand-driven `asyncio` coroutine scheduler executing finalized Psyre
-graphs under both `Semantics.SYNC` and `Semantics.KAHN` with sliding-window
-eviction, deadlock/EOF distinction, and post-run trace extraction.
-`Domain.SCOTT` runs go to the [Scott-domain engine](scott.md).
+graphs under both `Timing.SYNC` and `Timing.ASYNC` with sliding-window eviction,
+deadlock/EOF distinction, and post-run trace extraction. `Domain.SCOTT` runs go
+to the [Scott-domain engine](scott.md).
 
 ## Overview & Role
 
@@ -23,15 +23,15 @@ runs.
 
 ## Design & Key Invariants
 
-### Mandatory `SYNC` Clock Analysis vs. Optional `KAHN`
+### Mandatory `SYNC` Clock Analysis vs. Optional `ASYNC`
 
-- **`Semantics.SYNC` (default)**: Static clock analysis (`check_clocks`) and
+- **`Timing.SYNC` (default)**: Static clock analysis (`check_clocks`) and
   [`lower_resets`](builder.md#lower_resets) are **mandatory**. Passing
-  `clock_calculus=False` to `Scheduler.run(..., semantics=Semantics.SYNC)`
-  raises `ValueError`, and calling `Scheduler.run_graph(graph, clocks=None)`
+  `clock_calculus=False` to `Scheduler.run(..., timing=Timing.SYNC)` raises
+  `ValueError`, and calling `Scheduler.run_graph(graph, clocks=None)`
   automatically invokes `check_clocks(graph)` and `lower_resets(graph, clocks)`.
-- **`Semantics.KAHN`**: `clock_calculus=False` (or `clocks=None`) is permitted
-  when [`requires_clock_analysis(graph)`](builder.md#conservative-kahn-lowering-gate-requires_clock_analysis)
+- **`Timing.ASYNC`**: `clock_calculus=False` (or `clocks=None`) is permitted
+  when [`requires_clock_analysis(graph)`](builder.md#conservative-async-lowering-gate-requires_clock_analysis)
   is `False`; otherwise `run_graph` raises `ClockError` requesting clock
   analysis so subclocked resets, static ports, or `current()` inputs are lowered
   soundly.
@@ -46,7 +46,7 @@ runs.
   consumers begin tick 0; feedback cycles suspend and resume tick-by-tick.
 - **Stage-2 sibling-`merge` fusion (`_group_sibling_merges`,
   `_run_fused_merges`)**: When clock analysis is active (always under `SYNC`,
-  and under `KAHN` unless `clock_calculus=False`, so unchecked KAHN deadlock
+  and under `ASYNC` unless `clock_calculus=False`, so unchecked ASYNC deadlock
   graphs stay unaltered), causally independent primitive `merge` nodes sharing
   `(selector_id, arity, lookup, bool(arms))` and free of `post`-truncated arms
   are grouped into a single `asyncio.Task` without modifying the Stage-1
@@ -80,7 +80,7 @@ runs.
   When every active task is blocked and no blocked port is ready (and no prior
   EOF cancellation is mid-unwind):
   - Tasks blocked on a **completed producer** are classified as clean horizon
-    EOF (always under `SYNC`; under `KAHN`, when the producer exited via clean
+    EOF (always under `SYNC`; under `ASYNC`, when the producer exited via clean
     EOF in `_eof_streams` or the consumer is arm-scoped, resettable, a `post`
     node, or has already consumed `>= 1` token, separating benign
     finite-horizon truncation—including 0-token `post` when `n >= horizon`—from
@@ -93,7 +93,7 @@ runs.
     is set, a compact `DEBUG` summary is logged, and remaining tasks are
     cancelled.
 - **Post-horizon `Bottom` padding**: After `TaskGroup` exits, under
-  `Semantics.SYNC` when `not self._deadlocked`, `extract_traces` passes
+  `Timing.SYNC` when `not self._deadlocked`, `extract_traces` passes
   `pad_bottom=True` so producer-backed streams truncated early by `post`
   lookahead are padded with trailing [`Bottom`](common.md#sentinels-absent-bottom-none-unset-and-unready)
   entries up to `horizon` without mutating `Stream.seq`.
@@ -191,7 +191,6 @@ class Scheduler:
     graph: Graph          # descriptor delegating to active instance on class access
     timing: Timing        # descriptor delegating to active instance on class access
     domain: Domain        # descriptor delegating to active instance on class access
-    semantics: Semantics  # descriptor delegating to active instance on class access
 
     def __init__(
         self,
@@ -207,11 +206,7 @@ class Scheduler:
   rejected here) and `domain` a `Domain`, and `NotImplementedError` for
   [`Domain.SCOTT`](common.md#execution-settings-timing--domain) under
   `Timing.ASYNC`, and `ValueError` when `graph` was built for another domain
-  than `domain` (`run_graph` passes the graph's domain). Also accepts the
-  former `semantics=`, by keyword or as the first positional argument;
-  `semantics` returns the former spelling of `timing`, and assigning it sets
-  the timing and leaves the domain unchanged (`NotImplementedError` when that
-  would pair `Timing.ASYNC` with `Domain.SCOTT`).
+  than `domain` (`run_graph` passes the graph's domain).
 - **Flags of a run**: `deadlocked` is `True` after a `Domain.KAHN` run that
   ends in a [true deadlock](#o1-deadlock-detection--clean-eof-cancellation),
   or a `Domain.SCOTT` run that leaves a slot of the requested outputs
@@ -227,10 +222,9 @@ class Scheduler:
     [`check_causality`](analysis.md#which-edges-break-cycles) in the graph's
     domain, `check_clocks`) + Stage-2 (`run_graph`) execution returning
     materialized traces matching `graph.output` or `dict[str, list[Any]]` when
-    `streams` is specified. Also accepts the former `semantics=`. `timing` and
-    `domain` are type-checked (`TypeError`) and never forwarded to
-    `main_func`: a program parameter named `timing` or `domain` cannot be
-    passed through `**kwargs`.
+    `streams` is specified. `timing` and `domain` are type-checked (`TypeError`)
+    and never forwarded to `main_func`: a program parameter named `timing` or
+    `domain` cannot be passed through `**kwargs`.
   - `Scheduler.run_graph(graph=None, *, horizon=4, streams=None, clocks=None) -> Any`:
     Executes Stage 2 on a finalized `Graph` (defaulting to `cls.current().graph`)
     using a fresh `Scheduler` instance with the graph's `timing` (`Timing.SYNC`

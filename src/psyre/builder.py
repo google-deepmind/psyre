@@ -36,7 +36,7 @@ import dataclasses
 from typing import Any
 
 # pylint: disable=g-importing-member,g-multiple-import
-from psyre import kahn_primitives as _kahn_primitives  # pylint: disable=unused-import
+from psyre import async_primitives as _async_primitives  # pylint: disable=unused-import
 from psyre import sync_primitives as _sync_primitives  # pylint: disable=unused-import
 from psyre.clock import (
     BASE_CLOCK,
@@ -51,11 +51,9 @@ from psyre.common import (
     Domain,
     MergeSelector,
     PrepareFn,
-    Semantics,
     Timing,
     UNREADY,
     WhenSelector,
-    accepts_semantics,
     active_builder,
     active_scheduler,
     arm_stack,
@@ -210,7 +208,6 @@ class GraphBuilder:
   on_finalize: Callable[['GraphBuilder'], None] | None = None
   resolve_stream = staticmethod(resolve_stream)
 
-  @accepts_semantics
   def __init__(
       self,
       timing: Timing | None = None,
@@ -267,11 +264,6 @@ class GraphBuilder:
   def domain(self) -> Domain:
     """Domain configured on the Graph under construction."""
     return self._graph.domain
-
-  @property
-  def semantics(self) -> Semantics | None:
-    """Former spelling of `timing` (read-only; compatibility)."""
-    return self._graph.semantics
 
   def next_fsm_id(self) -> int:
     """Allocates and returns the next zero-based automaton ID."""
@@ -772,12 +764,12 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
   def lift_subclock_stream(
       src: Stream, target_clk: Clock, src_clk: Clock
   ) -> tuple[Stream, Stream]:
-    """Lifts `src` from `src_clk` to ancestor `target_clk` under KAHN."""
+    """Lifts `src` from `src_clk` to ancestor `target_clk` under ASYNC."""
     # Walks intervening `ClockStep`s bottom-up (`src_clk` -> `target_clk`),
     # nesting complementary `merge` nodes returning `(lifted, present)` where
     # `present` is truthy iff every intervening step activates and `lifted`
     # holds `src` (with a `None` placeholder otherwise). Under finite-horizon
-    # `post` EOF on an inactive subclock tick, `KAHN` gates `b` by `present`
+    # `post` EOF on an inactive subclock tick, `ASYNC` gates `b` by `present`
     # (skipping the dead `lifted` stream and holding), whereas `SYNC` pulls
     # expecting `Absent` and observes `Bottom`.
     key = (src.id, target_clk)
@@ -1037,7 +1029,6 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
   return lowered
 
 
-@accepts_semantics
 def build_graph(
     main_func: Callable[..., Any],
     *args: Any,

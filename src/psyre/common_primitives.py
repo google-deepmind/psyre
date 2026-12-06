@@ -11,11 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Semantics-independent pure combinational Psyre stream primitives.
+"""Timing-independent pure combinational Psyre stream primitives.
 
-Re-exported by both `psyre.sync_primitives` and `psyre.kahn_primitives` so
+Re-exported by both `psyre.sync_primitives` and `psyre.async_primitives` so
 stateless `@psyre_comb(pure=True)` and PyTree packing primitives are defined
-once and shared identically across `Semantics.SYNC` and `Semantics.KAHN`.
+once and shared identically across `Timing.SYNC` and `Timing.ASYNC`.
 """
 
 from typing import Any

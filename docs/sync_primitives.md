@@ -1,28 +1,28 @@
 # `psyre.sync_primitives`
 
-Synchronous (`Semantics.SYNC`) Stage-2 primitive kernels implementing
+Synchronous (`Timing.SYNC`) Stage-2 primitive kernels implementing
 length-preserving, `Absent`-propagating Lustre / Lucid Synchrone and bounded
 lookahead stream combinators.
 
 ## Overview & Role
 
 `psyre.sync_primitives` implements all 21 core reactive primitives under
-`Semantics.SYNC` and registers itself into `psyre.common.primitives_registry`
-at import time via `register_primitives(Timing.SYNC, sys.modules[__name__])`.
-User code normally invokes primitives through top-level `psyre` (which
-dispatches dynamically to the active `GraphBuilder`'s semantics); importing
+`Timing.SYNC` and registers itself into `psyre.common.primitives_registry` at
+import time via `register_primitives(Timing.SYNC, sys.modules[__name__])`. User
+code normally invokes primitives through top-level `psyre` (which dispatches
+dynamically to the active `GraphBuilder`'s timing); importing
 `psyre.sync_primitives` directly is mainly needed by runtime internals or custom
 extensions. Under `Domain.SCOTT`, `post` is replaced by the per-tick step
 function of [`psyre.sync_scott_primitives`](sync_scott_primitives.md); every
 other primitive here runs in both domains.
 
-Under `Semantics.SYNC`, every stream carries one slot per base-clock tick up to
-the execution horizon: active ticks carry present payloads and inactive subclock
+Under `Timing.SYNC`, every stream carries one slot per base-clock tick up to the
+execution horizon: active ticks carry present payloads and inactive subclock
 ticks carry [`Absent`](common.md#sentinels-absent-bottom-none-unset-and-unready).
 Static clock analysis ([`psyre.clock.check_clocks`](clock.md)) and
 [`builder.lower_resets`](builder.md#lower_resets) are mandatory under
-`Semantics.SYNC`, allowing every kernel here to assume all input ports and
-resets satisfy their static clock invariants without ad-hoc unclocked fallback
+`Timing.SYNC`, allowing every kernel here to assume all input ports and resets
+satisfy their static clock invariants without ad-hoc unclocked fallback
 branches.
 
 ## Design & Key Invariants
@@ -78,7 +78,7 @@ branches.
 
 ### Lookahead (`post`) & One-Time Priming
 
-This is the `post` of `Domain.KAHN`, under both timings (`kahn_primitives`
+This is the `post` of `Domain.KAHN`, under both timings (`async_primitives`
 re-exports it); `Domain.SCOTT` uses
 [its own](sync_scott_primitives.md#per-tick-post-any_order), which computes
 each tick on its own.
@@ -96,8 +96,8 @@ each tick on its own.
   `post` bounds lookahead by the active [`Scheduler`](scheduler.md) horizon
   (`i_stream.index >= horizon`), returning cleanly at EOF so `post(x, n)` is
   equivalent to $n$-fold `post` composition for all $n \ge 1$—padded with
-  $\min(n, \text{horizon})$ trailing `Bottom` slots under `Semantics.SYNC`
-  (and emitting $\max(0, \text{horizon} - n)$ values under `Semantics.KAHN`),
+  $\min(n, \text{horizon})$ trailing `Bottom` slots under `Timing.SYNC`
+  (and emitting $\max(0, \text{horizon} - n)$ values under `Timing.ASYNC`),
   matching dynamic and subclocked static inputs uniformly.
 
 ### Rate-Changing & Multiplexing Cursor Discipline
@@ -175,7 +175,7 @@ each tick on its own.
 
 ## See Also
 
-- [`psyre.kahn_primitives`](kahn_primitives.md) — Asynchronous KPN counterparts
+- [`psyre.async_primitives`](async_primitives.md) — Asynchronous KPN counterparts
 - [`psyre.sync_scott_primitives`](sync_scott_primitives.md) — The `post` that replaces this one under `Domain.SCOTT`
 - [`psyre.common`](common.md) — Primitive dispatchers, `RingBuffer`, and `prepare_*` validators
 - [`psyre.clock`](clock.md) — Static synchronous clock rules enforced on every primitive

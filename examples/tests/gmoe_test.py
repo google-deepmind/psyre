@@ -27,7 +27,7 @@ from psyre.builder import build_graph
 from psyre.clock import check_clocks
 from psyre.common import (
     Absent,
-    Semantics,
+    Timing,
     counter,
     logger,
     switch,
@@ -266,7 +266,7 @@ class GmoeTest(absltest.TestCase):
 
     # Pass 0 computes forward prediction/loss; pass 1 emits latched gradients.
     horizon = 2 * dim
-    sync_out = Scheduler.run(circuit, horizon=horizon, semantics=Semantics.SYNC)
+    sync_out = Scheduler.run(circuit, horizon=horizon, timing=Timing.SYNC)
     assert Scheduler.graph is not None
     _assert_no_post_nodes(self, Scheduler.graph)
     fby_nodes = [
@@ -276,7 +276,7 @@ class GmoeTest(absltest.TestCase):
     ]
     self.assertLen(fby_nodes, 1)
 
-    kahn_out = Scheduler.run(circuit, horizon=horizon, semantics=Semantics.KAHN)
+    kahn_out = Scheduler.run(circuit, horizon=horizon, timing=Timing.ASYNC)
     self.assertFalse(Scheduler.deadlocked)
     self.assertEqual(kahn_out, sync_out)
 
@@ -510,9 +510,9 @@ class GmoeTest(absltest.TestCase):
           )
     self.assertEqual(dropped_passes, {0, 1, 2})
 
-    # Verify Absent-elision equivalence under KAHN semantics.
+    # Verify Absent-elision equivalence under ASYNC timing.
     k_fwd, k_bwd = Scheduler.run(
-        circuit, horizon=horizon, semantics=Semantics.KAHN
+        circuit, horizon=horizon, timing=Timing.ASYNC
     )
     self.assertFalse(Scheduler.deadlocked)
     self.assertEqual(k_fwd.o, fwd_out.o)
@@ -592,14 +592,14 @@ class GmoeTest(absltest.TestCase):
         trained,
     )
 
-    # Verify KAHN matches SYNC under Absent elision.
+    # Verify ASYNC matches SYNC under Absent elision.
     k_out = Scheduler.run(
         gmoe_mod.train_chained_gmoe,
         dataset,
         initial,
         lr=0.02,
         horizon=horizon,
-        semantics=Semantics.KAHN,
+        timing=Timing.ASYNC,
     )
     self.assertFalse(Scheduler.deadlocked)
     test_utils.assert_absent_bottom_elision(self, out.loss, k_out.loss)
@@ -844,9 +844,9 @@ class GmoeTest(absltest.TestCase):
     ]
     self.assertLess(sum(post_train_subset), sum(pre_train_subset))
 
-    # Full hierarchical automaton SYNC == KAHN Absent-elision equivalence.
+    # Full hierarchical automaton SYNC == ASYNC Absent-elision equivalence.
     k_out, k_switch = Scheduler.run(
-        main, horizon=total_horizon, semantics=Semantics.KAHN
+        main, horizon=total_horizon, timing=Timing.ASYNC
     )
     self.assertFalse(Scheduler.deadlocked)
     for k_tr in (k_out.mode, k_switch, k_out.train_loss, k_out.eval_loss):
@@ -1022,7 +1022,7 @@ class GmoeTest(absltest.TestCase):
         gate=gmoe_mod.GateParams(w=(0.4, -0.2, 0.1), b=(0.1, 0.0, -0.1)),
         experts=(uniform_expert, uniform_expert, uniform_expert),
     )
-    for sem in (Semantics.SYNC, Semantics.KAHN):
+    for sem in (Timing.SYNC, Timing.ASYNC):
       eval_1d = Scheduler.run(
           lambda: gmoe_mod.eval_chained_gmoe(
               [([1.0], 0.5), ([2.0], 1.0)],
@@ -1030,7 +1030,7 @@ class GmoeTest(absltest.TestCase):
               dimension=1,
           ),
           horizon=3,
-          semantics=sem,
+          timing=sem,
       )
       self.assertLen(present_values(eval_1d), 2)
 

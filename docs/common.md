@@ -1,18 +1,17 @@
 # `psyre.common`
 
 Shared runtime infrastructure bridging Stage-1 graph elaboration and Stage-2
-execution: sentinels, `Timing` and `Domain` enums (with the former `Semantics`
-spelling), tag/selector algebra, Stage-1 scope stacks, node decorators,
-`RingBuffer`, structural step equivalence, the start-flag rule of stateful
-nodes, the request for later active ticks, and the 21 core primitive
-dispatchers.
+execution: sentinels, `Timing` and `Domain` enums, tag/selector algebra, Stage-1
+scope stacks, node decorators, `RingBuffer`, structural step equivalence, the
+start-flag rule of stateful nodes, the request for later active ticks, and the
+21 core primitive dispatchers.
 
 ## Overview & Role
 
 `psyre.common` is the shared contract layer sitting directly above
 [`psyre.payload`](payload.md). Both Stage-1 modules (`stream`, `graph`,
 `builder`, `match`, `automaton`, `clock`, `optimization`) and Stage-2 modules
-(`sync_primitives`, `kahn_primitives`, `sync_scott_primitives`, `scheduler`,
+(`sync_primitives`, `async_primitives`, `sync_scott_primitives`, `scheduler`,
 `scott`) depend on `psyre.common`, while `psyre.common` avoids circular
 imports back into `stream`, `graph`, or `scheduler` by communicating through
 `ContextVar` slots (`active_builder`, `active_scheduler`) and internal
@@ -27,7 +26,7 @@ first-class payload value on every stream:
 
 | Value | Role & Contract |
 |---|---|
-| `Absent` | Synchronous clock-absence marker emitted on inactive subclock ticks under `Semantics.SYNC` (never emitted under `Semantics.KAHN`). Forbidden in static streams, `RingBuffer`, and as a return/yield value from `@psyre_comb`/`@psyre_sequ` (`TypeError`). |
+| `Absent` | Synchronous clock-absence marker emitted on inactive subclock ticks under `Timing.SYNC` (never emitted under `Timing.ASYNC`). Forbidden in static streams, `RingBuffer`, and as a return/yield value from `@psyre_comb`/`@psyre_sequ` (`TypeError`). |
 | `Bottom` | Undefined/uninitialized slot marker (empty `RingBuffer` slots, uninitialized internal primitive state, post-horizon EOF trace padding, and slots a [`Domain.SCOTT`](scott.md) run leaves unfilled). Never written to `Stream.seq` (`Stream.push(Bottom)` raises `TypeError`; observing `Bottom` on `pull()` raises `RuntimeError`). |
 | `None` | Ordinary valid stream payload value (e.g., `pre` initial values, `current` default, valid buffered element). |
 | `UNSET` | Internal marker distinguishing omitted optional arguments (such as `default=UNSET` in `merge`/`switch`) from explicit `default=None`. |
@@ -54,7 +53,7 @@ Two independent enums configure graph construction and execution. A
   possibly waiting for value `k + 1`.
 - **Primitive registry by timing and domain**: `primitives_registry` maps each
   `Timing` to a primitives module (`sync_primitives` registers under
-  `Timing.SYNC`, `kahn_primitives` under `Timing.ASYNC`), and a
+  `Timing.SYNC`, `async_primitives` under `Timing.ASYNC`), and a
   `(Timing, Domain)` pair to a module whose primitives replace those of the
   timing in that domain only (`register_domain_primitives`;
   [`sync_scott_primitives`](sync_scott_primitives.md), holding `post`,
@@ -72,11 +71,10 @@ Two independent enums configure graph construction and execution. A
   `require_implemented_domain(timing, domain)` raises `NotImplementedError` for
   `Domain.SCOTT` under `Timing.ASYNC`; under `Timing.SYNC` (or an unspecified
   timing), a `Domain.SCOTT` graph runs on the
-  [Scott-domain engine](scott.md). It is called by `GraphBuilder.__init__`
-  (on the `Graph` it builds or extends, hence by `build_graph`,
-  `Scheduler.run`, and standalone `psyre_equations`), by `Scheduler.__init__`
-  (hence by `Scheduler.run_graph`), and on assignment of
-  `Scheduler.semantics`. A `Graph` itself may hold `Domain.SCOTT` under either
+  [Scott-domain engine](scott.md). It is called by `GraphBuilder.__init__` (on
+  the `Graph` it builds or extends, hence by `build_graph`, `Scheduler.run`, and
+  standalone `psyre_equations`) and by `Scheduler.__init__` (hence by
+  `Scheduler.run_graph`). A `Graph` itself may hold `Domain.SCOTT` under either
   timing.
 - **Type checks on entry**: `require_timing_and_domain(caller, timing, domain,
   ...)` raises `TypeError` (naming `caller`, the argument, and the enum's
@@ -88,33 +86,9 @@ Two independent enums configure graph construction and execution. A
   arguments of the entry point itself and are not passed on to the program's
   `**kwargs`.
 
-### Former `Semantics` Spelling (`accepts_semantics`)
-
-`Semantics` is the former single switch, kept for compatibility:
-`Semantics.SYNC` stands for `Timing.SYNC` and `Semantics.KAHN` for
-`Timing.ASYNC`, both in `Domain.KAHN`. `semantics_of(timing)` and
-`timing_of(semantics, label)` translate between the two spellings (`timing_of`
-raises `TypeError` on a non-`Semantics` value). Psyre itself tests only
-`Timing` and `Domain`; the former spelling enters through two adapters:
-
-- **`@accepts_semantics`** wraps `Graph.__init__`, `Graph.mark_resets_lowered`,
-  `Graph.is_resets_lowered_for`, `GraphBuilder.__init__`, `build_graph`,
-  `Scheduler.__init__`, `Scheduler.run`, `psyre_equations`, and
-  `register_primitives`. A `semantics=s` keyword, or a `Semantics` member passed
-  positionally where `timing` goes, reaches the function as the timing `s`
-  stands for, plus `domain=Domain.KAHN` when the function has a `domain`
-  parameter; `semantics=None` reaches it as `timing=None`. Passing `semantics`
-  together with `timing` or `domain` raises `TypeError`, as does a `semantics`
-  value that is not a `Semantics` member.
-- **`semantics` attributes**: `Graph.semantics`, `GraphBuilder.semantics`, and
-  `Scheduler.semantics` return `semantics_of(timing)`. Assigning
-  `Graph.semantics` or `Scheduler.semantics` sets the timing the value stands
-  for and leaves the domain unchanged (`TypeError` on a non-`Semantics` value;
-  only `Graph.semantics` accepts `None`). `GraphBuilder.semantics` is read-only.
-
 ### Strict Lossless `RingBuffer`
 
-`RingBuffer(size)` backs the `buffer` primitive in both `SYNC` and `KAHN`:
+`RingBuffer(size)` backs the `buffer` primitive in both `SYNC` and `ASYNC`:
 
 - Initializes `slots = [Bottom] * size` with `pull_idx = 0`, `push_idx = 0`.
 - Using `Bottom` for empty/drained slots allows `None` to be buffered safely and
@@ -254,19 +228,13 @@ registered for `Domain.SCOTT` only
 - `Timing`: `Enum` with members `Timing.SYNC` and `Timing.ASYNC`; `Domain`:
   `Enum` with members `Domain.KAHN` and `Domain.SCOTT` *(both re-exported from
   `psyre`; see [Execution Settings](#execution-settings-timing--domain))*.
-- `Semantics`: `Enum` with members `Semantics.KAHN` and `Semantics.SYNC`
-  *(re-exported from `psyre`; former spelling, see
-  [`accepts_semantics`](#former-semantics-spelling-accepts_semantics))*.
 - `require_implemented_domain(timing: Timing | None, domain: Domain) -> None`,
   `require_timing_and_domain(caller: str, timing: Any, domain: Any, *, timing_may_be_none: bool = False, forwards_kwargs: bool = False) -> None`.
-- `semantics_of(timing: Timing | None) -> Semantics | None`,
-  `timing_of(semantics: Semantics, label: str) -> Timing`,
-  `accepts_semantics(fn: Callable[..., Any]) -> Callable[..., Any]`.
 - `logger`: Module logger `'psyre'` *(re-exported from `psyre`)*.
 - `BOOL_PRODUCER_OPS`, `BOOL_BINARY_OPS`, `BOOL_DOMAIN`, `TagKey`, `PrepareFn`,
   `primitives_registry: dict[Timing | tuple[Timing, Domain], dict[str, Any]]`.
 - `register_primitives(timing: Timing, module: Any) -> None`
-  *(re-exported from `psyre`; also accepts the former `semantics=`)*.
+  *(re-exported from `psyre`)*.
 - `register_domain_primitives(timing: Timing, domain: Domain, module: Any) -> None`:
   Registers `module` under `(timing, domain)`; its primitives replace those
   registered for `timing`, in `domain` only.
@@ -339,7 +307,7 @@ registered for `Domain.SCOTT` only
 All 21 built-in stream combinators expose attached `inspect.Signature` objects
 matching their Stage-1 keyword parameter names and dispatch dynamically to the
 active `GraphBuilder`'s registered `Timing` implementation (`sync_primitives`
-or `kahn_primitives`; `post` from `sync_scott_primitives` under
+or `async_primitives`; `post` from `sync_scott_primitives` under
 `Timing.SYNC` + `Domain.SCOTT`):
 
 `buffer`, `counter`, `current`, `fby`, `ifthenelse`, `is_`, `is_not`, `merge`,
@@ -349,7 +317,7 @@ or `kahn_primitives`; `post` from `sync_scott_primitives` under
 ## See Also
 
 - [`psyre.payload`](payload.md) — First-order payload validation and `CombCallPlan`
-- [`psyre.sync_primitives`](sync_primitives.md) and [`psyre.kahn_primitives`](kahn_primitives.md) — Stage-2 kernel implementations
+- [`psyre.sync_primitives`](sync_primitives.md) and [`psyre.async_primitives`](async_primitives.md) — Stage-2 kernel implementations
 - [`psyre.sync_scott_primitives`](sync_scott_primitives.md) — The `post` of `Timing.SYNC` + `Domain.SCOTT`, registered by domain
 - [`psyre.builder`](builder.md) — Stage-1 `GraphBuilder` and `lower_resets`
 - [`psyre.scott`](scott.md) — Scott-domain engine for `Timing.SYNC` + `Domain.SCOTT`, which answers `nth_active_tick`

@@ -1,17 +1,17 @@
 # `psyre.common_primitives`
 
-Semantics-independent pure combinational and PyTree-packing stream primitives
+Timing-independent pure combinational and PyTree-packing stream primitives
 shared verbatim between [`psyre.sync_primitives`](sync_primitives.md)
-(`Semantics.SYNC`) and [`psyre.kahn_primitives`](kahn_primitives.md)
-(`Semantics.KAHN`).
+(`Timing.SYNC`) and [`psyre.async_primitives`](async_primitives.md)
+(`Timing.ASYNC`).
 
 ## Overview & Role
 
 All 8 primitives in `psyre.common_primitives` are stateless, length-preserving
 `@psyre_comb(pure=True)` (or PyTree projection) operators whose Stage-2 behavior
-is identical under both synchronous and Kahn Process Network execution. Both
-semantics modules re-export them directly, and top-level `psyre` exposes them
-through its dynamic primitive dispatchers with attached `inspect.Signature`
+is identical under both synchronous and Kahn Process Network execution. The
+modules of both timings re-export them directly, and top-level `psyre` exposes
+them through its dynamic primitive dispatchers with attached `inspect.Signature`
 metadata.
 
 ## Design & Key Invariants
@@ -40,7 +40,7 @@ metadata.
 ## Public API Reference
 
 All 8 functions below are exported in `psyre.common_primitives.__all__` and
-re-exported from `psyre`, `psyre.sync_primitives`, and `psyre.kahn_primitives`:
+re-exported from `psyre`, `psyre.sync_primitives`, and `psyre.async_primitives`:
 
 - `ifthenelse(c, t, f) -> Stream`: Same-clock strictly scalar conditional
   (`t if c else f`). For elementwise array selection, use `np.where`,
@@ -64,6 +64,6 @@ re-exported from `psyre`, `psyre.sync_primitives`, and `psyre.kahn_primitives`:
 
 ## See Also
 
-- [`psyre.sync_primitives`](sync_primitives.md) and [`psyre.kahn_primitives`](kahn_primitives.md) — Semantics-specific primitive kernels
+- [`psyre.sync_primitives`](sync_primitives.md) and [`psyre.async_primitives`](async_primitives.md) — Timing-specific primitive kernels
 - [`psyre.jax.transforms`](jax_transforms.md) — JAX-tagged `pack_stream` / `unpack_stream`
 - [`psyre.payload`](payload.md#pytree-registration--call-plans) — `PyTreeSpec` and `compile_pytree_spec`

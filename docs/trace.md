@@ -7,8 +7,8 @@ bottom padding on materialized trace sequences.
 
 After Stage-2 execution completes, [`Scheduler.run`](scheduler.md#scheduler) and
 [`Scheduler.run_graph`](scheduler.md#scheduler) return Python lists (or nested
-containers of lists) representing per-tick stream traces. Under
-`Semantics.SYNC`, a trace entry can be:
+containers of lists) representing per-tick stream traces. Under `Timing.SYNC`, a
+trace entry can be:
 
 - a **present payload value** (including `None`, `False`, `0`, or `''`),
 - **`Absent`** (an inactive subclock tick), or
@@ -74,8 +74,8 @@ def present_values(trace: Sequence[Any]) -> list[Any]
 ```
 
 Returns a new list containing all elements of `trace` that are neither `Absent`
-nor `Bottom` (`O(len(trace))`). Useful for comparing `Semantics.SYNC` and
-`Semantics.KAHN` traces under `Absent`/`Bottom` elision.
+nor `Bottom` (`O(len(trace))`). Useful for comparing `Timing.SYNC` and
+`Timing.ASYNC` traces under `Absent`/`Bottom` elision.
 
 ### `format_cell`
 
