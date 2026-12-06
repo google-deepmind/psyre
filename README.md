@@ -46,8 +46,21 @@ in [docs/README.md](docs/README.md).
   standard Python operators, reactive delay and clock-sampling combinators
   (including multi-valued clock predicates, same-clock multiplexing, and
   asynchronous buffering), sequential reductions, and custom stateless or
-  stateful primitives, then execute under either synchronous or Kahn Process
-  Network semantics.
+  stateful primitives, then execute them along two independent axes: the
+  timing, `Timing.SYNC` (Lustre-style streams carrying `Absent` on inactive
+  ticks) or `Timing.ASYNC` (Kahn Process Network streams of present values
+  only), and the domain, `Domain.KAHN` (the values of a stream are computed in
+  index order; the default) or `Domain.SCOTT` (each value is computed on its
+  own, in any order). The former `semantics=Semantics.SYNC` and
+  `semantics=Semantics.KAHN` are still accepted and stand for `Timing.SYNC` and
+  `Timing.ASYNC` in `Domain.KAHN`.
+- **Recurrences Backward in Time**: Under `Timing.SYNC` with `Domain.SCOTT`, a
+  second execution engine computes each value once, in any order, so a stream
+  may be defined through `post` of itself: the recursive `backfill` of
+  Potop-Butucaru et al. (2023),
+  `o = merge(bp, when(bp, i), whennot(bp, post(lambda: o)))`, or an RNN cell
+  with its reverse pass. Under `Domain.KAHN` such a recurrence is a
+  `CausalityError`. `Timing.ASYNC` with `Domain.SCOTT` is not implemented.
 - **Hierarchical Automata, Pattern Matching & Subgraphs**: Write nested state
   machines with weak and strong transitions, scoped resets, inter-state memory,
   clocked pattern matching, and modular subgraph hierarchies that lower cleanly
@@ -59,9 +72,10 @@ in [docs/README.md](docs/README.md).
   mux folding, pure combinational common-subexpression elimination, and
   dead-code elimination.
 - **Static Causality & Synchronous Clock Calculus**: Static analyses verify that
-  every instantaneous feedback cycle is broken by a unit delay and infer and
-  validate hierarchical subclocks across sampling, merging, multiplexing,
-  buffering, resets, pattern matches, and automata.
+  every instantaneous feedback cycle is broken by a unit delay (or, under
+  `Domain.SCOTT`, by `post`) and infer and validate hierarchical subclocks
+  across sampling, merging, multiplexing, buffering, resets, pattern matches,
+  and automata.
 - **Interactive Schematic Visualization**: Render Stage-1 dataflow graphs into
   interactive pan/zoom SVG schematics in Jupyter and Colab with collapsible
   automaton and subgraph hierarchies, subclock annotations, feedback back-edge
@@ -80,8 +94,8 @@ in [docs/README.md](docs/README.md).
 - **Core package**: Stream representation, Stage-1 graph construction and pure
   dataflow IR, synchronous and Kahn primitives, pattern matching and
   hierarchical automata lowering, static causality and clock analyses,
-  whole-program graph optimization, Stage-2 runtime scheduler, post-run trace
-  inspection, and interactive SVG visualization.
+  whole-program graph optimization, Stage-2 runtime scheduler and Scott-domain
+  engine, post-run trace inspection, and interactive SVG visualization.
 - **Examples** (`examples/src/`):
   - *Systolic Array*: Decoupled hardware/software 4x4 weight- and
     output-stationary (`WS` / `OS`) tiled matrix multiplication in pure Psyre: a
@@ -97,10 +111,17 @@ in [docs/README.md](docs/README.md).
     gradients, delayed parameter updates, `SYNC`/`KAHN` parity, and hierarchical
     `INFERENCE`/`TRAINING` mode automata where inactive experts stay absent and
     frozen.
+  - *Backpropagation Through Time with `post`*: A 1-layer RNN trained by
+    gradient descent, whose forward pass is one cell on a cycle through `fby`
+    and whose reverse pass is one cell on a cycle through `post`, with the
+    recursive `backfill` summing the gradients of each pass; runs under
+    `Timing.SYNC` with `Domain.SCOTT` (`bptt.py`).
 - **Notebooks** (`notebooks/`): Interactive Colab/Jupyter walkthroughs.
   Recommended reading order: `simple_colab.ipynb` (canonical Lustre/Heptagon
   idioms, automata, clocks, `post`) → `systolic_colab.ipynb` (4x4 systolic
-  array) → `gmoe_colab.ipynb` (sparsely-gated Mixture of Experts).
+  array) → `gmoe_colab.ipynb` (sparsely-gated Mixture of Experts) →
+  `bptt_colab.ipynb` (backpropagation through time as a recurrence through
+  `post`, under `Domain.SCOTT`).
 - **Tests** (`tests/` and `examples/tests/`): Unit test suites covering
   semantics, lowering, static analyses, optimization, visualization, and all
   examples.
