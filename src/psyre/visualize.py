@@ -36,6 +36,7 @@ from psyre import clock
 from psyre import common
 from psyre import graph as graph_lib
 from psyre import gui
+from psyre import payload
 from psyre import stream as stream_lib
 import pydot
 
@@ -398,6 +399,85 @@ def _is_custom_local_name(local: str, op: str) -> bool:
   return bool(local) and local != op and local not in _DEFAULT_NODE_LOCAL_NAMES
 
 
+def _is_stream_getitem_node(node: graph_lib.Node) -> bool:
+  """Returns True when `node` is a `Stream.__getitem__` projection op."""
+  return node.op == '__getitem__' and common.is_step_of(
+      stream_lib.Stream, '__getitem__', node.step_func
+  )
+
+
+def _static_tuple_projection(
+    node: graph_lib.Node,
+) -> tuple[stream_lib.Stream, int] | None:
+  """Returns `(source_stream, index)` for a static non-negative `s[i]` op."""
+  if (
+      node.is_stateful
+      or node.resets
+      or not _is_stream_getitem_node(node)
+      or _is_custom_local_name(_node_local_name(node), node.op)
+  ):
+    return None
+  call_args, call_kwargs = payload.materialize_comb_call(
+      node.kwargs, node.inputs
+  )
+  if call_kwargs or len(call_args) != 2:
+    return None
+  target, key = call_args
+  if (
+      isinstance(target, stream_lib.Stream)
+      and isinstance(key, int)
+      and not isinstance(key, bool)
+      and key >= 0
+  ):
+    return target, key
+  return None
+
+
+def _collapse_tuple_projections(
+    target_graph: graph_lib.Graph,
+    clocks: clock.ClockAssignment,
+) -> dict[int, tuple[graph_lib.Node, int]]:
+  """Maps collapsible static `s[i]` projection node IDs to `(producer, i)`."""
+  raw_nodes = target_graph.nodes
+  output_leaf_sids = {
+      s.id for s in graph_lib.iter_output_leaves(target_graph.output)
+  }
+  reset_sids: set[int] = set()
+  for n in raw_nodes:
+    for r in n.resets:
+      reset_sids.add(r.id)
+  proj_map: dict[int, tuple[graph_lib.Node, int]] = {}
+  for prod in raw_nodes:
+    if (
+        prod.builtin_op() is not None
+        or _is_stream_getitem_node(prod)
+        or prod.output.id in output_leaf_sids
+        or prod.output.id in reset_sids
+    ):
+      continue
+    consumers = target_graph.consumers(prod.output)
+    if not consumers:
+      continue
+    prod_act = clocks.node_clock(prod).steps
+    candidate: list[tuple[int, int]] = []
+    all_collapsible = True
+    for cons in consumers:
+      proj = _static_tuple_projection(cons)
+      if (
+          proj is None
+          or proj[0].id != prod.output.id
+          or cons.prefixes != prod.prefixes
+          or clocks.node_clock(cons).steps != prod_act
+      ):
+        all_collapsible = False
+        break
+      candidate.append((cons.id, proj[1]))
+    if all_collapsible:
+      for cons_id, proj_idx in candidate:
+        proj_map[cons_id] = (prod, proj_idx)
+  return proj_map
+
+
 def _counted_delay(node: graph_lib.Node) -> int | None:
   """Returns `n > 1` for counted stateful ops (`fby`/`pre`/`post`/`morph`)."""
   if not node.is_primitive(*_COUNTED_STATEFUL_OPS):
@@ -579,6 +659,7 @@ def _node_tooltip(
     clk_str: str,
     stream_names: Mapping[int, str],
     in_cycle: bool,
+    proj_indices: tuple[int, ...] = (),
 ) -> str:
   """Builds a multi-field summary string for tooltips and node inspection."""
   parts: list[str] = []
@@ -588,6 +669,9 @@ def _node_tooltip(
   out_name = stream_names.get(node.output.id, '')
   if out_name and out_name not in {disp_name, full_name, node.name}:
     parts.append(f'stream={out_name}')
+  if proj_indices:
+    idx_str = _join_truncated([str(i) for i in proj_indices], 8, ',')
+    parts.append(f'outputs=[{idx_str}]')
   if node.is_primitive('when') and (sel_lbl := _when_selector_label(node)):
     parts.append(f'match={sel_lbl}')
   if (n_val := _counted_delay(node)) is not None:
@@ -620,12 +704,19 @@ def _make_op_node_attrs(
     in_cycle: bool,
     num_left_inputs: int,
     left_port_labels: tuple[str, ...] = (),
+    proj_indices: tuple[int, ...] = (),
 ) -> tuple[dict[str, Any], gui.NodeShapeSpec, str]:
   """Computes DOT attrs, `NodeShapeSpec`, and tooltip for a primitive Node."""
   dom_id = f'psyre_n_{node.id}'
   fill, border, text_color = _node_palette(node, in_cycle)
   tooltip = _node_tooltip(
-      node, disp_name, full_name, clk_str, stream_names, in_cycle
+      node,
+      disp_name,
+      full_name,
+      clk_str,
+      stream_names,
+      in_cycle,
+      proj_indices=proj_indices,
   )
   use_table_ports = (
       rankdir == 'LR'
@@ -910,11 +1001,17 @@ def _net_ref_label(
     collapsed_disp: str | None = None,
     *,
     short: bool = False,
+    proj_idx: int | None = None,
 ) -> str:
   """Formats a compact schematic net-reference badge label for `stream`."""
   explicit = stream_names.get(stream.id, '')
   if prod is not None:
-    base = explicit or disp_names[prod.id]
+    if explicit:
+      base = explicit
+    elif proj_idx is not None:
+      base = f'{disp_names[prod.id]}[{proj_idx}]'
+    else:
+      base = disp_names[prod.id]
     if short:
       return f'↪ {base.rsplit("/", 1)[-1]}'
     if collapsed_disp:
@@ -943,20 +1040,61 @@ class _GraphVizContext:
   def __init__(self, target_graph: graph_lib.Graph) -> None:
     target_graph.require_finalized()
     self.clocks = clock.check_clocks(target_graph)
-    self.nodes = target_graph.nodes
-    self.producer_by_sid = {n.output.id: n for n in self.nodes}
+    raw_nodes = target_graph.nodes
+    proj_map = _collapse_tuple_projections(target_graph, self.clocks)
+    self.nodes = tuple(n for n in raw_nodes if n.id not in proj_map)
+    self.producer_by_sid: dict[int, graph_lib.Node] = {
+        n.output.id: n for n in self.nodes
+    }
+    self.stream_by_sid: dict[int, stream_lib.Stream] = {
+        s.id: s for s in target_graph.streams
+    }
+    self.stream_proj_index: dict[int, int] = {}
+    proj_outputs_by_pid: dict[int, list[stream_lib.Stream]] = {}
+    proj_indices_by_pid: dict[int, list[int]] = {}
+    for g in raw_nodes:
+      if (entry := proj_map.get(g.id)) is not None:
+        prod, proj_idx = entry
+        self.producer_by_sid[g.output.id] = prod
+        self.stream_proj_index[g.output.id] = proj_idx
+        proj_outputs_by_pid.setdefault(prod.id, []).append(g.output)
+        proj_indices_by_pid.setdefault(prod.id, []).append(proj_idx)
+    self.proj_indices_by_pid: dict[int, tuple[int, ...]] = {
+        pid: tuple(sorted(set(indices)))
+        for pid, indices in proj_indices_by_pid.items()
+    }
     self.stream_names = _explicit_stream_names(
         target_graph, self.producer_by_sid
     )
-    self.consumers_by_sid: dict[int, tuple[graph_lib.Node, ...]] = {
-        n.output.id: target_graph.consumers(n.output) for n in self.nodes
-    }
+    self.consumers_by_sid: dict[int, tuple[graph_lib.Node, ...]] = {}
+    for n in self.nodes:
+      if (proj_outs := proj_outputs_by_pid.get(n.id)) is not None:
+        seen_cids: set[int] = set()
+        merged: list[graph_lib.Node] = []
+        for p_out in proj_outs:
+          for cons in target_graph.consumers(p_out):
+            if cons.id not in seen_cids:
+              seen_cids.add(cons.id)
+              merged.append(cons)
+        self.consumers_by_sid[n.output.id] = tuple(merged)
+      else:
+        self.consumers_by_sid[n.output.id] = target_graph.consumers(n.output)
     cycle = analysis.find_instantaneous_cycle(target_graph)
-    self.cycle_ids = {n.id for n in cycle} if cycle is not None else set()
+    self.cycle_ids: set[int] = set()
     self.cycle_edges: set[tuple[int, int]] = set()
     if cycle is not None:
-      for idx, src_node in enumerate(cycle):
-        self.cycle_edges.add((src_node.id, cycle[(idx + 1) % len(cycle)].id))
+      dedup_cycle: list[int] = []
+      for n in cycle:
+        nid = proj_map[n.id][0].id if n.id in proj_map else n.id
+        if not dedup_cycle or dedup_cycle[-1] != nid:
+          dedup_cycle.append(nid)
+      if len(dedup_cycle) > 1 and dedup_cycle[0] == dedup_cycle[-1]:
+        dedup_cycle.pop()
+      self.cycle_ids = set(dedup_cycle)
+      for idx, src_id in enumerate(dedup_cycle):
+        self.cycle_edges.add(
+            (src_id, dedup_cycle[(idx + 1) % len(dedup_cycle)])
+        )
 
     self.stream_fanout: dict[int, int] = {}
     self.descendant_nodes: dict[str, list[graph_lib.Node]] = {}
@@ -1165,7 +1303,8 @@ class _GraphVizContext:
             if cons.id not in pfx_ids:
               exits.append(cons)
             elif cons.id not in inst_seen and any(
-                inp is curr.output for inp in cons.instantaneous_input_streams()
+                self.producer_by_sid.get(inp.id) is curr
+                for inp in cons.instantaneous_input_streams()
             ):
               inst_seen.add(cons.id)
               stack.append(cons)
@@ -1573,9 +1712,15 @@ class _DotBuilder:
     """Emits a compact net-reference badge (or virtual SVG stub) for a port."""
     ctx = self.ctx
     dec_pfx = ctx.decoded_pfx_by_pfx[collapsed_pfx] if collapsed_pfx else None
+    proj_idx = ctx.stream_proj_index.get(stream.id)
     ref_label = _net_ref_label(
-        stream, prod, ctx.stream_names, ctx.disp_name_by_nid, dec_pfx,
+        stream,
+        prod,
+        ctx.stream_names,
+        ctx.disp_name_by_nid,
+        dec_pfx,
         short=virtual,
+        proj_idx=proj_idx,
     )
     if prod is not None:
       src_key = collapsed_box_dot or f'n_{prod.id}'
@@ -1587,7 +1732,8 @@ class _DotBuilder:
       fsm_pfx = collapsed_pfx if register_fsm_box else None
     elif prod is not None:
       net_key = f'n_{prod.id}'
-      src_desc = f'{ctx.full_name_by_nid[prod.id]}#{prod.id}'
+      proj_tag = f'[{proj_idx}]' if proj_idx is not None else ''
+      src_desc = f'{ctx.full_name_by_nid[prod.id]}{proj_tag}#{prod.id}'
     else:
       net_key = f'in_{stream.id}'
       src_desc = ctx.stream_names.get(stream.id) or f'S_{stream.id}'
@@ -1984,6 +2130,7 @@ class _DotBuilder:
           in_cycle=node.id in ctx.cycle_ids,
           num_left_inputs=num_left_in,
           left_port_labels=port_labels,
+          proj_indices=ctx.proj_indices_by_pid.get(node.id, ()),
       )
       p_node = self._node(f'n_{node.id}', **node_attrs)
       dom_id = f'psyre_n_{node.id}'
@@ -2239,6 +2386,7 @@ class _DotBuilder:
         stream = streams[0]
         count = len(streams)
         prod = ctx.producer_by_sid.get(stream.id)
+        prod_pfx, prod_box_dot = self._collapsed_box_for_prod(prod)
         is_inline = prod is None and stream.static
         use_ref = self._use_box_net_ref(pfx, stream, prod)
         if is_reset:
@@ -2248,7 +2396,6 @@ class _DotBuilder:
           suffix = f'{box_dot}_in{in_idx}'
         is_virtual = in_grid and (is_inline or use_ref)
         if use_ref:
-          prod_pfx, prod_box_dot = self._collapsed_box_for_prod(prod)
           if is_reset:
             ref_pal = gui.STYLE_RST_REF
           elif prod is None:
@@ -2286,20 +2433,32 @@ class _DotBuilder:
           left_idx += 1
         else:
           dst_ep = f'{box_dot}:{self.in_port}'
+        proj_idx = ctx.stream_proj_index.get(stream.id)
         if count > 1:
-          names = ', '.join(
-              ctx.stream_names.get(s.id)
-              or ctx.disp_name_by_nid[ctx.producer_by_sid[s.id].id]
-              for s in streams
-          )
+          parts: list[str] = []
+          for s in streams:
+            if explicit := ctx.stream_names.get(s.id):
+              parts.append(explicit)
+            else:
+              disp = ctx.disp_name_by_nid[ctx.producer_by_sid[s.id].id]
+              s_proj = ctx.stream_proj_index.get(s.id)
+              parts.append(f'{disp}[{s_proj}]' if s_proj is not None else disp)
+          names = ', '.join(parts)
         else:
           names = ''
         if is_reset:
-          rst_info = (
-              f'reset bus (×{count}) -> {dec_pfx} | streams={names}'
-              if count > 1
-              else f'reset -> {dec_pfx} | stream=S_{stream.id}'
-          )
+          if count > 1:
+            rst_info = f'reset bus (×{count}) -> {dec_pfx} | streams={names}'
+            rst_label = f'rst ×{count}'
+          else:
+            rst_info = f'reset -> {dec_pfx} | stream=S_{stream.id}'
+            if proj_idx is not None:
+              rst_info = f'{rst_info} | out=[{proj_idx}]'
+            rst_label = (
+                f'[{proj_idx}] rst'
+                if (proj_idx is not None and not use_ref and prod_pfx is None)
+                else 'rst'
+            )
           self._add_reset_edge(
               self.dot,
               src_ep,
@@ -2308,7 +2467,7 @@ class _DotBuilder:
               rst_info,
               is_inline=is_inline,
               constraint='true' if (is_inline or use_ref) else 'false',
-              label=f'rst ×{count}' if count > 1 else 'rst',
+              label=rst_label,
               penwidth='2.0' if count > 1 else '',
               stub_node=src_ep if is_virtual else '',
           )
@@ -2341,12 +2500,20 @@ class _DotBuilder:
         if count > 1:
           edge_info = f'bus (×{count}) -> {dec_pfx} | streams={names}'
           edge_penwidth = '2.0'
+          edge_label = f'×{count}'
         else:
           edge_info = (
               f'edge -> {dec_pfx} | stream=S_{stream.id} | '
               f'clock={ctx.stream_clock_str(stream)}'
           )
+          if proj_idx is not None:
+            edge_info = f'{edge_info} | out=[{proj_idx}]'
           edge_penwidth = '1.5' if is_back else '1.4'
+          edge_label = (
+              f'[{proj_idx}]'
+              if (proj_idx is not None and not use_ref and prod_pfx is None)
+              else ''
+          )
         self._add_edge(
             edge_parent,
             src_ep,
@@ -2359,7 +2526,7 @@ class _DotBuilder:
             arrowsize='0.65' if (is_inline or is_virtual) else '0.7',
             is_inline=is_inline,
             constraint=edge_constraint,
-            label=f'×{count}' if count > 1 else '',
+            label=edge_label,
             weight='2' if reverse_box_back else '',
             reverse_in_dot=reverse_box_back,
             stub_node=src_ep if is_virtual else '',
@@ -2503,20 +2670,34 @@ class _DotBuilder:
       weight = (
           '10' if info.is_fby_immediate else ('2' if reverse_in_dot else '')
       )
+      proj_idx = ctx.stream_proj_index.get(stream.id)
+      edge_label = arm_labels.get(port_idx, '')
+      if (
+          proj_idx is not None
+          and not info.use_net_ref
+          and info.prod_collapsed_pfx is None
+      ):
+        proj_tag = f'[{proj_idx}]'
+        edge_label = f'{proj_tag} {edge_label}' if edge_label else proj_tag
+      edge_info = (
+          f'edge -> {full_name}.{role} | stream=S_{stream.id} | '
+          f'clock={ctx.stream_clock_str(stream)}'
+      )
+      if proj_idx is not None:
+        edge_info = f'{edge_info} | out=[{proj_idx}]'
       self._add_edge(
           node_container if is_local else self.dot,
           src_ep,
           dst_ep,
           f'psyre_e_{node.id}_p{port_idx}',
-          f'edge -> {full_name}.{role} | stream=S_{stream.id} | '
-          f'clock={ctx.stream_clock_str(stream)}',
+          edge_info,
           color=edge_color,
           style=edge_style,
           penwidth=penwidth,
           arrowsize='0.65' if (info.is_inline_src or is_virtual) else '0.7',
           is_inline=info.is_inline_src,
           constraint=constraint,
-          label=arm_labels.get(port_idx, ''),
+          label=edge_label,
           weight=weight,
           reverse_in_dot=reverse_in_dot,
           stub_node=src_ep if is_virtual else '',
@@ -2567,15 +2748,25 @@ class _DotBuilder:
         rst_constraint = 'true' if rst_inline else 'false'
         if not is_forward:
           rst_dst_ep = dst_name
+      rst_proj_idx = ctx.stream_proj_index.get(rst_s.id)
+      rst_info = f'reset[{rst_idx}] -> {full_name} | stream=S_{rst_s.id}'
+      if rst_proj_idx is not None:
+        rst_info = f'{rst_info} | out=[{rst_proj_idx}]'
+      rst_label = (
+          f'[{rst_proj_idx}] rst'
+          if (rst_proj_idx is not None and not use_rst_ref and rst_pfx is None)
+          else 'rst'
+      )
       self._add_reset_edge(
           self.dot,
           src_ep,
           rst_dst_ep,
           f'psyre_e_{node.id}_rst{rst_idx}',
-          f'reset[{rst_idx}] -> {full_name} | stream=S_{rst_s.id}',
+          rst_info,
           is_inline=rst_inline,
           constraint=rst_constraint,
           on_cycle=rst_on_cycle,
+          label=rst_label,
           stub_node=src_ep if rst_virtual else '',
       )
 
@@ -2586,15 +2777,20 @@ class _DotBuilder:
         _iter_output_paths(self.graph.output, stream_names=ctx.stream_names)
     ):
       out_dot = f'out_{out_idx}'
+      proj_idx = ctx.stream_proj_index.get(out_s.id)
       out_tip = (
           f'output={out_label} | stream=S_{out_s.id} | '
           f'clock={ctx.stream_clock_str(out_s)}'
       )
+      if proj_idx is not None:
+        out_tip = f'{out_tip} | out=[{proj_idx}]'
       self._add_terminal(
           self.dot, out_dot, out_label, gui.STYLE_OUTPUT, out_tip
       )
       prod = ctx.producer_by_sid.get(out_s.id)
       is_inline_out = prod is None and out_s.static
+      prod_pfx: str | None = None
+      use_out_ref = False
       if prod is not None:
         prod_pfx, prod_box_dot = self._collapsed_box_for_prod(prod)
         if self.large_graph and (
@@ -2602,6 +2798,7 @@ class _DotBuilder:
             or prod_pfx is not None
             or ctx.stream_fanout.get(out_s.id, 0) > _BROADCAST_FANOUT_THRESHOLD
         ):
+          use_out_ref = True
           src_ep = self._emit_net_ref_endpoint(
               self.dot,
               ref_dot=f'ref_out_{out_idx}',
@@ -2616,6 +2813,11 @@ class _DotBuilder:
           self.direct_out_producers.add(src_ep)
       else:
         src_ep = self._resolve_source(self.dot, out_s, f'out_{out_idx}')
+      out_edge_label = (
+          f'[{proj_idx}]'
+          if (proj_idx is not None and not use_out_ref and prod_pfx is None)
+          else ''
+      )
       self._add_edge(
           self.dot,
           src_ep,
@@ -2626,6 +2828,7 @@ class _DotBuilder:
           penwidth='1.4',
           arrowsize='0.65' if is_inline_out else '0.7',
           is_inline=is_inline_out,
+          label=out_edge_label,
       )
 
   def _add_net_out_badge(
@@ -2667,14 +2870,40 @@ class _DotBuilder:
           or src_key not in self.net_ref_by_source
       ):
         continue
+      streams_dict = self.net_ref_by_source[src_key]
+      total_refs = sum(streams_dict.values())
+      num_streams = len(streams_dict)
       out_s = node.output
-      fanout_cnt = self.net_ref_by_source[src_key].get(out_s.id, 1)
-      base_label = _net_ref_label(
-          out_s, node, ctx.stream_names, ctx.disp_name_by_nid
-      )
-      ref_label = (
-          base_label if fanout_cnt <= 1 else f'{base_label} (×{fanout_cnt})'
-      )
+      if num_streams == 1:
+        only_sid = next(iter(streams_dict))
+        only_stream = ctx.stream_by_sid.get(only_sid, out_s)
+        only_proj = ctx.stream_proj_index.get(only_sid)
+        base_label = _net_ref_label(
+            only_stream,
+            node,
+            ctx.stream_names,
+            ctx.disp_name_by_nid,
+            proj_idx=only_proj,
+        )
+        ref_label = (
+            base_label if total_refs <= 1 else f'{base_label} (×{total_refs})'
+        )
+        proj_tag = f'[{only_proj}]' if only_proj is not None else ''
+        out_tip = (
+            f'net_out={ctx.full_name_by_nid[node.id]}{proj_tag}#{node.id} | '
+            f'fanout={total_refs} | stream=S_{only_stream.id} | '
+            f'clock={ctx.stream_clock_str(only_stream)}'
+        )
+      else:
+        base_label = _net_ref_label(
+            out_s, node, ctx.stream_names, ctx.disp_name_by_nid
+        )
+        ref_label = f'{base_label} ({num_streams} outs, ×{total_refs})'
+        out_tip = (
+            f'net_out={ctx.full_name_by_nid[node.id]}#{node.id} | '
+            f'outs={num_streams} | fanout={total_refs} | '
+            f'stream=S_{out_s.id} | clock={ctx.stream_clock_str(out_s)}'
+        )
       is_fby = node.is_primitive(*_FBY_LIKE_OPS)
       self._add_net_out_badge(
           self.node_containers[node.id],
@@ -2682,11 +2911,7 @@ class _DotBuilder:
           out_ref_dot=f'out_ref_{node.id}',
           ref_label=ref_label,
           palette=gui.STYLE_FBY if is_fby else gui.STYLE_NET_REF,
-          out_tip=(
-              f'net_out={ctx.full_name_by_nid[node.id]}#{node.id} | '
-              f'fanout={fanout_cnt} | stream=S_{out_s.id} | '
-              f'clock={ctx.stream_clock_str(out_s)}'
-          ),
+          out_tip=out_tip,
           edge_color='#7C3AED' if is_fby else '#475569',
           penwidth='1.3',
       )

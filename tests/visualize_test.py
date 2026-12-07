@@ -48,6 +48,7 @@ from psyre.common import (
     prefix_sum as psyre_prefix_sum,
     psyre_comb,
     psyre_node,
+    psyre_sequ,
     reset,
     switch,
     when,
@@ -2013,6 +2014,173 @@ class VisualizeTest(absltest.TestCase):
             rankdir,
             min_edges=1,
         )
+
+  def test_static_tuple_projections_collapse_for_multi_output_nodes(self):
+    @psyre_comb(pure=True, nout=3)
+    def split3(v):
+      return v + 1, v + 2, v + 3
+
+    @psyre_sequ(nout=2)
+    def accum_pair(v):
+      total = 0
+      while True:
+        total += v
+        v = yield (total, total * 2)
+
+    def prog():
+      x = Stream([1, 2, 3], name='x')
+      a, b, c = split3(x)
+      s, d = accum_pair(a + b)
+      return {'c': c, 's': s, 'd': d}
+
+    g = build_graph(prog)
+    self.assertTrue(any(n.op == '__getitem__' for n in g.nodes))
+    dot_src = visualize.build_pydot(g).to_string()
+    self.assertNotIn('__getitem__', dot_src)
+    declared = set(re.findall(r'\bn_(\d+)\s*\[', dot_src))
+    referenced = set(re.findall(r'\bn_(\d+)(?::|\s*->)', dot_src))
+    self.assertTrue(referenced.issubset(declared), referenced - declared)
+    for label in ('[0]', '[1]', '[2]'):
+      self.assertIn(label, dot_src)
+    svg = visualize.render_svg(g)
+    self.assertIn('<svg', svg)
+    self.assertNotIn('__getitem__', svg)
+    self.assertIn('outputs=[0,1,2]', svg)
+    self.assertIn('outputs=[0,1]', svg)
+    edges = _parse_edge_metadata(svg)
+    self.assertTrue(any('out=[0]' in e['info'] for e in edges))
+    self.assertTrue(any('out=[2]' in e['info'] for e in edges))
+
+  def test_tuple_projection_collapse_across_clusters_and_large_net_refs(self):
+    @psyre_comb(pure=True, nout=2)
+    def split2(v):
+      return v + 1, v - 1
+
+    @psyre_node('prod')
+    def make_pair(v):
+      return split2(v)
+
+    @psyre_node('cons')
+    def combine(p0, p1):
+      return fby(0, p0 + p1, name='acc')
+
+    def box_prog():
+      fb: Stream
+      p0, p1 = make_pair(lambda: fb)
+      fb = combine(p0, p1)
+      return fb
+
+    g_box = build_graph(box_prog)
+    dot_exp = visualize.build_pydot(g_box, collapse_automata=False).to_string()
+    self.assertNotIn('__getitem__', dot_exp)
+    self.assertIn('⊟ prod (1 nodes)', dot_exp)
+    dot_col = visualize.build_pydot(g_box, collapse_automata=True).to_string()
+    self.assertNotIn('__getitem__', dot_col)
+    self.assertIn('⊞ prod\\n(1 nodes)', dot_col)
+    self.assertIn('×2', dot_col)
+    self._assert_back_edges(dot_col, 1)
+    svg_col = visualize.render_svg(g_box, collapse_automata=True)
+    self.assertIn('streams=split2[0], split2[1]', svg_col)
+
+    def large_prog():
+      x = Stream([1, 2, 3], name='x')
+      with_prod = make_pair(x)
+      p0, p1 = with_prod
+      cur = p0 + p1
+      for _ in range(42):
+        cur = (cur + p0) + p1
+      return {'out': cur}
+
+    g_large = build_graph(large_prog)
+    dot_large = visualize.build_pydot(
+        g_large, collapse_automata=False
+    ).to_string()
+    self.assertNotIn('__getitem__', dot_large)
+    self.assertIn('↪ split2[0]#', dot_large)
+    self.assertIn('↪ split2[1]#', dot_large)
+    self.assertIn('(2 outs, ×', dot_large)
+    svg_large = visualize.render_svg(g_large, collapse_automata=False)
+    self.assertIn('<svg', svg_large)
+    self.assertNotIn('__getitem__', svg_large)
+
+  def test_non_tuple_indexing_stays_visible_and_cycles_preserve_highlight(self):
+    @psyre_comb(pure=True)
+    def make_vec(v):
+      return (v, v + 1)
+
+    @psyre_comb(pure=True, nout=2)
+    def nested_pair(v):
+      return ((v, v + 1), v + 2)
+
+    @psyre_node('src_scope')
+    def emit_raw(v):
+      return make_vec(v)
+
+    @psyre_node('dst_scope')
+    def read_raw(raw):
+      return raw[0]
+
+    def keep_visible_prog():
+      x = Stream([1, 2, 3], name='x')
+      idx = Stream([0, 1, 0], name='idx')
+      ext_vec = Stream([(1, 2), (3, 4), (5, 6)], name='ext_vec')
+      # 1. Dynamic index alongside static index on the same producer.
+      vec = make_vec(x)
+      dyn_elem = vec[idx]
+      stat_elem = vec[0]
+      # 2. Indexing a stateful builtin `fby`.
+      state_vec = fby((0, 1), lambda: make_vec(x), name='state_vec')
+      fby_elem = state_vec[0]
+      # 3. Indexing an external input stream.
+      ext_elem = ext_vec[0]
+      # 4. Chained indexing: outer `[0]` collapses, inner `[1]` stays visible.
+      outer0, outer1 = nested_pair(x)
+      chained_elem = outer0[1]
+      # 5. Cross-scope indexing does not teleport across `@psyre_node` scopes.
+      cross_elem = read_raw(emit_raw(x))
+      return (
+          dyn_elem,
+          stat_elem,
+          fby_elem,
+          ext_elem,
+          chained_elem,
+          outer1,
+          cross_elem,
+      )
+
+    g_vis = build_graph(keep_visible_prog)
+    dot_vis = visualize.build_pydot(g_vis, collapse_automata=False).to_string()
+    # All 6 non-tuple `__getitem__` nodes remain visible (5 single-input plus
+    # 1 two-input HTML-table `vec[idx]`); only `nested_pair`'s 2 outer
+    # projections collapse.
+    svg_vis = visualize.render_svg(g_vis, collapse_automata=False)
+    self.assertIn('<svg', svg_vis)
+    getitem_svg_nodes = [
+        el
+        for el in ET.fromstring(svg_vis).iter(f'{_SVG_NS}g')
+        if el.get('class') == 'node'
+        and 'op=__getitem__' in el.get('data-psyre-info', '')
+    ]
+    self.assertLen(getitem_svg_nodes, 6)
+    self.assertIn('[0]', dot_vis)
+    self.assertIn('[1]', dot_vis)
+
+    @psyre_comb(pure=True, nout=2)
+    def cyc_pair(v):
+      return v + 1, v + 2
+
+    def cyclic_prog():
+      a: Stream
+      b, c = cyc_pair(lambda: a)
+      a = b + 1
+      return a, c
+
+    g_cyc = build_graph(cyclic_prog, optimize=False)
+    dot_cyc = visualize.build_pydot(g_cyc).to_string()
+    self.assertNotIn('__getitem__', dot_cyc)
+    self.assertIn('#DC2626', dot_cyc)
+    svg_cyc = visualize.render_svg(g_cyc)
+    self.assertIn('CAUSALITY_CYCLE=true', svg_cyc)
 
 
 if __name__ == '__main__':
