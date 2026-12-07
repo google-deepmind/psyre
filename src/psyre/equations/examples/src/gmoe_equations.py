@@ -251,7 +251,7 @@ def grad_rnn_perceptron(
     pass_reset: Stream | None = None,
     pass_end: Stream | None = None,
 ) -> tuple[Stream, Stream, Stream]:
-  """Causal forward pass + 1-pass-delayed packed gradients of one expert."""
+  """Forward pass + 1-pass-delayed packed gradients of one expert."""
   return _gmoe.grad_rnn_perceptron(
       x,
       y_true,
@@ -273,7 +273,7 @@ def chained_gmoe_forward(
     pass_reset: Stream | None = None,
     pass_end: Stream | None = None,
 ) -> GmoeForwardOutput:
-  """Causal 1-pass-delayed forward pass of GMoE with 3 looped RNN experts."""
+  """1-pass-delayed forward pass of GMoE with 3 looped RNN experts."""
   return _gmoe.chained_gmoe_forward(
       x,
       params,
@@ -295,7 +295,7 @@ def grad_chained_gmoe(
     pass_reset: Stream | None = None,
     pass_end: Stream | None = None,
 ) -> GmoeGradOutput:
-  """Causal forward (1-pass delay) + RTRL parameter gradients (2-pass delay)."""
+  """Forward (1-pass delay) + RTRL parameter gradients (2-pass delay)."""
   return _gmoe.grad_chained_gmoe(
       x,
       y_true,
@@ -330,7 +330,7 @@ def train_chained_gmoe(
     lr: float = DEFAULT_LEARNING_RATE,
     dimension: int = DIMENSION,
 ) -> GmoeTrainingOutput:
-  """Causal multi-pass training loop with 2-pass delayed parameter updates."""
+  """Multi-pass training loop with 2-pass delayed parameter updates."""
   if not dataset:
     raise ValueError('dataset must be non-empty.')
   x_word, y_word = dataset_words(dataset, dimension=dimension)
@@ -341,7 +341,7 @@ def train_chained_gmoe(
   with psyre_equations() as eq:
 
     class _:
-      """Chained GMoE-RNN multi-pass causal training loop equations."""
+      """Chained GMoE-RNN multi-pass training loop equations."""
 
       prev = morph(
           init_stream,
@@ -407,7 +407,7 @@ def _training_streams(
   with psyre_equations() as eq:
 
     class _:
-      """Nested causal training automaton equations."""
+      """Nested training automaton equations."""
 
       with automaton(init=init_state.name, name='train') as train:
         prev = delay_pass(
@@ -461,7 +461,7 @@ def training_machine(
     hyperparams: HyperParams = HyperParams(),
     dimension: int = DIMENSION,
 ) -> TrainingOutput:
-  """Nested automaton state machine for training mode (init + causal SGD)."""
+  """Nested automaton state machine for training mode (init + SGD)."""
   return _gmoe.training_machine(
       dataset,
       params,

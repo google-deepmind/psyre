@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Sparsely-gated Mixture of Experts (GMoE) with looped RNN and causal AD.
+"""Sparsely-gated Mixture of Experts (GMoE) with looped RNN and RTRL AD.
 
 Implements sparse top-2 routing (Shazeer et al., ICLR '17, arXiv:1701.06538) on
 dynamic subclocks (Potop-Butucaru, Cohen, Plotkin & Pompougnac, 2023,
@@ -23,7 +23,7 @@ Pagano & Pouzet, EMSOFT '05):
    self-referential `fby` RNN cell followed by a ReLU perceptron across all
    `DIMENSION` ticks of a pass. Parameters, RTRL states, and gradients travel as
    packed `NamedTuple` payloads on single `Stream`s, keeping the Stage-1 graph
-   compact and strictly causal (zero `post` lookahead), running identically
+   compact with zero `post` lookahead and running identically
    under `Semantics.SYNC` and `Semantics.KAHN` (up to `Absent` elision):
    - Forward inference has a **1-pass** (`DIMENSION`-tick) latency: pass `p`
      accumulates gate logits; pass `p + 1` latches those logits, dispatches the
@@ -285,7 +285,7 @@ class GmoeForwardOutput(NamedTuple):
 
 
 class GmoeGradOutput(NamedTuple):
-  """Output streams of a sparsely-gated MoE forward + causal RTRL AD pass."""
+  """Output streams of a sparsely-gated MoE forward + RTRL AD pass."""
 
   o: Stream
   loss: Stream
@@ -974,7 +974,7 @@ def grad_rnn_perceptron(
     pass_end: Stream | None = None,
     rtrl_fn: Callable[[Stream, Stream], Stream] | None = None,
 ) -> tuple[Stream, Stream, Stream]:
-  """Causal forward pass + 1-pass-delayed packed gradients of one expert."""
+  """Forward pass + 1-pass-delayed packed gradients of one expert."""
   run_rtrl = rnn_perceptron_rtrl if rtrl_fn is None else rtrl_fn
   rst, end = pass_coords(dimension, in_pass, pass_reset, pass_end)
   with reset(rst):
@@ -990,7 +990,7 @@ def grad_rnn_perceptron(
 
 
 # ---------------------------------------------------------------------------
-# 3. Causal Chained GMoE-RNN (zero `post`, 1-pass forward / 2-pass AD)
+# 3. Chained GMoE-RNN (zero `post`, 1-pass forward / 2-pass AD)
 # ---------------------------------------------------------------------------
 
 
@@ -1002,7 +1002,7 @@ def pass_gating_network(
     rst: Stream,
     valid_fwd: Stream,
 ) -> Stream:
-  """Causal pass-constant `top2_softmax` gating delayed by one pass."""
+  """Pass-constant `top2_softmax` gating delayed by one pass."""
   gate = _field(params, 0, 'gate_params')
   with reset(rst):
     acc = axpy(
@@ -1023,7 +1023,7 @@ def grad_pass_gating_network(
     *,
     rst: Stream,
 ) -> Stream:
-  """Causal 1-pass-delayed parameter gradients of `pass_gating_network`."""
+  """1-pass-delayed parameter gradients of `pass_gating_network`."""
   ds = grad_top2_softmax(gates, dg)
   ds_held = hold_from_prev_pass(ds, rst, default=_ZERO_TRIPLE)
   return pack_stream(GateParams(w=axpy(x_delayed, ds_held), b=ds_held))
@@ -1047,7 +1047,7 @@ def _dispatch_chained(
     tuple[Stream, Stream, Stream],
     tuple[Any, Any, Any],
 ]:
-  """Shared causal pass-gating (1-pass delay) and subclock expert dispatch."""
+  """Shared pass-gating (1-pass delay) and subclock expert dispatch."""
   rst, end = pass_coords(dimension, in_pass, pass_reset, pass_end)
   valid_fwd = Stream.periodic(repeat(False, dimension), [True])
   gates = pass_gating_network(x, params, rst=rst, valid_fwd=valid_fwd)
@@ -1079,7 +1079,7 @@ def chained_gmoe_forward(
     pass_end: Stream | None = None,
     rnn_fn: Callable[[Stream, Stream], Stream] | None = None,
 ) -> GmoeForwardOutput:
-  """Causal 1-pass-delayed forward pass of GMoE with 3 looped RNN experts."""
+  """1-pass-delayed forward pass of GMoE with 3 looped RNN experts."""
 
   def run_fwd(k: int, x_k: Stream, p_k: Stream) -> Stream:
     o_k = forward(x_k, p_k, rnn_fn=rnn_fn)
@@ -1110,7 +1110,7 @@ def grad_chained_gmoe(
     pass_end: Stream | None = None,
     rtrl_fn: Callable[[Stream, Stream], Stream] | None = None,
 ) -> GmoeGradOutput:
-  """Causal forward (1-pass delay) + RTRL parameter gradients (2-pass delay)."""
+  """Forward (1-pass delay) + RTRL parameter gradients (2-pass delay)."""
   run_rtrl = rnn_perceptron_rtrl if rtrl_fn is None else rtrl_fn
 
   def run_ad(k: int, x_k: Stream, p_k: Stream) -> tuple[Stream, Stream]:
@@ -1182,7 +1182,7 @@ def apply_chained_gmoe_grads(
     grads: Stream,
     lr: float,
 ) -> Stream:
-  """Applies one causal gradient descent step to a packed parameter frame."""
+  """Applies one gradient descent step to a packed parameter frame."""
   return axpy(-lr, grads, params)
 
 
@@ -1240,7 +1240,7 @@ def train_chained_gmoe(
     dimension: int = DIMENSION,
     rtrl_fn: Callable[[Stream, Stream], Stream] | None = None,
 ) -> GmoeTrainingOutput:
-  """Causal multi-pass training loop with 2-pass delayed parameter updates."""
+  """Multi-pass training loop with 2-pass delayed parameter updates."""
   if not dataset:
     raise ValueError('dataset must be non-empty.')
   x_word, y_word = dataset_words(dataset, dimension=dimension)
@@ -1398,7 +1398,7 @@ def training_machine(
     training_streams_fn: Callable[..., tuple[Stream, Stream, Stream]]
     | None = None,
 ) -> TrainingOutput:
-  """Nested automaton state machine for training mode (init + causal SGD)."""
+  """Nested automaton state machine for training mode (init + SGD)."""
   build_train = (
       _training_streams if training_streams_fn is None else training_streams_fn
   )
@@ -1490,7 +1490,7 @@ def _shared_gmoe_step(
     dimension: int,
     rtrl_fn: Callable[[Stream, Stream], Stream] | None = None,
 ) -> tuple[Stream, Stream]:
-  """Runs one shared causal GMoE core gated by `top.run`."""
+  """Runs one shared GMoE core gated by `top.run`."""
   enter_run = top.run & ~fby(False, top.run)
   with match(top.run) as step:
     step.loss = 0.0

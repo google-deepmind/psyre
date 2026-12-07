@@ -13,6 +13,8 @@
 # limitations under the License.
 """Illustrative tests for `cnn_mnist_eager` and `cnn_mnist_jit`."""
 
+from __future__ import annotations
+
 import ast
 import gzip
 import inspect

@@ -13,6 +13,8 @@
 # limitations under the License.
 """Illustrative tests for the stride-group NumPy CNN stream example."""
 
+from __future__ import annotations
+
 import gzip
 import os
 import tempfile
