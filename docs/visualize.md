@@ -130,11 +130,22 @@ without a live Python kernel:
   `<TD PORT="in{idx}">` cells so incoming wires stay visually separated.
   Selector ports (`port 0` on `when`, `whennot`, `merge`, `switch`, `current`,
   `ifthenelse`) enter from the top (`:n` in LR, `:w` in TB).
-- **Inline static sources**: Static constant/periodic streams without a producer
-  node are duplicated per consumer as boxless `plaintext` nodes inside the
-  consumer's container and shortened into compact labeled stubs during SVG
-  post-processing, avoiding long cross-graph constant wires. Dynamic external
-  inputs remain shared top-level input nodes.
+- **Inline static sources & shared mutable containers**: Static
+  constant/periodic streams without a producer node are duplicated per consumer
+  as boxless `plaintext` nodes inside the consumer's container and shortened
+  into compact labeled stubs during SVG post-processing, avoiding long
+  cross-graph constant wires. Static or external streams targeted by
+  `Stream.__setitem__` are instead promoted to a single shared double-bordered
+  mutable container node (`STYLE_STATEFUL`, never duplicated inline or hidden
+  by `show_constants=False`, with stacked LR vertical input ports when
+  receiving 2+ non-back collapsed writes). Root-scope, base-clock, un-reset,
+  unnamed static-key writes (`target[k] = val` with a single `Stream` or static
+  literal value) collapse directly onto purple `[k]=` incoming edges (dashed
+  `dir="back"` write-back edges when `val` depends on `target`, or `[k]=val`
+  inline stubs for static values); dynamic-key, subclocked, resettable, scoped,
+  multi-stream-value, and dynamic-producer-target writes remain explicit nodes
+  labeled `[k] ←` / `[k] ← v` / `[·] ←` with `obj`/`key`/`val` LR pin labels.
+  Dynamic external inputs remain shared top-level input nodes.
 - **Same-name collinear chains**: Visible nodes in the same cluster sharing a
   custom non-default local name are linked with high-weight invisible DOT edges
   (`group="same_name_..."`, `weight=20`) to align successive stages of the same

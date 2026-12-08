@@ -2196,5 +2196,204 @@ class VisualizeTest(absltest.TestCase):
     self.assertIn('((0.0, 0.0, 0.0, 0.0), …)', svg)
     self.assertIn('[True, False, True, False, …]+[False]', svg)
 
+  def test_setitem_collapsed_static_writes_and_shared_container(self):
+    def prog():
+      mem = Stream.constant([0, 0, 0, 0])
+      x = Stream([1, 2, 3], name='x')
+      mem[0] = x
+      mem[1] = 42
+      mem[2] = x + 1
+      mem[3] = mem[0] + 1
+      return mem[0], mem[1], mem[2], mem[3]
+
+    g = build_graph(prog, optimize=False)
+    set_nodes = [n for n in g.nodes if n.op == '__setitem__']
+    self.assertLen(set_nodes, 4)
+    mem_s = set_nodes[0].inputs[0]
+
+    for rankdir in ('LR', 'TB'):
+      dot_src = visualize.build_pydot(g, rankdir=rankdir).to_string()
+      for sn in set_nodes:
+        self.assertNotIn(f'n_{sn.id} ', dot_src)
+        self.assertIn(f'psyre_e_sw_{sn.id}', dot_src)
+      # Shared double-bordered mutable container (not duplicated inline).
+      self.assertEqual(dot_src.count(f'psyre_in_{mem_s.id}'), 1)
+      self.assertIn('[0]=x', dot_src)
+      self.assertIn('[1]=42', dot_src)
+      self.assertIn('[2]=', dot_src)
+      self.assertIn('[3]=', dot_src)
+      # Forward dynamic write (`mem[2] = x + 1`) is solid; write-back
+      # (`mem[3] = mem[0] + 1`) reverses in DOT as dashed.
+      fwd_dom = f'psyre_e_sw_{set_nodes[2].id}'
+      fwd_line = next(l for l in dot_src.splitlines() if fwd_dom in l)
+      self.assertIn('style="solid"', fwd_line)
+      self.assertNotIn('dir="back"', fwd_line)
+      wb_dom = f'psyre_e_sw_{set_nodes[3].id}'
+      wb_line = next(l for l in dot_src.splitlines() if wb_dom in l)
+      self.assertIn('dir="back"', wb_line)
+      self.assertIn('style="dashed"', wb_line)
+      if rankdir == 'LR':
+        for idx in range(3):
+          self.assertIn(f'in_{mem_s.id}:in{idx}:w', dot_src)
+
+      svg = visualize.render_svg(g, rankdir=rankdir)
+      root = ET.fromstring(svg)
+      groups_by_id = {
+          gid: el
+          for el in root.iter(f'{_SVG_NS}g')
+          if (gid := el.get('id'))
+      }
+      mem_g = groups_by_id[f'psyre_in_{mem_s.id}']
+      self.assertIn('mutable=[0, 0, 0, 0]', mem_g.get('data-psyre-info', ''))
+      self.assertIn('writes=[0,1,2,3]', mem_g.get('data-psyre-info', ''))
+      if rankdir == 'LR':
+        # Multiple collapsed static writes must sit at distinct vertical coords.
+        y0 = float(
+            groups_by_id[f'psyre_c_sw_{set_nodes[0].id}']
+            .find(f'.//{_SVG_NS}text')
+            .get('y', '0')
+        )
+        y1 = float(
+            groups_by_id[f'psyre_c_sw_{set_nodes[1].id}']
+            .find(f'.//{_SVG_NS}text')
+            .get('y', '0')
+        )
+        self.assertGreaterEqual(abs(y0 - y1), 10.0)
+      edges = {e['id']: e for e in _parse_edge_metadata(svg)}
+      wb_edge = edges[f'psyre_e_sw_{set_nodes[3].id}']
+      self.assertEqual(wb_edge['dst'], f'in_{mem_s.id}')
+      self.assertNotEqual(wb_edge['src'], f'in_{mem_s.id}')
+
+    # `show_constants=False` retains the shared mutable container and writes.
+    no_const_dot = visualize.build_pydot(g, show_constants=False).to_string()
+    self.assertIn(f'psyre_in_{mem_s.id}', no_const_dot)
+    self.assertIn('[1]=42', no_const_dot)
+
+    # Self-write, write-only external dynamic target, and collapsed write-back.
+    def extra_writes():
+      buf = Stream.constant([0, 0])
+      ext = Stream(name='ext')
+      buf[0] = buf
+      ext[0] = 7
+
+      @psyre_node('upd')
+      def upd():
+        return buf[0] + 1
+
+      buf[1] = upd()
+      return buf[0]
+
+    g_ex = build_graph(extra_writes, optimize=False)
+    ex_sets = [n for n in g_ex.nodes if n.op == '__setitem__']
+    ex_dot = visualize.build_pydot(g_ex, collapse_automata=True).to_string()
+    self_line = next(
+        l for l in ex_dot.splitlines() if f'psyre_e_sw_{ex_sets[0].id}' in l
+    )
+    self.assertIn('style="dashed"', self_line)
+    self.assertIn('constraint=false', self_line)
+    box_wb_line = next(
+        l for l in ex_dot.splitlines() if f'psyre_e_sw_{ex_sets[2].id}' in l
+    )
+    self.assertIn('dir="back"', box_wb_line)
+    self.assertIn('fsm_box_', box_wb_line)
+    ex_svg = visualize.render_svg(g_ex, collapse_automata=True)
+    self.assertIn('mutable=ext', ex_svg)
+    self.assertIn('[0]=7', ex_svg)
+
+    # Large-graph net-ref write routing and unnamed static container badge.
+    def large_write():
+      mem = Stream.constant([0, 0])
+      x = Stream([1, 2], name='x')
+      cur = x + 1
+      for _ in range(82):
+        cur = cur + x
+      outs = [mem[0] + cur for _ in range(9)]
+      mem[1] = cur
+      return outs
+
+    g_lg = build_graph(large_write, optimize=False)
+    lg_dot = visualize.build_pydot(g_lg).to_string()
+    self.assertIn('ref_sw_', lg_dot)
+    self.assertIn('↪ [0, 0]', lg_dot)
+
+  def test_setitem_explicit_labels_pins_and_boundaries(self):
+    def prog():
+      mem = Stream.constant([0, 0, 0], name='mem')
+      d = Stream.constant({'a': 0, 'b': 0})
+      grid = Stream.constant([[0, 0], [0, 0]])
+      idx = Stream([0, 1], name='idx')
+      val = Stream([10, 20], name='val')
+      wr = Stream([True, False], name='wr')
+      rst = Stream([False, True], name='rst')
+      # Dynamic key, dynamic slice + static value, dynamic 2D tuple & list keys.
+      mem[idx] = val
+      mem[idx : idx + 1] = [5]
+      grid[idx, idx] = val
+      mem[[idx, 0]] = val
+      # Multi-stream PyTree value and resettable static write stay explicit.
+      mem[0] = (idx, val)
+      with reset(rst):
+        mem[1] = val
+      # Subclocked writes in `match` arms stay explicit inside clock clusters.
+      with match(wr):
+        with case(True):
+          d['a'] = val
+        with case(False):
+          d['b'] = 99
+      # Scoped `@psyre_node` write and dynamic-producer target stay explicit.
+      @psyre_node('blk')
+      def scoped_write(v):
+        mem[2] = v
+        return v
+
+      row = grid[0]
+      row[1] = val
+      return scoped_write(val), mem[0], d['a'], d['b'], grid[0][1]
+
+    g = build_graph(prog, optimize=False)
+    svg = visualize.render_svg(g, rankdir='LR')
+    root = ET.fromstring(svg)
+    node_info: dict[str, tuple[str, list[str]]] = {}
+    for el in root.iter(f'{_SVG_NS}g'):
+      if el.get('class') != 'node':
+        continue
+      info = el.get('data-psyre-info', '')
+      pins = [
+          ''.join(t.itertext()).strip()
+          for t in el.findall(f'.//{_SVG_NS}text')
+          if t.get('class') == 'psyre-port-pin'
+      ]
+      texts = [
+          ''.join(t.itertext()).strip()
+          for t in el.findall(f'.//{_SVG_NS}text')
+          if t.get('class') != 'psyre-port-pin'
+      ]
+      if 'op=__setitem__' in info:
+        node_info[el.get('id', '')] = (' '.join(texts), pins)
+
+    # All 10 explicit `__setitem__` nodes remain visible with compact labels.
+    self.assertLen(node_info, 10)
+    pairs = list(node_info.values())
+    for expected in (
+        ('[·] ←', ['obj', 'key', 'val']),
+        ('[·:·] ← [5]', ['obj', 'k0', 'k1']),
+        ('[·, ·] ←', ['obj', 'k0', 'k1', 'val']),
+        ('[[·, 0]] ←', ['obj', 'key', 'val']),
+        ('[0] ←', ['obj', 'v0', 'v1']),
+        ('[1] ←', ['obj', 'val', 'rst']),
+        ('[1] ←', ['obj', 'val']),
+        ('[2] ←', ['obj', 'val']),
+        ("['a'] ←", ['obj', 'val', 'rst']),
+        ("['b'] ← 99", ['obj', 'rst']),
+    ):
+      self.assertIn(expected, pairs)
+    self.assertNotIn('>__setitem__<', svg)
+    self.assertNotIn('DynamicSlot', svg)
+    # Collapsed `@psyre_node('blk')` exposes shared `mem` as an external port.
+    collapsed_svg = visualize.render_svg(g, collapse_automata=True)
+    self.assertIn('mutable=mem', collapsed_svg)
+    self.assertIn('⊞ blk', collapsed_svg)
+
+
 if __name__ == '__main__':
   absltest.main()

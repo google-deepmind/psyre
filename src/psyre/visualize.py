@@ -478,6 +478,170 @@ def _collapse_tuple_projections(
   return proj_map
 
 
+class _DynPlaceholder:
+  """Sentinel materialized into container keys to render dynamic slots as `·`."""
+
+  def __repr__(self) -> str:
+    return '·'
+
+
+_DYN_PLACEHOLDER = _DynPlaceholder()
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _SetitemInfo:
+  """Parsed operands and display metadata for a `Stream.__setitem__` node."""
+
+  key_ports: tuple[int, ...]
+  val_ports: tuple[int, ...]
+  key_label: str
+  val_static_label: str
+  val_stream: stream_lib.Stream | None
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _WriteEdge:
+  """Resolved source and routing flags for one collapsed write edge."""
+
+  write_id: int
+  key_label: str
+  edge_label: str
+  src_ep: str
+  tip: str
+  is_inline: bool
+  is_back: bool
+  is_self: bool
+
+
+def _iter_slots(tmpl: Any) -> Iterator[int]:
+  if isinstance(tmpl, payload.DynamicSlot):
+    yield tmpl.index
+  elif isinstance(tmpl, payload.ContainerTemplate):
+    for child in tmpl.children:
+      yield from _iter_slots(child)
+
+
+def _format_key(key: Any) -> str:
+  """Formats a `Stream.__setitem__` key concisely for schematic labels."""
+  if isinstance(key, slice):
+    s0 = '' if key.start is None else _format_key(key.start)
+    s1 = '' if key.stop is None else _format_key(key.stop)
+    return (
+        f'{s0}:{s1}'
+        if key.step is None
+        else f'{s0}:{s1}:{_format_key(key.step)}'
+    )
+  if isinstance(key, tuple) and not common.is_namedtuple(key):
+    if len(key) == 1:
+      return f'{_format_key(key[0])},'
+    return ', '.join(_format_key(x) for x in key) if key else '()'
+  return common.format_tag(key, 16)
+
+
+def _parse_setitem_node(node: graph_lib.Node) -> _SetitemInfo | None:
+  """Extracts key/value templates from a `Stream.__setitem__` node."""
+  if not (
+      node.op == '__setitem__'
+      and node.inputs
+      and common.is_step_of(stream_lib, '_stream_setitem', node.step_func)
+  ):
+    return None
+  plan = node.kwargs.get(payload.CALL_PLAN_KWARG)
+  if isinstance(plan, payload.CombCallPlan):
+    if (
+        plan.kwargs_template
+        or len(plan.args_template) != 3
+        or plan.args_template[0] != payload.DynamicSlot(0)
+    ):
+      return None
+    _, key_tmpl, val_tmpl = plan.args_template
+  elif not node.kwargs and len(node.inputs) == 3:
+    key_tmpl, val_tmpl = payload.DynamicSlot(1), payload.DynamicSlot(2)
+  else:
+    return None
+  key_ports = tuple(_iter_slots(key_tmpl))
+  val_ports = tuple(_iter_slots(val_tmpl))
+  if isinstance(key_tmpl, payload.DynamicSlot):
+    key_obj: Any = _DYN_PLACEHOLDER
+  elif isinstance(key_tmpl, payload.ContainerTemplate):
+    try:
+      key_obj = key_tmpl.materialize((_DYN_PLACEHOLDER,) * len(node.inputs))
+    except (TypeError, ValueError):
+      key_obj = _DYN_PLACEHOLDER
+  else:
+    key_obj = key_tmpl
+  val_stream = None
+  if (
+      isinstance(val_tmpl, payload.DynamicSlot)
+      and 0 <= val_tmpl.index < len(node.inputs)
+  ):
+    val_stream = node.inputs[val_tmpl.index]
+  return _SetitemInfo(
+      key_ports=key_ports,
+      val_ports=val_ports,
+      key_label=_format_key(key_obj),
+      val_static_label='' if val_ports else common.format_tag(val_tmpl, 16),
+      val_stream=val_stream,
+  )
+
+
+def _setitem_port_label(info: _SetitemInfo, port_idx: int) -> str:
+  """Returns the semantic pin/role label for one `__setitem__` input port."""
+  if port_idx == 0:
+    return 'obj'
+  for ports, single, multi in (
+      (info.key_ports, 'key', 'k'),
+      (info.val_ports, 'val', 'v'),
+  ):
+    if port_idx in ports:
+      return single if len(ports) == 1 else f'{multi}{ports.index(port_idx)}'
+  return f'in{port_idx}'
+
+
+def _analyze_setitem_nodes(
+    target_graph: graph_lib.Graph,
+    clocks: clock.ClockAssignment,
+    cycle_ids: set[int],
+) -> tuple[
+    dict[int, _SetitemInfo],
+    dict[int, stream_lib.Stream],
+    dict[int, tuple[graph_lib.Node, ...]],
+]:
+  """Identifies mutable container targets and collapsible static writes."""
+  output_leaf_sids = {
+      s.id for s in graph_lib.iter_output_leaves(target_graph.output)
+  }
+  info_by_nid: dict[int, _SetitemInfo] = {}
+  containers: dict[int, stream_lib.Stream] = {}
+  writes_by_sid: dict[int, list[graph_lib.Node]] = {}
+  for node in target_graph.nodes:
+    info = _parse_setitem_node(node)
+    if info is None:
+      continue
+    info_by_nid[node.id] = info
+    target = node.inputs[0]
+    if target_graph.producer(target) is not None:
+      continue
+    containers[target.id] = target
+    if (
+        not info.key_ports
+        and (info.val_stream is not None or not info.val_ports)
+        and not node.prefixes
+        and not clocks.node_clock(node).steps
+        and not node.resets
+        and not _is_custom_local_name(_node_local_name(node), node.op)
+        and node.id not in cycle_ids
+        and node.output.id not in output_leaf_sids
+        and not target_graph.consumers(node.output)
+    ):
+      writes_by_sid.setdefault(target.id, []).append(node)
+  return (
+      info_by_nid,
+      containers,
+      {sid: tuple(ws) for sid, ws in writes_by_sid.items()},
+  )
+
+
 def _counted_delay(node: graph_lib.Node) -> int | None:
   """Returns `n > 1` for counted stateful ops (`fby`/`pre`/`post`/`morph`)."""
   if not node.is_primitive(*_COUNTED_STATEFUL_OPS):
@@ -489,13 +653,21 @@ def _counted_delay(node: graph_lib.Node) -> int | None:
 
 
 def _node_display_name(
-    node: graph_lib.Node, local: str | None = None
+    node: graph_lib.Node,
+    local: str | None = None,
+    *,
+    setitem_info: _SetitemInfo | None = None,
 ) -> str:
+  """Returns the short display label rendered inside a primitive node."""
   key = (_node_local_name(node) if local is None else local) or node.op
   if node.is_static_stream() and key == 'static_stream':
     src = node.kwargs.get('source')
     if isinstance(src, stream_lib.Stream):
       return _format_static_stream(src)
+  if setitem_info is not None and not _is_custom_local_name(key, node.op):
+    if setitem_info.val_static_label:
+      return f'[{setitem_info.key_label}] ← {setitem_info.val_static_label}'
+    return f'[{setitem_info.key_label}] ←'
   return _DUNDER_OP_GLYPHS.get(key, key)
 
 
@@ -660,6 +832,7 @@ def _node_tooltip(
     stream_names: Mapping[int, str],
     in_cycle: bool,
     proj_indices: tuple[int, ...] = (),
+    setitem_info: _SetitemInfo | None = None,
 ) -> str:
   """Builds a multi-field summary string for tooltips and node inspection."""
   parts: list[str] = []
@@ -672,6 +845,10 @@ def _node_tooltip(
   if proj_indices:
     idx_str = _join_truncated([str(i) for i in proj_indices], 8, ',')
     parts.append(f'outputs=[{idx_str}]')
+  if setitem_info is not None:
+    parts.append(f'key=[{setitem_info.key_label}]')
+    if setitem_info.val_static_label:
+      parts.append(f'value={setitem_info.val_static_label}')
   if node.is_primitive('when') and (sel_lbl := _when_selector_label(node)):
     parts.append(f'match={sel_lbl}')
   if (n_val := _counted_delay(node)) is not None:
@@ -705,6 +882,7 @@ def _make_op_node_attrs(
     num_left_inputs: int,
     left_port_labels: tuple[str, ...] = (),
     proj_indices: tuple[int, ...] = (),
+    setitem_info: _SetitemInfo | None = None,
 ) -> tuple[dict[str, Any], gui.NodeShapeSpec, str]:
   """Computes DOT attrs, `NodeShapeSpec`, and tooltip for a primitive Node."""
   dom_id = f'psyre_n_{node.id}'
@@ -717,6 +895,7 @@ def _make_op_node_attrs(
       stream_names,
       in_cycle,
       proj_indices=proj_indices,
+      setitem_info=setitem_info,
   )
   use_table_ports = (
       rankdir == 'LR'
@@ -913,12 +1092,26 @@ def _terminal_node_attrs(
     palette: tuple[str, str, str],
     *,
     compact: bool = False,
+    peripheries: str = '',
+    num_left_inputs: int = 0,
+    rankdir: RankDir = 'TB',
 ) -> dict[str, Any]:
   """Returns DOT attributes for a styled input, ref, or output terminal."""
   fill, border, text_color = palette
-  return {
+  use_table = rankdir == 'LR' and num_left_inputs >= 2
+  if use_table:
+    dot_label = _format_dot_label(
+        label,
+        num_left_inputs,
+        rankdir,
+        min_height_in=max(0.36, 0.22 * (num_left_inputs - 1) + 0.26),
+        pad_pt=7,
+    )
+  else:
+    dot_label = _quote_dot(label)
+  attrs: dict[str, Any] = {
       'id': _quote_dot(dom_id),
-      'label': _quote_dot(label),
+      'label': dot_label,
       'shape': 'box',
       'style': _quote_dot('rounded,filled'),
       'fillcolor': _quote_dot(fill),
@@ -926,10 +1119,17 @@ def _terminal_node_attrs(
       'fontcolor': _quote_dot(text_color),
       'fontname': _FONT,
       'fontsize': '9.5' if compact else '10.5',
-      'penwidth': '1.2',
-      'height': '0.28' if compact else '0.36',
-      'margin': _quote_dot('0.07,0.04' if compact else '0.10,0.06'),
+      'penwidth': '1.5' if peripheries else '1.2',
+      'height': '0' if use_table else ('0.28' if compact else '0.36'),
+      'margin': _quote_dot(
+          '0,0' if use_table else ('0.07,0.04' if compact else '0.10,0.06')
+      ),
   }
+  if use_table:
+    attrs['width'] = '0'
+  if peripheries:
+    attrs['peripheries'] = peripheries
+  return attrs
 
 
 def _valid_expansion_states(
@@ -1017,7 +1217,8 @@ def _net_ref_label(
     if collapsed_disp:
       return f'↪ {collapsed_disp}.{base.removeprefix(f"{collapsed_disp}/")}'
     return f'↪ {base}#{prod.id}'
-  return f'↪ {explicit or f"S_{stream.id}"}'
+  fallback = _format_static_stream(stream) if stream.static else ''
+  return f'↪ {explicit or fallback or f"S_{stream.id}"}'
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1042,7 +1243,35 @@ class _GraphVizContext:
     self.clocks = clock.check_clocks(target_graph)
     raw_nodes = target_graph.nodes
     proj_map = _collapse_tuple_projections(target_graph, self.clocks)
-    self.nodes = tuple(n for n in raw_nodes if n.id not in proj_map)
+    cycle = analysis.find_instantaneous_cycle(target_graph)
+    self.cycle_ids: set[int] = set()
+    self.cycle_edges: set[tuple[int, int]] = set()
+    if cycle is not None:
+      dedup_cycle: list[int] = []
+      for n in cycle:
+        nid = proj_map[n.id][0].id if n.id in proj_map else n.id
+        if not dedup_cycle or dedup_cycle[-1] != nid:
+          dedup_cycle.append(nid)
+      if len(dedup_cycle) > 1 and dedup_cycle[0] == dedup_cycle[-1]:
+        dedup_cycle.pop()
+      self.cycle_ids = set(dedup_cycle)
+      for idx, src_id in enumerate(dedup_cycle):
+        self.cycle_edges.add(
+            (src_id, dedup_cycle[(idx + 1) % len(dedup_cycle)])
+        )
+    (
+        self.setitem_info_by_nid,
+        self.mutable_containers,
+        self.collapsed_writes_by_sid,
+    ) = _analyze_setitem_nodes(target_graph, self.clocks, self.cycle_ids)
+    excluded_ids: set[int] = set(proj_map)
+    for ws in self.collapsed_writes_by_sid.values():
+      excluded_ids.update(w.id for w in ws)
+    self.nodes = (
+        tuple(n for n in raw_nodes if n.id not in excluded_ids)
+        if excluded_ids
+        else raw_nodes
+    )
     self.producer_by_sid: dict[int, graph_lib.Node] = {
         n.output.id: n for n in self.nodes
     }
@@ -1073,28 +1302,15 @@ class _GraphVizContext:
         merged: list[graph_lib.Node] = []
         for p_out in proj_outs:
           for cons in target_graph.consumers(p_out):
-            if cons.id not in seen_cids:
+            if cons.id not in excluded_ids and cons.id not in seen_cids:
               seen_cids.add(cons.id)
               merged.append(cons)
         self.consumers_by_sid[n.output.id] = tuple(merged)
       else:
-        self.consumers_by_sid[n.output.id] = target_graph.consumers(n.output)
-    cycle = analysis.find_instantaneous_cycle(target_graph)
-    self.cycle_ids: set[int] = set()
-    self.cycle_edges: set[tuple[int, int]] = set()
-    if cycle is not None:
-      dedup_cycle: list[int] = []
-      for n in cycle:
-        nid = proj_map[n.id][0].id if n.id in proj_map else n.id
-        if not dedup_cycle or dedup_cycle[-1] != nid:
-          dedup_cycle.append(nid)
-      if len(dedup_cycle) > 1 and dedup_cycle[0] == dedup_cycle[-1]:
-        dedup_cycle.pop()
-      self.cycle_ids = set(dedup_cycle)
-      for idx, src_id in enumerate(dedup_cycle):
-        self.cycle_edges.add(
-            (src_id, dedup_cycle[(idx + 1) % len(dedup_cycle)])
-        )
+        cons = target_graph.consumers(n.output)
+        if excluded_ids:
+          cons = tuple(c for c in cons if c.id not in excluded_ids)
+        self.consumers_by_sid[n.output.id] = cons
 
     self.stream_fanout: dict[int, int] = {}
     self.descendant_nodes: dict[str, list[graph_lib.Node]] = {}
@@ -1111,6 +1327,7 @@ class _GraphVizContext:
     def record_const(s: stream_lib.Stream) -> None:
       if (
           s.id not in self.producer_by_sid
+          and s.id not in self.mutable_containers
           and s.is_one_periodic
           and s.id not in self.stream_names
       ):
@@ -1126,7 +1343,9 @@ class _GraphVizContext:
       ancs = self.ancestors_by_pfx[pfx]
       dec_pfx = self.decoded_pfx_by_pfx[pfx]
       local = _node_local_name(node, dec_pfx)
-      disp = _node_display_name(node, local)
+      disp = _node_display_name(
+          node, local, setitem_info=self.setitem_info_by_nid.get(node.id)
+      )
       self.local_name_by_nid[node.id] = local
       self.disp_name_by_nid[node.id] = disp
       self.full_name_by_nid[node.id] = f'{dec_pfx}/{disp}' if dec_pfx else disp
@@ -1145,6 +1364,11 @@ class _GraphVizContext:
         if anc not in self.ancestors_by_pfx:
           self.ancestors_by_pfx[anc] = ancs[:depth]
         self.descendant_nodes.setdefault(anc, []).append(node)
+    for writes in self.collapsed_writes_by_sid.values():
+      for w in writes:
+        if (val_s := self.setitem_info_by_nid[w.id].val_stream) is not None:
+          self.stream_fanout[val_s.id] = self.stream_fanout.get(val_s.id, 0) + 1
+          record_const(val_s)
     for out_s in graph_lib.iter_output_leaves(target_graph.output):
       self.stream_fanout[out_s.id] = self.stream_fanout.get(out_s.id, 0) + 1
       record_const(out_s)
@@ -1177,6 +1401,18 @@ class _GraphVizContext:
         list[tuple[bool, stream_lib.Stream, tuple[graph_lib.Node, ...]]],
     ] = {}
     self._box_back_cache: dict[tuple[str, int], bool] = {}
+
+  def is_inline_static_source(
+      self,
+      stream: stream_lib.Stream,
+      prod: graph_lib.Node | None = None,
+  ) -> bool:
+    """Returns True when `stream` renders as a duplicated inline constant."""
+    return (
+        prod is None
+        and stream.static
+        and stream.id not in self.mutable_containers
+    )
 
   def stream_clock_str(self, stream: stream_lib.Stream) -> str:
     with self._lock:
@@ -1499,15 +1735,21 @@ class _DotBuilder:
       compact: bool = False,
       net_key: str | None = None,
       fsm_pfx: str | None = None,
+      peripheries: str = '',
+      num_left_inputs: int = 0,
   ) -> str:
     """Adds a styled terminal/badge node and records its DOM metadata."""
     dom_id = f'psyre_{dot_name}'
-    container.add_node(
-        self._node(
-            dot_name,
-            **_terminal_node_attrs(dom_id, label, palette, compact=compact),
-        )
+    attrs = _terminal_node_attrs(
+        dom_id,
+        label,
+        palette,
+        compact=compact,
+        peripheries=peripheries,
+        num_left_inputs=num_left_inputs,
+        rankdir=self.opts.rankdir,
     )
+    container.add_node(self._node(dot_name, **attrs))
     self.info_by_dom_id[dom_id] = info
     if net_key is not None:
       self.net_by_dom_id[dom_id] = net_key
@@ -1572,6 +1814,7 @@ class _DotBuilder:
     self._compute_fby_primary_consumers()
     self._prepopulate_constrained_adj()
     self._emit_2d_grid_constraints()
+    self._add_mutable_containers_and_writes()
     for node in self.visible_nodes:
       self._add_edges_for_node(node)
     self._add_collapsed_box_edges()
@@ -1750,6 +1993,38 @@ class _DotBuilder:
         compact=True, net_key=net_key, fsm_pfx=fsm_pfx,
     )
 
+  def _add_inline_static_node(
+      self,
+      container: Any,
+      c_dot: str,
+      label: str,
+      text_color: str,
+      tip: str,
+      net_key: str,
+  ) -> str:
+    """Emits a boxless inline static-stream/constant node and its metadata."""
+    c_dom = f'psyre_{c_dot}'
+    container.add_node(
+        self._node(
+            c_dot,
+            id=_quote_dot(c_dom),
+            label=_quote_dot(label),
+            shape='plaintext',
+            fontcolor=_quote_dot(text_color),
+            fontname=_FONT,
+            fontsize='9.5',
+            width='0.36',
+            height='0.26',
+            margin=_quote_dot('0.08,0.04'),
+        )
+    )
+    self.shape_specs[c_dom] = gui.NodeShapeSpec(
+        kind='static_stream', border_color=text_color
+    )
+    self.info_by_dom_id[c_dom] = tip
+    self.net_by_dom_id[c_dom] = net_key
+    return c_dot
+
   def _resolve_source(
       self,
       local_container: Any,
@@ -1765,7 +2040,7 @@ class _DotBuilder:
       _, prod_box_dot = self._collapsed_box_for_prod(prod)
       return prod_box_dot or f'n_{prod.id}'
     s_clk = ctx.stream_clock_str(stream)
-    if stream.static:
+    if ctx.is_inline_static_source(stream, prod):
       c_dot = f'c_{tag_suffix}'
       s_name = ctx.stream_names.get(stream.id, '')
       seq_str = _format_static_stream(stream)
@@ -1784,27 +2059,9 @@ class _DotBuilder:
         return self._register_virtual_stub(
             c_dot, c_label, text_color, c_tip, net_key=f'in_{stream.id}'
         )
-      c_dom = f'psyre_{c_dot}'
-      local_container.add_node(
-          self._node(
-              c_dot,
-              id=_quote_dot(c_dom),
-              label=_quote_dot(c_label),
-              shape='plaintext',
-              fontcolor=_quote_dot(text_color),
-              fontname=_FONT,
-              fontsize='9.5',
-              width='0.36',
-              height='0.26',
-              margin=_quote_dot('0.08,0.04'),
-          )
+      return self._add_inline_static_node(
+          local_container, c_dot, c_label, text_color, c_tip, f'in_{stream.id}'
       )
-      self.shape_specs[c_dom] = gui.NodeShapeSpec(
-          kind='static_stream', border_color=text_color
-      )
-      self.info_by_dom_id[c_dom] = c_tip
-      self.net_by_dom_id[c_dom] = f'in_{stream.id}'
-      return c_dot
     src_dot = f'in_{stream.id}'
     if stream.id not in self.ext_sources:
       self.ext_sources.add(stream.id)
@@ -1897,7 +2154,7 @@ class _DotBuilder:
         node.is_primitive('fby') and port_idx >= 1
     ) or node.is_primitive('pre')
     prod = ctx.producer_by_sid.get(stream.id)
-    is_inline_src = prod is None and stream.static
+    is_inline_src = ctx.is_inline_static_source(stream, prod)
     prod_pfx, prod_box_dot = self._collapsed_box_for_prod(prod)
     on_cycle = (
         not is_delayed
@@ -1993,7 +2250,7 @@ class _DotBuilder:
     bundle_idx: dict[tuple[str, bool, bool], int] = {}
     for is_reset, stream, members in self.box_ports_by_prefix[pfx]:
       prod = ctx.producer_by_sid.get(stream.id)
-      is_inline = prod is None and stream.static
+      is_inline = ctx.is_inline_static_source(stream, prod)
       use_ref = self._use_box_net_ref(pfx, stream, prod)
       is_back = (not is_reset) and ctx.is_box_back_edge(
           pfx, prod, members, stream
@@ -2111,11 +2368,17 @@ class _DotBuilder:
       ]
       num_left_in = len(non_sel) + len(vis_rst)
       self.left_inputs_by_id[node.id] = num_left_in
+      setitem_info = ctx.setitem_info_by_nid.get(node.id)
       port_labels: tuple[str, ...] = ()
       if is_lr:
         if is_counter:
           port_labels = tuple(
               [_COUNTER_PORT_LABELS.get(p, f'in{p}') for p in non_sel]
+              + ['rst'] * len(vis_rst)
+          )
+        elif setitem_info is not None and num_left_in >= 2:
+          port_labels = tuple(
+              [_setitem_port_label(setitem_info, p) for p in non_sel]
               + ['rst'] * len(vis_rst)
           )
         elif node.is_stateful and not node.is_primitive('buffer') and vis_rst:
@@ -2131,6 +2394,7 @@ class _DotBuilder:
           num_left_inputs=num_left_in,
           left_port_labels=port_labels,
           proj_indices=ctx.proj_indices_by_pid.get(node.id, ()),
+          setitem_info=setitem_info,
       )
       p_node = self._node(f'n_{node.id}', **node_attrs)
       dom_id = f'psyre_n_{node.id}'
@@ -2312,7 +2576,7 @@ class _DotBuilder:
       prod: graph_lib.Node | None,
   ) -> bool:
     """Returns whether a collapsed-box port should use a local net-ref stub."""
-    if prod is None and stream.static:
+    if self.ctx.is_inline_static_source(stream, prod):
       return False
     if self.box_stream_fanout.get(stream.id, 0) > _BROADCAST_FANOUT_THRESHOLD:
       return True
@@ -2338,11 +2602,13 @@ class _DotBuilder:
         if is_reset:
           continue
         prod = ctx.producer_by_sid.get(stream.id)
-        if (
-            prod is None
-            or self._use_box_net_ref(pfx, stream, prod)
-            or ctx.is_box_back_edge(pfx, prod, members, stream)
-        ):
+        if self._use_box_net_ref(pfx, stream, prod):
+          continue
+        if prod is None:
+          if stream.id in ctx.mutable_containers:
+            self.reach.add_edge(f'in_{stream.id}', box_dot)
+          continue
+        if ctx.is_box_back_edge(pfx, prod, members, stream):
           continue
         _, prod_box_dot = self._collapsed_box_for_prod(prod)
         src_key = prod_box_dot or f'n_{prod.id}'
@@ -2357,11 +2623,14 @@ class _DotBuilder:
         info = self._classify_input_edge(node, port_idx, stream)
         self._edge_infos[(node.id, port_idx)] = info
         if (
-            info.prod is None
-            or info.on_cycle
+            info.on_cycle
             or info.use_net_ref
             or (info.is_delayed and not info.is_fby_immediate)
         ):
+          continue
+        if info.prod is None:
+          if stream.id in ctx.mutable_containers:
+            self.reach.add_edge(f'in_{stream.id}', dst_key)
           continue
         src_key = info.prod_key
         if (
@@ -2370,6 +2639,188 @@ class _DotBuilder:
             and self._same_rank_grid_endpoints(src_key, dst_key) is None
         ):
           self.reach.add_edge(src_key, dst_key)
+
+  def _resolve_root_source(
+      self,
+      stream: stream_lib.Stream,
+      tag_suffix: str,
+      *,
+      target_dot: str = '',
+  ) -> tuple[str, bool, bool, bool]:
+    """Resolves a root source -> `(src_ep, is_back, is_self, direct_prod)`."""
+    ctx = self.ctx
+    prod = ctx.producer_by_sid.get(stream.id)
+    if prod is None:
+      prod_pfx, prod_box_dot, src_key = None, None, f'in_{stream.id}'
+      use_ref = (
+          bool(target_dot)
+          and self.large_graph
+          and ctx.stream_fanout.get(stream.id, 0) > 6
+      )
+    else:
+      prod_pfx, prod_box_dot = self._collapsed_box_for_prod(prod)
+      src_key = prod_box_dot or f'n_{prod.id}'
+      use_ref = self.large_graph and (
+          self.node_containers.get(prod.id, self.dot) is not self.dot
+          or prod_pfx is not None
+          or ctx.stream_fanout.get(stream.id, 0) > _BROADCAST_FANOUT_THRESHOLD
+      )
+    is_self = bool(target_dot) and src_key == target_dot
+    is_wb = is_self or (
+        bool(target_dot) and self.reach.can_reach(target_dot, src_key)
+    )
+    is_back = is_wb and not use_ref
+    if use_ref:
+      ref_pal = (
+          gui.STYLE_INPUT
+          if prod is None
+          else (gui.STYLE_FBY if is_wb else gui.STYLE_NET_REF)
+      )
+      src_ep = self._emit_net_ref_endpoint(
+          self.dot,
+          ref_dot=f'ref_{tag_suffix}',
+          stream=stream,
+          prod=prod,
+          palette=ref_pal,
+          collapsed_pfx=prod_pfx,
+          collapsed_box_dot=prod_box_dot,
+      )
+    else:
+      src_ep = self._resolve_source(self.dot, stream, tag_suffix)
+      if not is_self and (prod is not None or target_dot):
+        self.direct_out_producers.add(src_ep)
+      if target_dot and not is_self:
+        self.reach.add_edge(
+            *((target_dot, src_key) if is_back else (src_key, target_dot))
+        )
+    return src_ep, is_back, is_self, (not use_ref and prod_pfx is None)
+
+  def _add_mutable_containers_and_writes(self) -> None:
+    """Emits shared mutable container nodes and collapsed static-key writes."""
+    ctx = self.ctx
+    if not ctx.mutable_containers:
+      return
+    self.ext_sources.update(ctx.mutable_containers)
+    text_color = gui.STYLE_STATEFUL[2]
+    for sid, stream in ctx.mutable_containers.items():
+      target_dot = f'in_{sid}'
+      s_name = ctx.stream_names.get(sid, '')
+      seq_str = _format_static_stream(stream) if stream.static else ''
+      label = s_name or seq_str or target_dot
+      writes = ctx.collapsed_writes_by_sid.get(sid, ())
+
+      pending_edges: list[_WriteEdge] = []
+      for w in writes:
+        info = ctx.setitem_info_by_nid[w.id]
+        val_s = info.val_stream
+        key_lbl = info.key_label
+        is_inline = val_s is None or ctx.is_inline_static_source(
+            val_s, ctx.producer_by_sid.get(val_s.id)
+        )
+        stream_meta = (
+            ''
+            if val_s is None
+            else f' | stream=S_{val_s.id} | clock={ctx.stream_clock_str(val_s)}'
+        )
+        if is_inline:
+          if val_s is None:
+            val_text = info.val_static_label
+          else:
+            val_text = (
+                ctx.stream_names.get(val_s.id) or _format_static_stream(val_s)
+            )
+          edge_tip = (
+              f'write[{key_lbl}]={val_text} -> {label} | '
+              f'op=__setitem__ | id=#{w.id}{stream_meta}'
+          )
+          src_ep = self._add_inline_static_node(
+              self.dot,
+              f'c_sw_{w.id}',
+              f'[{key_lbl}]={val_text}',
+              text_color,
+              edge_tip,
+              f'in_{val_s.id}' if val_s is not None else f'c_sw_{w.id}',
+          )
+          edge_label = ''
+          is_back = is_self = False
+        else:
+          assert val_s is not None
+          proj_idx = ctx.stream_proj_index.get(val_s.id)
+          edge_tip = (
+              f'write[{key_lbl}] -> {label} | '
+              f'op=__setitem__ | id=#{w.id}{stream_meta}'
+          )
+          if proj_idx is not None:
+            edge_tip = f'{edge_tip} | out=[{proj_idx}]'
+          src_ep, is_back, is_self, direct_prod = self._resolve_root_source(
+              val_s, f'sw_{w.id}', target_dot=target_dot
+          )
+          edge_label = (
+              f'[{proj_idx}] [{key_lbl}]='
+              if (proj_idx is not None and direct_prod)
+              else f'[{key_lbl}]='
+          )
+        pending_edges.append(
+            _WriteEdge(
+                w.id,
+                key_lbl,
+                edge_label,
+                src_ep,
+                edge_tip,
+                is_inline,
+                is_back,
+                is_self,
+            )
+        )
+
+      num_left_in = sum(not e.is_back for e in pending_edges)
+      tip = [
+          f'mutable={label}',
+          f'stream=S_{sid}',
+          f'clock={ctx.stream_clock_str(stream)}',
+      ]
+      if s_name and seq_str:
+        tip.append(f'values={seq_str}')
+      if pending_edges:
+        keys = _join_truncated([e.key_label for e in pending_edges], 8, ',')
+        tip.append(f'writes=[{keys}]')
+      self._add_terminal(
+          self.dot,
+          target_dot,
+          label,
+          gui.STYLE_STATEFUL,
+          ' | '.join(tip),
+          net_key=target_dot,
+          peripheries='2',
+          num_left_inputs=num_left_in,
+      )
+
+      use_left_ports = self.opts.rankdir == 'LR' and num_left_in >= 2
+      left_idx = 0
+      for e in pending_edges:
+        if e.is_back:
+          dst_ep = target_dot
+        elif use_left_ports:
+          dst_ep = f'{target_dot}:in{left_idx}:w'
+          left_idx += 1
+        else:
+          dst_ep = f'{target_dot}:{self.in_port}'
+        self._add_edge(
+            self.dot,
+            e.src_ep,
+            dst_ep,
+            f'psyre_e_sw_{e.write_id}',
+            e.tip,
+            color='#7C3AED',
+            style='dashed' if e.is_back else ('' if e.is_inline else 'solid'),
+            penwidth='1.5' if e.is_back else '1.4',
+            arrowsize='0.65' if e.is_inline else '0.7',
+            is_inline=e.is_inline,
+            constraint='false' if (e.is_back and e.is_self) else 'true',
+            label=e.edge_label,
+            weight='2' if (e.is_back and not e.is_self) else '',
+            reverse_in_dot=e.is_back and not e.is_self,
+        )
 
   def _add_collapsed_box_edges(self) -> None:
     """Emits external data and reset edges targeting collapsed boxes."""
@@ -2387,7 +2838,7 @@ class _DotBuilder:
         count = len(streams)
         prod = ctx.producer_by_sid.get(stream.id)
         prod_pfx, prod_box_dot = self._collapsed_box_for_prod(prod)
-        is_inline = prod is None and stream.static
+        is_inline = ctx.is_inline_static_source(stream, prod)
         use_ref = self._use_box_net_ref(pfx, stream, prod)
         if is_reset:
           rst_idx += 1
@@ -2659,11 +3110,15 @@ class _DotBuilder:
       ):
         dst_ep = dst_name
 
-      role = (
-          'delayed_next'
-          if info.is_delayed
-          else ('selector' if is_sel else f'in[{port_idx}]')
-      )
+      setitem_info = ctx.setitem_info_by_nid.get(node.id)
+      if info.is_delayed:
+        role = 'delayed_next'
+      elif is_sel:
+        role = 'selector'
+      elif setitem_info is not None:
+        role = _setitem_port_label(setitem_info, port_idx)
+      else:
+        role = f'in[{port_idx}]'
       is_local = constraint == 'true' and (
           info.use_net_ref or info.is_inline_src or info.same_cluster
       )
@@ -2705,7 +3160,7 @@ class _DotBuilder:
 
     for rst_idx, rst_s in self.visible_resets_by_id[node.id]:
       rst_prod = ctx.producer_by_sid.get(rst_s.id)
-      rst_inline = rst_prod is None and rst_s.static
+      rst_inline = ctx.is_inline_static_source(rst_s, rst_prod)
       rst_pfx, rst_box_dot = self._collapsed_box_for_prod(rst_prod)
       rst_on_cycle = (
           rst_prod is not None
@@ -2787,36 +3242,14 @@ class _DotBuilder:
       self._add_terminal(
           self.dot, out_dot, out_label, gui.STYLE_OUTPUT, out_tip
       )
-      prod = ctx.producer_by_sid.get(out_s.id)
-      is_inline_out = prod is None and out_s.static
-      prod_pfx: str | None = None
-      use_out_ref = False
-      if prod is not None:
-        prod_pfx, prod_box_dot = self._collapsed_box_for_prod(prod)
-        if self.large_graph and (
-            (self.node_containers.get(prod.id, self.dot) is not self.dot)
-            or prod_pfx is not None
-            or ctx.stream_fanout.get(out_s.id, 0) > _BROADCAST_FANOUT_THRESHOLD
-        ):
-          use_out_ref = True
-          src_ep = self._emit_net_ref_endpoint(
-              self.dot,
-              ref_dot=f'ref_out_{out_idx}',
-              stream=out_s,
-              prod=prod,
-              palette=gui.STYLE_NET_REF,
-              collapsed_pfx=prod_pfx,
-              collapsed_box_dot=prod_box_dot,
-          )
-        else:
-          src_ep = prod_box_dot or f'n_{prod.id}'
-          self.direct_out_producers.add(src_ep)
-      else:
-        src_ep = self._resolve_source(self.dot, out_s, f'out_{out_idx}')
+      is_inline_out = ctx.is_inline_static_source(
+          out_s, ctx.producer_by_sid.get(out_s.id)
+      )
+      src_ep, _, _, direct_prod = self._resolve_root_source(
+          out_s, f'out_{out_idx}'
+      )
       out_edge_label = (
-          f'[{proj_idx}]'
-          if (proj_idx is not None and not use_out_ref and prod_pfx is None)
-          else ''
+          f'[{proj_idx}]' if (proj_idx is not None and direct_prod) else ''
       )
       self._add_edge(
           self.dot,
