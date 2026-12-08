@@ -1120,8 +1120,13 @@ primitives_registry: dict[Semantics, dict[str, Any]] = {}
 
 
 def is_pure_step_func(step_func: Callable[..., Any]) -> bool:
-  """Returns True if `step_func` was marked pure via `@psyre_comb`."""
+  """Returns True if `step_func` is a pure combinational step function."""
   return bool(getattr(step_func, '_psyre_pure', False))
+
+
+def is_side_effect_step_func(step_func: Callable[..., Any]) -> bool:
+  """Returns True if `step_func` mutates state (e.g. `Stream.__setitem__`)."""
+  return bool(getattr(step_func, '_psyre_side_effect', False))
 
 
 def resolve_wrapper_purity(
@@ -1283,6 +1288,38 @@ async def _comb(
   o_stream.push(o_val)
 
 
+async def _sequ_call(
+    inst_func: Callable[..., Any],
+    o_stream: _StreamPort,
+    *args: _StreamPort,
+    **kwargs: Any,
+) -> AsyncGenerator[None, Any]:
+  """Executes an impure instantaneous callable as a stateful node."""
+  plan = kwargs.get(CALL_PLAN_KWARG) if kwargs else None
+  while True:
+    start = yield
+    if start is Absent:
+      for stream in args:
+        stream.skip_absent()
+      o_stream.push(Absent)
+      continue
+    i_vals = await pull_all(*args) if args else ()
+    if any(val is Absent for val in i_vals):
+      o_stream.push(Absent)
+      continue
+    call_args, call_kwargs = (
+        plan.materialize(i_vals) if plan is not None else (i_vals, kwargs)
+    )
+    o_val = (
+        inst_func(*call_args, **call_kwargs)
+        if call_kwargs
+        else inst_func(*call_args)
+    )
+    if o_val is Absent or o_val is Bottom:
+      _reject_step_sentinel(o_val, '@psyre_sequ', inst_func)
+    o_stream.push(o_val)
+
+
 async def _sequ(
     inst_func: Callable[..., Any],
     o_stream: _StreamPort,
@@ -1418,9 +1455,8 @@ def make_comb_step_func(
     inst_func: Callable[..., Any],
     *,
     name: str = '',
-    pure: bool = False,
 ) -> Callable[..., Any]:
-  """Builds a combinational `step_func` closure wrapping `inst_func`."""
+  """Builds a pure combinational `step_func` closure wrapping `inst_func`."""
   # Keep closure freevar named `inst_func` for downstream tooling inspection.
   def step_func(
       o_stream: _StreamPort, *args: _StreamPort, **kwargs: Any
@@ -1428,13 +1464,35 @@ def make_comb_step_func(
     return _comb(inst_func, o_stream, *args, **kwargs)
 
   step_func.__name__ = name or callable_name(inst_func)
-  if pure:
-    setattr(step_func, '_psyre_pure', True)
+  setattr(step_func, '_psyre_pure', True)
+  setattr(step_func, '_psyre_inst_func', inst_func)
+  return step_func
+
+
+def make_sequ_step_func(
+    inst_func: Callable[..., Any],
+    *,
+    name: str = '',
+) -> Callable[..., Any]:
+  """Builds a stateful `step_func` closure wrapping an impure callable."""
+  def step_func(
+      o_stream: _StreamPort, *args: _StreamPort, **kwargs: Any
+  ) -> Any:
+    return _sequ_call(inst_func, o_stream, *args, **kwargs)
+
+  step_func.__name__ = name or callable_name(inst_func)
+  setattr(step_func, '_psyre_stateful', True)
   setattr(step_func, '_psyre_inst_func', inst_func)
   return step_func
 
 
 _COMB_STEP_CODE = make_comb_step_func(bool).__code__
+_SEQU_CALL_STEP_CODE = make_sequ_step_func(bool).__code__
+
+
+def is_sequ_call_step_func(step_func: Callable[..., Any]) -> bool:
+  """Returns True if `step_func` wraps an impure callable via `make_sequ_step_func`."""
+  return getattr(step_func, '__code__', None) is _SEQU_CALL_STEP_CODE
 
 
 def _same_inst_callable(fa: Any, fb: Any) -> bool:
@@ -1503,18 +1561,17 @@ def _make_partitioned_decorator(
     *,
     decorator_name: str,
     prepare: PrepareFn | None,
-    pure: bool | None,
+    stateful: bool,
     nout: int | None,
     static_argnums: int | Iterable[int],
     static_argnames: str | Iterable[str],
     static_literals: bool,
 ) -> Any:
-  """Shared factory for `@psyre_comb` (`pure != None`) and `@psyre_sequ`."""
+  """Shared factory for pure `@psyre_comb` and stateful `@psyre_sequ`."""
   if nout is not None:
     validate_positive_int(nout, f'{decorator_name} nout')
   argnums = normalize_static_argnums(static_argnums)
   argnames = normalize_static_argnames(static_argnames)
-  is_sequ = pure is None
 
   def partitioned_prepare(
       *args: Any, **kwargs: Any
@@ -1528,7 +1585,7 @@ def _make_partitioned_decorator(
         static_argnames=argnames,
         static_literals=static_literals,
     )
-    if is_sequ and (plan := node_kwargs.get(CALL_PLAN_KWARG)) is not None:
+    if stateful and (plan := node_kwargs.get(CALL_PLAN_KWARG)) is not None:
       for key, tmpl in plan.kwargs_template:
         if isinstance(tmpl, PlanNode):
           raise TypeError(
@@ -1541,7 +1598,7 @@ def _make_partitioned_decorator(
 
   def decorate(fn: Callable[..., Any]) -> Callable[..., Any]:
     _require_callable_target(fn, decorator_name)
-    if is_sequ:
+    if stateful:
 
       def step_func(
           o_stream: _StreamPort, *args: _StreamPort, **kwargs: Any
@@ -1552,7 +1609,7 @@ def _make_partitioned_decorator(
       setattr(step_func, '_psyre_stateful', True)
       setattr(step_func, '_psyre_inst_func', fn)
     else:
-      step_func = make_comb_step_func(fn, pure=pure)
+      step_func = make_comb_step_func(fn)
 
     base = psyre_loop(step_func, prepare=partitioned_prepare)
     if nout is None:
@@ -1571,9 +1628,9 @@ def _make_partitioned_decorator(
       setattr(wrapper, '_psyre_step_func', step_func)
 
     _copy_wrapper_meta(wrapper, fn)
-    if not is_sequ:
-      setattr(wrapper, '_psyre_pure', bool(pure))
-      setattr(wrapper, '_psyre_inst_func', fn)
+    setattr(wrapper, '_psyre_inst_func', fn)
+    if not stateful:
+      setattr(wrapper, '_psyre_pure', True)
       if argnums:
         setattr(wrapper, '_psyre_static_argnums', argnums)
       if argnames:
@@ -1589,30 +1646,27 @@ def psyre_comb(
     func: Callable[..., Any] | None = None,
     *,
     prepare: PrepareFn | None = None,
-    pure: bool = False,
     nout: int | None = None,
     static_argnums: int | Iterable[int] = (),
     static_argnames: str | Iterable[str] = (),
     static_literals: bool = True,
 ) -> Any:
-  """`@psyre_comb` decorator defining a stateless node from a pure function.
+  """`@psyre_comb` decorator defining a pure stateless combinational node.
 
   Supports both bare `@psyre_comb` and parameterized
-  `@psyre_comb(pure=True, nout=..., static_argnums=..., ...)` usage. Dynamic
-  `Stream` and Stage-1 thunk leaves passed via keyword arguments or nested
-  inside PyTrees (`tuple`, `NamedTuple`, `list`, `dict`/`Mapping`, `slice`,
-  and types registered via `register_pytree_node`) are automatically extracted
-  into the node's `inputs` and reconstructed at each Stage-2 tick.
+  `@psyre_comb(nout=..., static_argnums=..., ...)` usage. All `@psyre_comb`
+  nodes are referentially transparent and eligible for clock-preserving CSE in
+  `optimize_graph` (use `@psyre_sequ` for stateful or impure operations).
+  Dynamic `Stream` and Stage-1 thunk leaves passed via keyword arguments or
+  nested inside PyTrees (`tuple`, `NamedTuple`, `list`, `dict`/`Mapping`,
+  `slice`, and types registered via `register_pytree_node`) are automatically
+  extracted into the node's `inputs` and reconstructed at each Stage-2 tick.
 
   Args:
-    func: Instantaneous callable to wrap (omitted when called with keyword
+    func: Pure instantaneous callable to wrap (omitted when called with keyword
       options as a decorator factory).
     prepare: Optional Stage-1 argument normalizer `(args, kwargs) -> (args,
       kwargs)` run before dynamic-vs.-static partitioning.
-    pure: When True, marks the node as referentially transparent so
-      `optimize_graph` may apply clock-preserving CSE across identical inputs
-      and static `kwargs`. Defaults to `False` (safe for impure functions such
-      as `random_stream`).
     nout: Optional positive integer output arity. When set, calling the wrapped
       function unpacks its tuple-valued output stream into an `nout`-tuple of
       projected `Stream`s via pointwise indexing (`raw[0], ..., raw[nout - 1]`).
@@ -1634,7 +1688,7 @@ def psyre_comb(
       func,
       decorator_name='psyre_comb',
       prepare=prepare,
-      pure=bool(pure),
+      stateful=False,
       nout=nout,
       static_argnums=static_argnums,
       static_argnames=static_argnames,
@@ -1690,7 +1744,7 @@ def psyre_sequ(
       inst_func,
       decorator_name='psyre_sequ',
       prepare=prepare,
-      pure=None,
+      stateful=True,
       nout=nout,
       static_argnums=static_argnums,
       static_argnames=static_argnames,

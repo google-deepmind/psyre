@@ -13,10 +13,13 @@ channels (`IStruct`) from handle wrappers (`IStructHandle`); folding both into
 isolating per-consumer read cursors into lightweight Stage-2 `StreamPort`
 objects created only at execution time.
 
-> **Reference & Immutability Contract:** Streams store payloads by reference
-> without deep-copying or enforcing runtime immutability. Treat values carried
-> on streams as immutable; mutating an object carried on a stream produces
-> unspecified behavior.
+> **Reference & Mutation Semantics:** Streams store payloads by reference
+> without deep-copying. Mutable PyTree payloads (`list`, `dict`, `OrderedDict`,
+> `bytearray`, writable `np.ndarray`, and custom mutable PyTrees implementing
+> `__setitem__`) may be updated via `stream[key] = value` (wrapped in
+> `@psyre_sequ`); semantics are determined by the dataflow schedule (with
+> cycle-boundary synchronization under `Semantics.SYNC`) and are undefined when
+> multiple `__setitem__` nodes race within a single clock cycle.
 
 ## Design & Key Invariants
 
@@ -51,15 +54,18 @@ objects created only at execution time.
 - `Stream` disables `__hash__` (`__hash__ = None` because `__eq__` builds a
   comparison node; internal compiler tables key by `stream.id: int`) and
   supports runtime generic typing (`Stream[T]`) via `types.GenericAlias`.
-- `__bool__`, `__iter__`, `__setitem__`, and `__array__` all raise `TypeError`,
-  preventing accidental Python truthiness tests, iteration, in-place mutation,
-  or `np.asarray(stream)` boxing into an object array.
-- `__getitem__` is `@psyre_comb(pure=True, static_literals=True)`, supporting
+- `__bool__`, `__iter__`, and `__array__` all raise `TypeError`,
+  preventing accidental Python truthiness tests, iteration, or
+  `np.asarray(stream)` boxing into an object array.
+- `__getitem__` is `@psyre_comb(static_literals=True)`, supporting
   both static and dynamic stream indices/slices.
+- `__setitem__` is backed by a side-effect-rooted `@psyre_sequ(static_literals=True)`
+  node supporting in-place item/slice assignment on all mutable PyTree payloads
+  (raising `TypeError` on immutable payloads in Stage 2).
 - Arithmetic (`+`, `-`, `*`, `@`, `/`, `//`, `%`, `**`, `<<`, `>>` and reflected
   variants), bitwise (`&`, `|`, `^` and reflected), comparisons (`<`, `<=`,
   `==`, `!=`, `>`, `>=`), unary (`+`, `-`, `abs`, `~`), and `max`, `min`, `sum`
-  are all `@psyre_comb(pure=True)` operators (with `static_literals=True` by
+  are all pure `@psyre_comb` operators (with `static_literals=True` by
   default, matching NEP-13/18, `psyre.numpy.lift`, and `psyre.jax.lift`; wrap
   sequences explicitly with `Stream([...])` to build a temporal waveform):
   - `__invert__` (`~x`) evaluates `not x` on Python `bool` payloads (avoiding

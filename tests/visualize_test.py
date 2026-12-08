@@ -2016,7 +2016,7 @@ class VisualizeTest(absltest.TestCase):
         )
 
   def test_static_tuple_projections_collapse_for_multi_output_nodes(self):
-    @psyre_comb(pure=True, nout=3)
+    @psyre_comb(nout=3)
     def split3(v):
       return v + 1, v + 2, v + 3
 
@@ -2052,7 +2052,7 @@ class VisualizeTest(absltest.TestCase):
     self.assertTrue(any('out=[2]' in e['info'] for e in edges))
 
   def test_tuple_projection_collapse_across_clusters_and_large_net_refs(self):
-    @psyre_comb(pure=True, nout=2)
+    @psyre_comb(nout=2)
     def split2(v):
       return v + 1, v - 1
 
@@ -2104,11 +2104,11 @@ class VisualizeTest(absltest.TestCase):
     self.assertNotIn('__getitem__', svg_large)
 
   def test_non_tuple_indexing_stays_visible_and_cycles_preserve_highlight(self):
-    @psyre_comb(pure=True)
+    @psyre_comb
     def make_vec(v):
       return (v, v + 1)
 
-    @psyre_comb(pure=True, nout=2)
+    @psyre_comb(nout=2)
     def nested_pair(v):
       return ((v, v + 1), v + 2)
 
@@ -2165,7 +2165,7 @@ class VisualizeTest(absltest.TestCase):
     self.assertIn('[0]', dot_vis)
     self.assertIn('[1]', dot_vis)
 
-    @psyre_comb(pure=True, nout=2)
+    @psyre_comb(nout=2)
     def cyc_pair(v):
       return v + 1, v + 2
 

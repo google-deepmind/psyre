@@ -82,7 +82,7 @@ Post-run traces (list[Any] / PyTree) + trace helpers     [trace.py]
 | `not`, `and`, `or` | `~x`, `x & y`, `x \| y`, `x ^ y` | `Stream.__bool__` raises `TypeError`; `~bool` returns `not x` (never `-2`). Parenthesize comparisons: `(a == 1) & (b == 2)`. |
 | Built-in accumulators | `counter(start=0, max_val=None, tick=True, mod_val=UNSET)`<br>`prefix_sum(data, start=0)` / `scan(data, op=operator.add)` | `counter` is strict in `tick` (cannot break cycles); `prefix_sum` and `scan` are **inclusive** (`start + data[0]` at tick 0). |
 | Recursive equations `x = 0 fby (x + 1)` | `x = fby(0, lambda: x + 1)` (or `with psyre_equations():`) | Core `lambda:` thunks must return a `Stream`; `psyre.equations` auto-wraps resolved literal forward refs. |
-| `function` / `node` / hierarchy | `@psyre_comb(pure=True)` / `@psyre_sequ` / `@psyre_node` | `@psyre_comb` defaults to `pure=False`; `@psyre_node` (or `@psyre_node('name')`) is a naming-prefix decorator only (not a stateful Lustre `node`). |
+| `function` / `node` / hierarchy | `@psyre_comb` / `@psyre_sequ` / `@psyre_node` | `@psyre_comb` is always pure (eligible for CSE); use `@psyre_sequ` for stateful/impure ops; `@psyre_node` (or `@psyre_node('name')`) is a naming-prefix decorator only (not a stateful Lustre `node`). |
 | Clocks `base`, `'a`, `ck on c` | `.` (`BASE_CLOCK`), `'a'`, `. on c`, `. on not c`, `. on (s == C)` | Checked via `check_clocks(graph)` (mandatory under `SYNC`). |
 | Absence / `nil` / EOF / `None` | `Absent` (`'□'`), `Bottom` (`'⊥'`), `None` (present value) | `Absent == Absent` is `False`; use `is` or `is_present`/`is_absent`/`is_bottom`/`present_values`. |
 

@@ -14,7 +14,7 @@
 """Semantics-independent pure combinational Psyre stream primitives.
 
 Re-exported by both `psyre.sync_primitives` and `psyre.kahn_primitives` so
-stateless `@psyre_comb(pure=True)` and PyTree packing primitives are defined
+stateless `@psyre_comb` and PyTree packing primitives are defined
 once and shared identically across `Semantics.SYNC` and `Semantics.KAHN`.
 """
 
@@ -49,7 +49,7 @@ __all__ = (
 )
 
 
-@psyre_comb(pure=True, prepare=wrap_const_literals, static_literals=False)
+@psyre_comb(prepare=wrap_const_literals, static_literals=False)
 def ifthenelse(c, t, f):
   """Length-preserving strictly scalar multiplexer (`t if c else f`).
 
@@ -60,31 +60,31 @@ def ifthenelse(c, t, f):
   return t if c else f
 
 
-@psyre_comb(pure=True, prepare=wrap_const_literals, static_literals=False)
+@psyre_comb(prepare=wrap_const_literals, static_literals=False)
 def is_(a, b):
   """Pointwise object-identity test (`a is b`)."""
   return a is b
 
 
-@psyre_comb(pure=True, prepare=wrap_const_literals, static_literals=False)
+@psyre_comb(prepare=wrap_const_literals, static_literals=False)
 def is_not(a, b):
   """Pointwise negated object-identity test (`a is not b`)."""
   return a is not b
 
 
-@psyre_comb(pure=True, prepare=wrap_const_literals, static_literals=False)
+@psyre_comb(prepare=wrap_const_literals, static_literals=False)
 def to_float(x):
   """Pointwise scalar conversion to Python `float` (`float(x)`)."""
   return float(x)
 
 
-@psyre_comb(pure=True, prepare=wrap_const_literals, static_literals=False)
+@psyre_comb(prepare=wrap_const_literals, static_literals=False)
 def to_int(x):
   """Pointwise scalar conversion to Python `int` (`int(x)`)."""
   return int(x)
 
 
-@psyre_comb(pure=True, prepare=wrap_const_literals, static_literals=False)
+@psyre_comb(prepare=wrap_const_literals, static_literals=False)
 def to_bool(x):
   """Pointwise scalar conversion to Python `bool` (`bool(x)`)."""
   return bool(x)
@@ -97,7 +97,7 @@ mark_builtin_scalar_op(to_int)
 mark_builtin_scalar_op(to_bool)
 
 
-@psyre_comb(pure=True, static_literals=True)
+@psyre_comb(static_literals=True)
 def pack_stream(tree):
   """Packs a tuple or PyTree of `Stream`s into a single `Stream`."""
   return tree
@@ -108,9 +108,7 @@ def _flatten_pytree(val: Any, *, tree_spec: PyTreeSpec) -> Any:
   return leaves[0] if len(leaves) == 1 else tuple(leaves)
 
 
-_UNPACK_STEP_FUNC = make_comb_step_func(
-    _flatten_pytree, name='unpack_stream', pure=True
-)
+_UNPACK_STEP_FUNC = make_comb_step_func(_flatten_pytree, name='unpack_stream')
 
 
 def unpack_stream(stream: Any, spec: Any, *, name: str = '') -> Any:

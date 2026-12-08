@@ -43,7 +43,6 @@ from psyre.common import (
     callable_name,
     emit_comb_node,
     force_thunk,
-    is_pure_step_func,
     is_thunk,
     make_comb_step_func,
     push_prefix,
@@ -569,17 +568,8 @@ def rewrite_dtype(
 
     _cast_inst.__name__ = callable_name(raw_fn, 'cast_op')
     if keep_non_jax:
-      return make_comb_step_func(
-          _cast_inst,
-          name=node.op,
-          pure=is_pure_step_func(node.step_func),
-      )
-    return make_jax_step_func(
-        _cast_inst,
-        name=node.op,
-        pure=is_pure_step_func(node.step_func),
-        primitive=prim,
-    )
+      return make_comb_step_func(_cast_inst, name=node.op)
+    return make_jax_step_func(_cast_inst, name=node.op, primitive=prim)
 
   new_graph, stream_map = graph.clone_streams()
   for node in graph.nodes:

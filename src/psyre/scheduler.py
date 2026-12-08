@@ -51,6 +51,7 @@ from psyre.common import (
     active_builder,
     active_scheduler,
     is_builtin_primitive_step,
+    is_side_effect_step_func,
     logger,
     validate_non_negative_int,
 )
@@ -62,6 +63,44 @@ from psyre.graph import (
 from psyre.stream import Stream, StreamPort
 
 # pylint: enable=g-importing-member,g-multiple-import
+
+
+def _resolve_barrier_fut(fut: asyncio.Future[None]) -> None:
+  if not fut.done():
+    fut.set_result(None)
+
+
+class _CycleBarrier:
+  """Synchronizes active SYNC tasks at each tick boundary in causal order."""
+
+  def __init__(self, scheduler: Scheduler):
+    self._scheduler = scheduler
+    self._waiting: list[tuple[int, asyncio.Future[None]]] = []
+
+  @property
+  def waiting_count(self) -> int:
+    return len(self._waiting)
+
+  def maybe_release(self) -> None:
+    if self._waiting and len(self._waiting) >= len(
+        self._scheduler._tasks  # pylint: disable=protected-access
+    ):
+      loop = asyncio.get_running_loop()
+      waiters = sorted(self._waiting, key=lambda item: item[0])
+      self._waiting = []
+      for _, fut in waiters:
+        loop.call_soon(_resolve_barrier_fut, fut)
+
+  async def wait(self, order_idx: int) -> None:
+    fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    self._waiting.append((order_idx, fut))
+    if len(self._waiting) >= len(
+        self._scheduler._tasks  # pylint: disable=protected-access
+    ):
+      self.maybe_release()
+    else:
+      self._scheduler._check_deadlock()  # pylint: disable=protected-access
+    await fut
 
 
 def _stream_ready(port: StreamPort) -> bool:
@@ -266,6 +305,7 @@ class Scheduler:
     self._task_nodes: dict[asyncio.Task[Any], Node] = {}
     self._eof_cancelled: set[asyncio.Task[Any]] = set()
     self._eof_streams: set[int] = set()
+    self._cycle_barrier: _CycleBarrier | None = None
 
   @classmethod
   def current(cls) -> Scheduler:
@@ -461,9 +501,21 @@ class Scheduler:
       exec_graph = self._graph
 
     ordered_nodes = causal_node_order(exec_graph)
+    has_mutations = any(
+        is_side_effect_step_func(n.step_func) for n in ordered_nodes
+    )
+    use_cycle_barrier = (
+        has_mutations
+        and self._semantics == Semantics.SYNC
+        and len(ordered_nodes) > 1
+        and not any(n.is_primitive('post') for n in ordered_nodes)
+    )
     # Skip fusion when KAHN runs with `clock_calculus=False` so unchecked,
-    # intentionally starved sibling merges preserve exact deadlock behavior.
-    if self._semantics == Semantics.SYNC or clocks is not None:
+    # intentionally starved sibling merges preserve exact deadlock behavior,
+    # and skip when cycle barriers synchronize individual node tasks.
+    if not use_cycle_barrier and (
+        self._semantics == Semantics.SYNC or clocks is not None
+    ):
       fused_by_spawn_id, fused_member_ids = _group_sibling_merges(
           exec_graph, ordered_nodes
       )
@@ -541,9 +593,10 @@ class Scheduler:
       fused_ports[spawn_id] = (sel_port, tuple(members), cleanups)
 
     async def inner() -> None:
+      self._cycle_barrier = _CycleBarrier(self) if use_cycle_barrier else None
       try:
         async with asyncio.TaskGroup() as tg:
-          for node in ordered_nodes:
+          for order_idx, node in enumerate(ordered_nodes):
             if node.id in fused_member_ids:
               grp = fused_by_spawn_id.get(node.id)
               if grp is None:
@@ -561,13 +614,16 @@ class Scheduler:
               continue
             o_port, in_ports, rst_ports, cleanups = node_ports[node.id]
             task = tg.create_task(
-                self._run_node(node, o_port, in_ports, rst_ports, cleanups),
+                self._run_node(
+                    node, o_port, in_ports, rst_ports, cleanups, order_idx
+                ),
                 name=f'{node.name}',
             )
             self._tasks.add(task)
             self._producer_tasks[node.output.id] = task
             self._task_nodes[task] = node
       finally:
+        self._cycle_barrier = None
         self._tasks.clear()
         self._blocked.clear()
         self._producer_tasks.clear()
@@ -616,6 +672,8 @@ class Scheduler:
     if task is not None and task in self._tasks:
       self._tasks.discard(task)
       self._blocked.pop(task, None)
+      if self._cycle_barrier is not None:
+        self._cycle_barrier.maybe_release()
       self._check_deadlock()
 
   def _handle_eof_cancel(self) -> bool:
@@ -663,11 +721,17 @@ class Scheduler:
 
   def _check_deadlock(self) -> None:
     """Cancels blocked tasks when no active task is ready to make progress."""
+    waiting = (
+        0
+        if self._cycle_barrier is None
+        else self._cycle_barrier.waiting_count
+    )
     if (
         self._deadlocked
         or self._failed
         or not self._tasks
-        or len(self._blocked) < len(self._tasks)
+        or not self._blocked
+        or len(self._blocked) + waiting < len(self._tasks)
         # Wait while an already-issued EOF cancellation unwinds asynchronously.
         or any(task.cancelling() for task in self._tasks)
         or any(_stream_ready(port) for port in self._blocked.values())
@@ -702,6 +766,7 @@ class Scheduler:
       in_ports: tuple[StreamPort, ...],
       rst_ports: tuple[StreamPort, ...],
       reader_cleanups: list[tuple[Stream, Any]],
+      order_idx: int = 0,
   ) -> None:
     """Executes node.step_func repeatedly up to the horizon (Stage 2)."""
     step_func = node.step_func
@@ -767,6 +832,8 @@ class Scheduler:
                 ) from err
               self._eof_streams.add(node.output.id)
               break
+          if self._cycle_barrier is not None and k + 1 < self._horizon:
+            await self._cycle_barrier.wait(order_idx)
         except asyncio.CancelledError:
           if not self._handle_eof_cancel():
             raise

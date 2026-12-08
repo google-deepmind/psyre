@@ -2036,6 +2036,7 @@ class GraphTest(absltest.TestCase):
         )
         self.assertLen(g.nodes, 2)
         self.assertEqual([n.op for n in g.nodes], ['random_stream'] * 2)
+        self.assertTrue(all(n.is_stateful for n in g.nodes))
         r1, r2 = Scheduler.run_graph(g, horizon=5, clocks=check_clocks(g))
         self.assertLen(r1, 5)
         self.assertLen(r2, 5)
@@ -2655,7 +2656,7 @@ class GraphTest(absltest.TestCase):
     self.assertTrue(Scheduler.deadlocked)
 
   def test_frozenset_cse_distinguishes_type_and_signed_zero(self):
-    @psyre_comb(pure=True, static_argnames=('tags',))
+    @psyre_comb(static_argnames=('tags',))
     def tag_info(x, *, tags):
       val = next(iter(tags))
       if isinstance(val, float):
@@ -2746,15 +2747,15 @@ class GraphTest(absltest.TestCase):
     self.assertFalse(none_cur_g.is_bool_stream(none_cur_g.output))
 
   def test_pure_user_op_named_like_builtin_not_misfolded(self):
-    @psyre_comb(pure=True)
+    @psyre_comb
     def when(a, b):  # pylint: disable=redefined-outer-name
       return a + b
 
-    @psyre_comb(pure=True)
+    @psyre_comb
     def __invert__(x):  # pylint: disable=invalid-name
       return x + 100
 
-    @psyre_comb(pure=True)
+    @psyre_comb
     def ifthenelse(c, t, f):  # pylint: disable=redefined-outer-name
       return (c, t, f)
 

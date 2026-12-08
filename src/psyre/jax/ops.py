@@ -38,8 +38,10 @@ from psyre.common import (
     callable_name,
     emit_comb_node,
     is_pure_step_func,
+    is_sequ_call_step_func,
     is_stateful_step_func,
     make_comb_step_func,
+    make_sequ_step_func,
     resolve_wrapper_purity,
     unwrap_inst_func,
     validate_positive_int,
@@ -136,7 +138,9 @@ def unwrap_jax_fn(
     raise TypeError(f'psyre.jax.{label} expects a callable, got {type(fn)}.')
   step_fn = getattr(fn, '_psyre_step_func', None)
   if is_stateful_step_func(fn) or (
-      step_fn is not None and is_stateful_step_func(step_fn)
+      step_fn is not None
+      and is_stateful_step_func(step_fn)
+      and not is_sequ_call_step_func(step_fn)
   ):
     raise TypeError(
         f'psyre.jax.{label} only transforms instantaneous pure JAX functions, '
@@ -240,9 +244,13 @@ def make_jax_step_func(
     pure: bool = True,
     primitive: Any = None,
 ) -> Callable[..., Any]:
-  """Builds a JAX-tagged combinational `step_func` closure."""
+  """Builds a JAX-tagged `step_func` (`comb` if pure, `sequ` if impure)."""
   label = name or getattr(fn, '__name__', 'jax_op')
-  step_func = make_comb_step_func(fn, name=label, pure=pure)
+  step_func = (
+      make_comb_step_func(fn, name=label)
+      if pure
+      else make_sequ_step_func(fn, name=label)
+  )
   setattr(step_func, BACKEND_ATTR, True)
   if primitive is not None:
     setattr(step_func, PRIMITIVE_ATTR, primitive)
@@ -260,9 +268,9 @@ def make_proj_step_func(
   label = f'jax_out_{index}' if jax_tagged else f'island_out_{index}'
   _proj.__name__ = label
   if jax_tagged:
-    return make_jax_step_func(_proj, name=label, pure=True)
+    return make_jax_step_func(_proj, name=label)
   # Non-JAX-tagged projection keeps multi-exit `fuse_jit_islands` idempotent.
-  return make_comb_step_func(_proj, name=label, pure=True)
+  return make_comb_step_func(_proj, name=label)
 
 
 def emit_jax_comb_node(
@@ -486,7 +494,7 @@ def _make_converter(
       return asarray_fn(val, dtype=dtype)
 
     _convert.__name__ = default_label
-    return step_factory(_convert, name=default_label, pure=True)
+    return step_factory(_convert, name=default_label)
 
   def _convert_stream(
       value: Any, *, dtype: Any = None, name: str = ''

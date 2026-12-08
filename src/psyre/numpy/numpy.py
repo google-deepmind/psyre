@@ -34,6 +34,7 @@ from psyre.common import (
     emit_comb_node,
     is_building,
     make_comb_step_func,
+    make_sequ_step_func,
     push_prefix,
     require_builder,
     resolve_wrapper_purity,
@@ -202,7 +203,7 @@ class LiftedUfunc:
         if method == '__call__'
         else f'{self._ufunc.__name__}.{method}'
     )
-    step_func = make_comb_step_func(target, name=op_name, pure=True)
+    step_func = make_comb_step_func(target, name=op_name)
     nout = ufunc_nout(self._ufunc, method)
     return emit_comb_node(
         step_func, dyn_inputs, node_kwargs, name=op_name, nout=nout
@@ -372,7 +373,11 @@ def lift(
       or (getattr(raw_fn, '__module__', '') or '').startswith('numpy.random')
   )
   is_random_gen = _is_random_sampler(raw_fn)
-  step_func = make_comb_step_func(raw_fn, name=op_name, pure=is_pure)
+  step_func = (
+      make_comb_step_func(raw_fn, name=op_name)
+      if is_pure
+      else make_sequ_step_func(raw_fn, name=op_name)
+  )
 
   @functools.wraps(raw_fn)
   def wrapper(*args: Any, **kwargs: Any) -> Any:
@@ -587,7 +592,11 @@ def vmap(
     )
 
   _vmapped.__name__ = fn_name
-  step_func = make_comb_step_func(_vmapped, name=fn_name, pure=is_pure)
+  step_func = (
+      make_comb_step_func(_vmapped, name=fn_name)
+      if is_pure
+      else make_sequ_step_func(_vmapped, name=fn_name)
+  )
 
   @functools.wraps(raw_fn)
   def wrapper(*args: Any, **kwargs: Any) -> Any:

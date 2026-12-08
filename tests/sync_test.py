@@ -2115,7 +2115,7 @@ class SyncTest(absltest.TestCase):
     )
 
     # `@psyre_comb` outside `build_graph()` still raises `RuntimeError`.
-    @psyre_comb(pure=True)
+    @psyre_comb
     def add_one(x):
       return x + 1
 

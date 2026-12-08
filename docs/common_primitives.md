@@ -8,7 +8,7 @@ shared verbatim between [`psyre.sync_primitives`](sync_primitives.md)
 ## Overview & Role
 
 All 8 primitives in `psyre.common_primitives` are stateless, length-preserving
-`@psyre_comb(pure=True)` (or PyTree projection) operators whose Stage-2 behavior
+`@psyre_comb` (or PyTree projection) operators whose Stage-2 behavior
 is identical under both synchronous and Kahn Process Network execution. Both
 semantics modules re-export them directly, and top-level `psyre` exposes them
 through its dynamic primitive dispatchers with attached `inspect.Signature`

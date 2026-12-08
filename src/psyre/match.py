@@ -223,8 +223,8 @@ def _lower_arms(builder: GraphBuilder) -> None:
       inputs: Sequence[Stream],
       resets: Sequence[Stream],
   ) -> tuple[_StepKey, ...]:
-    # Zero-input stateless nodes (e.g., `random_stream()`) carry no input to
-    # emit `Absent`, so they run on `BASE_CLOCK` and are sampled downstream.
+    # Zero-input stateless nodes carry no input to emit `Absent`, so they run
+    # on `BASE_CLOCK` and are sampled downstream.
     base_steps = (
         scopes_to_steps(node.arms) if (node.is_stateful or inputs) else ()
     )

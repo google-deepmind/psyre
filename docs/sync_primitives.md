@@ -102,7 +102,7 @@ branches.
   and calls `skip_absent()` on all unselected arms.
 - **`switch`**: Pulls selector and *all* arms via `pull_all`; emits `Absent` if
   any input is `Absent`, else emits the selected arm.
-- **`ifthenelse`**: `@psyre_comb(pure=True)` evaluating strictly scalar
+- **`ifthenelse`**: `@psyre_comb` evaluating strictly scalar
   `t if c else f` (never array-valued `c`).
 
 ### Sequential Accumulators (`counter`, `prefix_sum`, `scan`)

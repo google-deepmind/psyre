@@ -144,6 +144,9 @@ def find_live_nodes(
   """
   graph.require_finalized()
   root_streams = _collect_root_streams(graph, extra_roots=extra_roots)
+  for node in graph.nodes:
+    if common.is_side_effect_step_func(node.step_func):
+      root_streams.append(node.output)
   visited_ids: set[int] = {s.id for s in root_streams}
   queue: collections.deque[Stream] = collections.deque(root_streams)
   live_ids: set[int] = set()
@@ -1430,7 +1433,7 @@ def _simplify_once(
         changed = True
     else:
       # Guard every fold with builtin identity (`is_primitive` / `is_step_of`)
-      # so user `@psyre_comb(pure=True)` ops colliding with builtin names are
+      # so user `@psyre_comb` ops colliding with builtin names are
       # never mis-folded.
       if node.is_primitive('ifthenelse'):
         replacement = _simplify_ifthenelse(graph, node)

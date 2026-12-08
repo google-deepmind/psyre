@@ -16,6 +16,7 @@
 # pylint: disable=used-before-assignment
 
 import ast
+import collections
 import copy
 import dataclasses
 import enum
@@ -59,8 +60,10 @@ from psyre.common import (
     format_tag,
     ifthenelse,
     is_pure_step_func,
+    is_stateful_step_func,
     logger,
     make_comb_step_func,
+    make_sequ_step_func,
     matches_tag,
     merge,
     psyre_comb,
@@ -418,7 +421,7 @@ class PayloadTest(absltest.TestCase):
       def emit(self, record: logging.LogRecord) -> None:
         records.append(record)
 
-    @psyre_comb(pure=True, static_argnames='aux')
+    @psyre_comb(static_argnames='aux')
     def pass_duck(x, aux=None):
       del aux
       return x
@@ -492,7 +495,7 @@ class PayloadTest(absltest.TestCase):
     s = Stream([(10, 20, 30)])
     with self.assertRaisesRegex(TypeError, 'not iterable'):
       iter(s)
-    with self.assertRaisesRegex(TypeError, 'immutable'):
+    with self.assertRaisesRegex(RuntimeError, 'Stage 1'):
       s[0] = 99
     with self.assertRaisesRegex(TypeError, 'NumPy array'):
       s.__array__()
@@ -533,24 +536,153 @@ class PayloadTest(absltest.TestCase):
         [_Vec(7, 8)],
     )
 
+  def test_stream_setitem_mutable_pytrees_and_dataflow_schedule(self):
+    # Read-modify-write on a shared mutable list across cycles (`mem[i] += 1`).
+    mem_backing = [0, 0, 0]
+
+    def rmw_list_prog():
+      mem = Stream.constant(mem_backing)
+      idx = Stream([0, 0, 1, 0])
+      prev = mem[idx]
+      mem[idx] = prev + 1
+      return prev, mem[0], mem[1]
+
+    g_rmw = build_graph(rmw_list_prog, optimize=True)
+    set_nodes = [n for n in g_rmw.nodes if n.op == '__setitem__']
+    self.assertLen(set_nodes, 1)
+    self.assertTrue(set_nodes[0].is_stateful)
+    prev_t, m0_t, m1_t = Scheduler.run_graph(g_rmw, horizon=4)
+    self.assertEqual(prev_t, [0, 1, 0, 2])
+    self.assertEqual(m0_t, [0, 1, 2, 2])
+    self.assertEqual(m1_t, [0, 0, 0, 1])
+    self.assertEqual(mem_backing, [3, 1, 0])
+
+    # Dynamic slices, dicts, OrderedDicts, bytearrays, chained indexing,
+    # custom registered mutable PyTrees, and conditional updates in `match`.
+    @dataclasses.dataclass
+    class _MutableTable:
+      cells: list[int]
+
+      def __getitem__(self, idx: int) -> int:
+        return self.cells[idx]
+
+      def __setitem__(self, idx: int, val: int) -> None:
+        self.cells[idx] = val
+
+    register_pytree_node(
+        _MutableTable,
+        lambda tbl: (tbl.cells, None),
+        lambda _, ch: _MutableTable(list(ch)),
+    )
+    self.addCleanup(unregister_pytree_node, _MutableTable)
+    self.assertFalse(
+        same_const_value(_MutableTable([0, 0]), _MutableTable([0, 0]))
+    )
+
+    arr_raw = [0, 0, 0, 0]
+    dict_raw = {'a': 0, 'b': 0}
+
+    def containers_prog():
+      arr = Stream.constant(arr_raw)
+      d = Stream.constant(dict_raw)
+      od = Stream.constant(collections.OrderedDict([('k', 0)]))
+      ba = Stream.constant(bytearray(2))
+      grid = Stream.constant([[0, 0], [0, 0]])
+      tbl = Stream.constant(_MutableTable([0, 0]))
+      wr = Stream([True, False, True, False])
+      val = Stream([10, 20, 30, 40])
+      lo = Stream([0, 1, 2, 2])
+      arr[lo : lo + 2] = Stream.constant([5, 6])
+      with match(wr):
+        with case(True):
+          d['a'] = val
+        with case(False):
+          d['b'] = 99
+      od['k'] = val
+      ba[0] = Stream([65, 66, 67, 68])
+      grid[Stream([0, 1, 1, 0])][Stream([1, 0, 1, 1])] = val
+      tbl[Stream([0, 1, 0, 1])] = val
+      return (
+          arr[0],
+          arr[3],
+          d['a'],
+          d['b'],
+          od['k'],
+          ba[0],
+          grid[0][1],
+          grid[1][1],
+          tbl[0],
+          tbl[1],
+      )
+
+    a0, a3, da, db, odk, ba0, g01, g11, t0, t1 = Scheduler.run(
+        containers_prog, horizon=4
+    )
+    self.assertEqual(a0, [0, 5, 5, 5])
+    self.assertEqual(a3, [0, 0, 0, 6])
+    self.assertEqual(arr_raw, [5, 5, 5, 6])
+    self.assertEqual(da, [0, 10, 10, 20])
+    self.assertEqual(db, [0, 0, 99, 99])
+    self.assertEqual(dict_raw, {'a': 20, 'b': 99})
+    self.assertEqual(odk, [10, 20, 30, 40])
+    self.assertEqual(ba0, [65, 66, 67, 68])
+    self.assertEqual(g01, [10, 10, 10, 40])
+    self.assertEqual(g11, [0, 0, 30, 30])
+    self.assertEqual(t0, [10, 10, 30, 30])
+    self.assertEqual(t1, [0, 20, 20, 40])
+
+    # Cyclic `fby` + `__setitem__` runs cleanly with cycle barrier.
+    def fby_prog():
+      buf = Stream.constant([0, 0, 0])
+      idx = fby(0, lambda: (idx + 1) % 3)
+      buf[idx] = idx * 10 + 1
+      return buf[0], buf[1], buf[2]
+
+    self.assertEqual(
+        Scheduler.run(fby_prog, horizon=4),
+        ([0, 1, 1, 1], [0, 0, 11, 11], [0, 0, 0, 21]),
+    )
+
+    # Immutable payloads raise `TypeError` in Stage 2; sentinels rejected early.
+    def bad_tuple_prog():
+      tup = Stream.constant((1, 2))
+      tup[0] = 9
+      return tup
+
+    def bad_proxy_prog():
+      mp = Stream.constant(types.MappingProxyType({'k': 1}))
+      mp['k'] = 2
+      return mp
+
+    for bad_prog in (bad_tuple_prog, bad_proxy_prog):
+      with self.assertRaises(ExceptionGroup) as eg:
+        Scheduler.run(bad_prog, horizon=1)
+      self.assertIsInstance(eg.exception.exceptions[0], TypeError)
+    with self.assertRaises(TypeError):
+      build_graph(lambda: Stream.constant([0]).__setitem__(0, Absent))
+    with self.assertRaises(TypeError):
+      build_graph(lambda: Stream.constant([0]).__setitem__(Bottom, 1))
+
   def test_psyre_comb_purity_cse_nout_and_pytrees(self):
     calls = 0
 
-    @psyre_comb
-    def impure_tick(x):
+    @psyre_sequ
+    def stateful_tick(x):
       nonlocal calls
-      calls += 1
-      return x + calls
+      while True:
+        calls += 1
+        x = yield x + calls
 
-    @psyre_comb(pure=True)
+    @psyre_comb
     def pure_scale(x, factor=2):
       return x * factor
 
-    self.assertFalse(is_pure_step_func(impure_tick._psyre_step_func))  # pylint: disable=protected-access
+    self.assertFalse(is_pure_step_func(stateful_tick._psyre_step_func))  # pylint: disable=protected-access
+    self.assertTrue(is_stateful_step_func(stateful_tick._psyre_step_func))  # pylint: disable=protected-access
     self.assertTrue(is_pure_step_func(pure_scale._psyre_step_func))  # pylint: disable=protected-access
 
     g_imp = build_graph(
-        lambda: (impure_tick(Stream([1, 2])), impure_tick(Stream([1, 2]))),
+        lambda: (stateful_tick(Stream([1, 2])), stateful_tick(Stream([1, 2]))),
         optimize=True,
     )
     self.assertIsNot(g_imp.output[0], g_imp.output[1])
@@ -558,12 +690,14 @@ class PayloadTest(absltest.TestCase):
     def raw(a):
       return a + 1
 
-    sf1, sf2 = make_comb_step_func(raw, pure=True), make_comb_step_func(
-        raw, pure=True
-    )
+    sf_seq = make_sequ_step_func(raw)
+    self.assertTrue(is_stateful_step_func(sf_seq))
+    self.assertFalse(is_pure_step_func(sf_seq))
+
+    sf1, sf2 = make_comb_step_func(raw), make_comb_step_func(raw)
     self.assertIn('inst_func', sf1.__code__.co_freevars)
     self.assertTrue(same_step_func(sf1, sf2))
-    sf_tag = make_comb_step_func(raw, pure=True)
+    sf_tag = make_comb_step_func(raw)
     setattr(sf_tag, '_psyre_jax_backend', True)
     self.assertFalse(same_step_func(sf1, sf_tag))
 
@@ -581,14 +715,14 @@ class PayloadTest(absltest.TestCase):
     s1, s2 = _Scale(2), _Scale(3)
     self.assertTrue(
         same_step_func(
-            make_comb_step_func(s1.apply, pure=True),
-            make_comb_step_func(s1.apply, pure=True),
+            make_comb_step_func(s1.apply),
+            make_comb_step_func(s1.apply),
         )
     )
     self.assertFalse(
         same_step_func(
-            make_comb_step_func(s1.apply, pure=True),
-            make_comb_step_func(s2.apply, pure=True),
+            make_comb_step_func(s1.apply),
+            make_comb_step_func(s2.apply),
         )
     )
 
@@ -599,7 +733,7 @@ class PayloadTest(absltest.TestCase):
     self.assertNotIn(CALL_PLAN_KWARG, g_flat.nodes[0].kwargs)
 
     # Multi-output `nout` + DCE of unused projection.
-    @psyre_comb(pure=True, nout=2)
+    @psyre_comb(nout=2)
     def split_pair(x):
       return (x + 1, x * 10)
 
@@ -634,7 +768,7 @@ class PayloadTest(absltest.TestCase):
     )
     self.assertEqual(flatten_calls, 2)
 
-    @psyre_comb(pure=True)
+    @psyre_comb
     def combine_tree(tup, pair, box, mapping, *, weight=1, sl=None):
       return (
           tup[0] + tup[1][0],
@@ -672,7 +806,6 @@ class PayloadTest(absltest.TestCase):
 
     # `static_argnums`, `static_argnames`, `static_literals`, and `prepare`.
     @psyre_comb(
-        pure=True,
         static_argnums=1,
         static_argnames='post',
         static_literals=True,
@@ -969,13 +1102,13 @@ class JaxInteropTest(absltest.TestCase):
     jit_calls = 0
     kernel = jax.jit(lambda x: x * 2.0 + 1.0)
 
-    @psyre_comb(pure=True)
+    @psyre_comb
     def counted_kernel(x):
       nonlocal jit_calls
       jit_calls += 1
       return kernel(x)
 
-    lifted_topk = psyre_comb(pure=True, nout=2, static_argnums=1)(lax.top_k)
+    lifted_topk = psyre_comb(nout=2, static_argnums=1)(lax.top_k)
 
     def prog():
       c = Stream([True, False, True])
@@ -1002,6 +1135,15 @@ class JaxInteropTest(absltest.TestCase):
     np.testing.assert_allclose(k_t[0], [3.0, 5.0])
     np.testing.assert_allclose(vals_t[0], [2.0])
     np.testing.assert_array_equal(idxs_t[0], [1])
+    # Immutable JAX arrays reject `Stream.__setitem__` with `TypeError`.
+    def bad_jax_setitem():
+      arr = Stream.constant(jnp.zeros(2))
+      arr[0] = 1.0
+      return arr
+
+    with self.assertRaises(ExceptionGroup) as eg:
+      Scheduler.run(bad_jax_setitem, horizon=1)
+    self.assertIsInstance(eg.exception.exceptions[0], TypeError)
 
     bf = Scheduler.run(
         lambda: Stream([jnp.array([1.0, 2.0], jnp.bfloat16)]).sum(
@@ -1298,6 +1440,7 @@ class JaxInteropTest(absltest.TestCase):
       return m.out
 
     build_graph(prog, semantics=Semantics.SYNC)
+
 
 if __name__ == '__main__':
   absltest.main()

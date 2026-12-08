@@ -27,12 +27,12 @@ except ImportError:  # pragma: no cover
 
 if jax is not None:
   from psyre import jax as pjax
-  from psyre import numpy as pnp
+  from psyre import numpy as srnp
   from psyre.jax import lax as plax
 else:  # pragma: no cover
   pjax = None
   plax = None
-  pnp = None
+  srnp = None
 
 from psyre.analysis import check_causality
 from psyre.automaton import automaton, state, until
@@ -179,7 +179,7 @@ class PsyreJaxJitTest(absltest.TestCase):
   def test_fuse_jit_islands_preserves_convexity_across_host_node(self):
     # Diamond: `a -> host_mul -> c` AND `a -> c`.
     # Fusing `{a, c}` would create a cycle `island -> host_mul -> island`!
-    @psyre_comb(pure=False)
+    @psyre_comb
     def host_bridge(arr):
       return jnp.asarray(np.asarray(arr) + 10.0)
 
@@ -210,7 +210,7 @@ class PsyreJaxJitTest(absltest.TestCase):
       x_dyn = x + 0.0
       # Separate pure NumPy host chain (must NOT be fused into a JAX island).
       hn = Stream([np.array([1.0, 2.0])])
-      host_out = pnp.cos(pnp.sin(hn))
+      host_out = srnp.cos(srnp.sin(hn))
       # Separate scalar `ifthenelse` stays unfused outside islands.
       tag_mux = ifthenelse(flag, Stream('a'), Stream('b'))
       # Double negation triggers `replace_stream` alias + DCE on `match` cond.

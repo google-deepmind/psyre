@@ -105,7 +105,7 @@ class JaxTransformsTest(absltest.TestCase):
       srjax.unpack_stream(Stream([(1, 2)]), 0)
 
   def test_pointwise_vmap_pytrees_collectives_static_streams_and_cse(self):
-    @psyre_comb(pure=True)
+    @psyre_comb
     def affine(x, w, b):
       return jnp.dot(x, w) + b
 
@@ -209,13 +209,14 @@ class JaxTransformsTest(absltest.TestCase):
         Scheduler.run_graph(eq.graph, horizon=2)[1], [9.0, 12.0]
     )
 
-    # Impure lifted op stays impure under `vmap` (no unsound CSE merge).
+    # Impure lifted op stays impure/stateful under `vmap` (no unsound CSE).
     v_imp = srjax.vmap(srjax.lift(lambda z: z + 1.0, pure=False))
     a_val = jnp.array([1.0, 2.0])
     g_imp = build_graph(
         lambda: (v_imp(Stream([a_val])), v_imp(Stream([a_val]))), optimize=True
     )
     self.assertLen(g_imp.nodes, 2)
+    self.assertTrue(all(n.is_stateful for n in g_imp.nodes))
 
   def test_batch_streams_heterogeneous_per_lane_automata(self):
     def lane_fsm(x):

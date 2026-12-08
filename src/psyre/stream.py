@@ -56,7 +56,10 @@ from psyre.common import (
     is_thunk,
     logger,
     make_comb_step_func,
+    make_sequ_step_func,
     psyre_comb,
+    psyre_sequ,
+    reject_sentinel,
     reset_stack,
     validate_non_negative_int,
     when,
@@ -135,7 +138,7 @@ def _make_stream_binop(
     *,
     reflected: bool = False,
 ) -> Callable[[Any, Any], Any]:
-  """Builds a `@psyre_comb(pure=True)` binary dunder wrapping `op_fn`."""
+  """Builds a `@psyre_comb` binary dunder wrapping `op_fn`."""
 
   def method(self, other):
     return op_fn(other, self) if reflected else op_fn(self, other)
@@ -143,29 +146,43 @@ def _make_stream_binop(
   method.__name__ = name
   method.__qualname__ = f'Stream.{name}'
   return psyre_comb(
-      method, pure=True, prepare=wrap_const_literals, static_literals=False
+      method, prepare=wrap_const_literals, static_literals=False
   )
 
 
 def _make_stream_unaryop(
     name: str, op_fn: Callable[[Any], Any]
 ) -> Callable[[Any], Any]:
-  """Builds a `@psyre_comb(pure=True)` unary dunder wrapping `op_fn`."""
+  """Builds a `@psyre_comb` unary dunder wrapping `op_fn`."""
 
   def method(self):
     return op_fn(self)
 
   method.__name__ = name
   method.__qualname__ = f'Stream.{name}'
-  return psyre_comb(method, pure=True)
+  return psyre_comb(method)
+
+
+@psyre_sequ(static_literals=True)
+def _stream_setitem(target: Any, key: Any, value: Any):
+  """Mutates `target[key] = value` in place at each active stream tick."""
+  while True:
+    if value is Absent or value is Bottom:
+      reject_sentinel(value, label='Stream.__setitem__ value')
+    target[key] = value
+    target, key, value = yield target
+
+
+_stream_setitem._psyre_step_func.__name__ = '__setitem__'  # pylint: disable=protected-access
+setattr(_stream_setitem._psyre_step_func, '_psyre_side_effect', True)  # pylint: disable=protected-access
 
 
 class Stream:
   """Single-assignment stream channel with pointwise operators.
 
   Note: Psyre stores references to stream values without defensively copying
-  them or enforcing runtime immutability. The behavior of mutating values
-  carried on streams in place is unspecified.
+  them. Mutable PyTree payloads may be updated via `__setitem__`
+  (`@psyre_sequ`), with ordering determined by the dataflow schedule.
 
   Static streams (`static == True`) represent infinite, eventually periodic
   sequences of present values (`prefix + period*ω`) with no `Absent` or
@@ -693,12 +710,24 @@ class Stream:
     )
 
   def __setitem__(self, key: Any, value: Any) -> None:
-    del key, value
-    raise TypeError(
-        'Stream payloads are immutable; item assignment is not supported.'
-    )
+    """Mutates `self[key] = value` in place at each active tick via `@psyre_sequ`.
 
-  @psyre_comb(pure=True, static_literals=True)
+    Supports all Psyre mutable PyTree payloads (`list`, `dict`, `OrderedDict`,
+    `bytearray`, writable `np.ndarray`, and custom mutable PyTrees implementing
+    `__setitem__`), including dynamic `Stream`/thunk keys, slices, and values.
+    Semantics are determined by the dataflow schedule (synchronized at cycle
+    boundaries under `Semantics.SYNC`) and are undefined when multiple
+    `__setitem__` nodes race within a single clock cycle.
+
+    Args:
+      key: Index, key, slice, or `Stream`/PyTree of indices for assignment.
+      value: Replacement value, `Stream`, thunk, or PyTree of values.
+    """
+    reject_sentinel(key, label='Stream.__setitem__ key')
+    reject_sentinel(value, label='Stream.__setitem__ value')
+    _stream_setitem(self, key, value)
+
+  @psyre_comb(static_literals=True)
   def __getitem__(self, key: Any) -> Any:
     """Returns a pointwise element/slice/key projection of each stream tick."""
     return self[key]
@@ -713,7 +742,7 @@ class Stream:
   def __array_ufunc__(
       self, ufunc: Any, method: str, *inputs: Any, **kwargs: Any
   ) -> Any:
-    """Auto-lifts NumPy ufunc calls (NEP-13) to `@psyre_comb(pure=True)`."""
+    """Auto-lifts NumPy ufunc calls (NEP-13) to `@psyre_comb`."""
     reject_numpy_inplace_ufunc(ufunc, method, kwargs)
     if method not in NUMPY_UFUNC_METHODS:
       return NotImplemented
@@ -727,7 +756,7 @@ class Stream:
     target = ufunc if method == '__call__' else getattr(ufunc, method)
     op_name = uname if method == '__call__' else f'{uname}.{method}'
     return _lift_numpy_op(
-        make_comb_step_func(target, name=op_name, pure=True),
+        make_comb_step_func(target, name=op_name),
         inputs,
         kwargs,
         nout=ufunc_nout(ufunc, method),
@@ -740,7 +769,7 @@ class Stream:
       args: tuple[Any, ...],
       kwargs: dict[str, Any],
   ) -> Any:
-    """Auto-lifts NumPy array functions (NEP-18) to `@psyre_comb` nodes."""
+    """Auto-lifts NumPy array functions (NEP-18) to pure comb or impure sequ."""
     reject_numpy_mutating_func(func, kwargs)
     if any(
         issubclass(t, LazyThunk)
@@ -749,11 +778,12 @@ class Stream:
     ):
       return NotImplemented
     fname = getattr(func, '__name__', 'numpy_func')
-    return _lift_numpy_op(
-        make_comb_step_func(func, name=fname, pure=is_pure_numpy_func(func)),
-        args,
-        kwargs,
+    step_func = (
+        make_comb_step_func(func, name=fname)
+        if is_pure_numpy_func(func)
+        else make_sequ_step_func(func, name=fname)
     )
+    return _lift_numpy_op(step_func, args, kwargs)
 
   __add__ = _make_stream_binop('__add__', operator.add)
   __radd__ = _make_stream_binop('__radd__', operator.add, reflected=True)
@@ -801,23 +831,23 @@ class Stream:
   __neg__ = _make_stream_unaryop('__neg__', operator.neg)
   __abs__ = _make_stream_unaryop('__abs__', operator.abs)
 
-  @psyre_comb(pure=True)
+  @psyre_comb
   def __invert__(self):
     # Python's `~bool` returns a signed int (`~True == -2`, `~False == -1`),
     # so map unary `~` on booleans to logical negation `not`.
     return (not self) if isinstance(self, bool) else ~self
 
-  @psyre_comb(pure=True)
+  @psyre_comb
   def max(self, stream, *rest):
     """Returns the pointwise scalar maximum across two or more inputs."""
     return max(self, stream, *rest)
 
-  @psyre_comb(pure=True)
+  @psyre_comb
   def min(self, stream, *rest):
     """Returns the pointwise scalar minimum across two or more inputs."""
     return min(self, stream, *rest)
 
-  @psyre_comb(pure=True)
+  @psyre_comb
   def sum(self, *rest):
     """Returns the pointwise sum across inputs without a `0` seed."""
     return functools.reduce(operator.add, rest, self)

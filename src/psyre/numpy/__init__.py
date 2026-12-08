@@ -20,11 +20,11 @@ adding a hard `numpy` dependency to core `psyre`.
 Example::
 
   from psyre import Scheduler, Stream
-  from psyre import numpy as pnp
+  from psyre import numpy as srnp
 
   def prog():
-    x = Stream([pnp.array([1.0, 2.0]), pnp.array([3.0, 4.0])])
-    return pnp.sin(x) + pnp.sum(x, axis=-1, keepdims=True)
+    x = Stream([srnp.array([1.0, 2.0]), srnp.array([3.0, 4.0])])
+    return srnp.sin(x) + srnp.sum(x, axis=-1, keepdims=True)
 
   traces = Scheduler.run(prog, horizon=2)
 """

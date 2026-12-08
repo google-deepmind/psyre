@@ -15,10 +15,11 @@ purity separation for CSE.
 ## Design & Key Invariants
 
 - **Purity separation**: `axpy`, `exp`, `sumprod`, `tanh`, `top2_softmax`, and
-  `grad_top2_softmax` are decorated with `@psyre_comb(pure=True)` so
+  `grad_top2_softmax` are decorated with `@psyre_comb` (always pure) so
   [`optimize_graph`](optimization.md) can fold and CSE identical invocations.
-  `random_stream` is intentionally left impure (`@psyre_comb`, `pure=False`) so
-  CSE never merges independent random streams.
+  `random_stream` is decorated with `@psyre_sequ` (stateful generator) so CSE
+  never merges independent random streams and inactive subclock ticks do not
+  draw samples.
 - **Scalar-return tagging**: Strictly scalar-returning wrappers (`exp`,
   `random_stream`, `tanh`) are marked with `mark_builtin_scalar_op`
   (`_psyre_returns_scalar = True`), allowing [`Graph.is_bool_stream`](graph.md)
@@ -36,7 +37,7 @@ All functions below are re-exported from top-level `psyre`.
 ### `exp`
 
 ```python
-@psyre_comb(pure=True)
+@psyre_comb
 def exp(v)
 ```
 
@@ -46,7 +47,7 @@ tick. Eligible for pure combinational CSE.
 ### `tanh`
 
 ```python
-@psyre_comb(pure=True)
+@psyre_comb
 def tanh(v)
 ```
 
@@ -56,17 +57,17 @@ active tick. Eligible for pure combinational CSE.
 ### `random_stream`
 
 ```python
-@psyre_comb
+@psyre_sequ
 def random_stream()
 ```
 
-Zero-input impure stream generator emitting `random.random()` in `[0.0, 1.0)` on
-each active tick. Also exposed via `Stream.random()`. Never CSE-eliminated.
+Zero-input stateful stream generator emitting `random.random()` in `[0.0, 1.0)`
+on each active tick. Also exposed via `Stream.random()`. Never CSE-eliminated.
 
 ### `top2_softmax`
 
 ```python
-@psyre_comb(pure=True)
+@psyre_comb
 def top2_softmax(scores: Sequence[float]) -> tuple[float, ...]
 ```
 
@@ -78,7 +79,7 @@ earlier indices) and zeroes all others. Raises `ValueError` if `len(scores) < 2`
 ### `grad_top2_softmax`
 
 ```python
-@psyre_comb(pure=True)
+@psyre_comb
 def grad_top2_softmax(
     gates: Sequence[float], dg: Sequence[float]
 ) -> tuple[float, ...]
@@ -90,7 +91,7 @@ Raises `ValueError` when `len(gates) != len(dg)`.
 ### `sumprod`
 
 ```python
-@psyre_comb(pure=True)
+@psyre_comb
 def sumprod(p: Sequence[float], q: Sequence[float]) -> float
 ```
 
@@ -101,7 +102,7 @@ sequences (or tuples of scalar `Stream`s via `CombCallPlan`). Raises
 ### `axpy`
 
 ```python
-@psyre_comb(pure=True)
+@psyre_comb
 def axpy(alpha: Any, x: Any, y: Any = None) -> Any
 ```
 

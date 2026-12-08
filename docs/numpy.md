@@ -12,11 +12,11 @@ stream stacking/batching, and eager per-tick pointwise `vmap`.
 
 ```python
 from psyre import Scheduler, Stream
-from psyre import numpy as pnp
+from psyre import numpy as srnp
 
 def prog():
-  x = Stream([pnp.array([1.0, 2.0]), pnp.array([3.0, 4.0])])
-  return pnp.sin(x) + pnp.sum(x, axis=-1, keepdims=True)
+  x = Stream([srnp.array([1.0, 2.0]), srnp.array([3.0, 4.0])])
+  return srnp.sin(x) + srnp.sum(x, axis=-1, keepdims=True)
 
 traces = Scheduler.run(prog, horizon=2)
 ```
@@ -37,19 +37,19 @@ in [`psyre.payload`](payload.md).
   - `np.ufunc` attributes wrap in `LiftedUfunc`;
   - non-type callables wrap via `lift(attr)`;
   - submodules wrap recursively in `LiftedNamespace`;
-  - classes, dtypes, and constants (e.g. `pnp.float32`, `pnp.pi`, `pnp.newaxis`)
+  - classes, dtypes, and constants (e.g. `srnp.float32`, `srnp.pi`, `srnp.newaxis`)
     pass through verbatim.
 - **Zero-stream eager execution**: When `partition_comb_args(...,
   static_literals=True)` finds no dynamic `Stream` or thunk inputs, pure
   functions execute **eagerly** and return plain NumPy arrays/scalars—keeping
-  constants such as `pnp.zeros((2, 2))` clock-polymorphic across `match` /
+  constants such as `srnp.zeros((2, 2))` clock-polymorphic across `match` /
   `automaton` arms.
 - **Impure `numpy.random` samplers**: Bound methods of `np.random.Generator` /
   `np.random.RandomState` and `numpy.random.*` sampling functions (excluding
   setup helpers `default_rng`, `seed`, `get_state`, `set_state`,
   `get_bit_generator`, `set_bit_generator`, `spawn`) called during Stage 1 with
-  zero dynamic inputs emit a 0-input impure (`pure=False`) stream node yielding
-  a fresh draw on every tick.
+  zero dynamic inputs emit a 0-input stateful (`make_sequ_step_func`) stream
+  node yielding a fresh draw on every tick.
 
 ### Purity Defaults, Mutation Guards & Coercion Rejection
 
@@ -62,9 +62,9 @@ in [`psyre.payload`](payload.md).
   (suggesting `permutation()`), `MUTATING_NUMPY_FUNCS` (`copyto`,
   `fill_diagonal`, `place`, `put`, `put_along_axis`, `putmask`), and non-null
   `out=` (`TypeError`), while stripping validated null `out=None` / `out=(None, ...)`.
-- **Stream coercion rejection**: `pnp.array`, `pnp.asarray`, `pnp.asanyarray`,
-  `pnp.asarray_chkfinite`, `pnp.ascontiguousarray`, `pnp.asfortranarray`, and
-  `pnp.asmatrix` (matched by object identity) run eagerly on non-streams and
+- **Stream coercion rejection**: `srnp.array`, `srnp.asarray`, `srnp.asanyarray`,
+  `srnp.asarray_chkfinite`, `srnp.ascontiguousarray`, `srnp.asfortranarray`, and
+  `srnp.asmatrix` (matched by object identity) run eagerly on non-streams and
   raise `TypeError` when given dynamic `Stream`s, directing users to
   `stack_streams(...)`.
 
@@ -77,7 +77,7 @@ in [`psyre.payload`](payload.md).
   `emit_comb_node` on nested containers, `lambda:` thunks, or non-NEP-18
   functions). Because [`common.same_step_func`](common.md#node-decorators--cache-free-structural-cse-same_step_func)
   matches step functions structurally by underlying callable (including bound C
-  methods such as `np.add.reduce`), `pnp.sin(x)` and `np.sin(x)` deduplicate
+  methods such as `np.add.reduce`), `srnp.sin(x)` and `np.sin(x)` deduplicate
   under `optimize_graph` CSE.
 - **Automatic multi-output unpacking**: Multi-output ufuncs (`divmod`, `modf`,
   `frexp`, including `.outer`) and `numpy.linalg` routines (`eig`, `eigh`,

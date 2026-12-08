@@ -98,12 +98,12 @@ enforcing first-order streams and preventing double-thunk escape bugs.
   low-level coroutine or async-generator primitive. Explicit `stateful=True` is
   used for factories like `fby`/`pre` that return an async generator without
   being `async def` generator functions themselves.
-- `@psyre_comb(..., pure=False, nout=None, static_argnums=(), static_argnames=(), static_literals=True)`:
-  lifts a stateless Python function into a Stage-1 node. Defaults to
-  `pure=False` (safe for impure functions like `random_stream`); pure operators
-  opt into CSE with `pure=True`. Arities 0, 1, and 2 on flat inputs take an
-  unrolled inline fast path using `StreamPort.try_pull_ready()`; nested PyTrees
-  or static arguments compile into a [`CombCallPlan`](payload.md#pytree-registry--combcallplan).
+- `@psyre_comb(..., nout=None, static_argnums=(), static_argnames=(), static_literals=True)`:
+  lifts a pure stateless Python function into a Stage-1 node (always pure and
+  eligible for clock-preserving CSE; use `@psyre_sequ` for stateful or impure
+  operations). Arities 0, 1, and 2 on flat inputs take an unrolled inline fast
+  path using `StreamPort.try_pull_ready()`; nested PyTrees or static arguments
+  compile into a [`CombCallPlan`](payload.md#pytree-registry--combcallplan).
   Always pulls all inputs before checking `Absent` so port cursors and EOF
   barriers remain aligned under `SYNC`.
 - `@psyre_sequ(...)`: lifts a Python generator function into a resettable
@@ -185,12 +185,14 @@ enforcing first-order streams and preventing double-thunk escape bugs.
   `async def pull_all(*args: StreamPort) -> tuple[Any, ...]`.
 - Decorators *(re-exported from `psyre`)*:
   - `psyre_loop(step_func=None, *, prepare=None, stateful=False)`
-  - `psyre_comb(func=None, *, prepare=None, pure=False, nout=None, static_argnums=(), static_argnames=(), static_literals=True)`
+  - `psyre_comb(func=None, *, prepare=None, nout=None, static_argnums=(), static_argnames=(), static_literals=True)`
   - `psyre_sequ(inst_func=None, *, prepare=None, nout=None, static_argnums=(), static_argnames=(), static_literals=True)`
   - `psyre_node(name: str | None = None)` (also usable bare as `@psyre_node`,
     defaulting the prefix to `fn.__name__`)
-- Step-function helpers & predicates: `make_comb_step_func`, `same_step_func`,
-  `emit_comb_node`, `is_pure_step_func` *(re-exported)*,
+- Step-function helpers & predicates: `make_comb_step_func` (always pure),
+  `make_sequ_step_func` (stateful wrapper for impure callables),
+  `same_step_func`, `emit_comb_node`, `is_pure_step_func` *(re-exported)*,
+  `is_sequ_call_step_func`, `is_side_effect_step_func`,
   `is_builtin_scalar_step_func`, `mark_builtin_scalar_op`,
   `is_stateful_step_func`, `is_step_of`, `is_builtin_primitive_step`,
   `make_primitive`, `emit_when`.

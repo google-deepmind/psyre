@@ -27,9 +27,9 @@ except ImportError:  # pragma: no cover
   np = None
 
 if np is not None:
-  from psyre import numpy as pnp
+  from psyre import numpy as srnp
 else:  # pragma: no cover
-  pnp = None
+  srnp = None
 
 from psyre.automaton import automaton, state, until
 from psyre.builder import build_graph
@@ -82,32 +82,32 @@ class PsyreNumpyTest(absltest.TestCase):
     self.assertEqual(res.returncode, 0, msg=res.stderr)
 
   def test_namespace_constants_dtypes_and_dir(self):
-    self.assertAlmostEqual(pnp.pi, np.pi)
-    self.assertIs(pnp.float32, np.float32)
-    self.assertIs(pnp.newaxis, np.newaxis)
-    self.assertIs(pnp.ndarray, np.ndarray)
-    names = dir(pnp)
+    self.assertAlmostEqual(srnp.pi, np.pi)
+    self.assertIs(srnp.float32, np.float32)
+    self.assertIs(srnp.newaxis, np.newaxis)
+    self.assertIs(srnp.ndarray, np.ndarray)
+    names = dir(srnp)
     for expected in ('lift', 'linalg', 'fft', 'random', 'sin', 'vmap'):
       self.assertIn(expected, names)
     with self.assertRaises(AttributeError):
-      _ = pnp.definitely_nonexistent_attr_xyz
-    self.assertIn('LiftedNamespace', repr(pnp.linalg))
-    self.assertIn('LiftedUfunc', repr(pnp.sin))
+      _ = srnp.definitely_nonexistent_attr_xyz
+    self.assertIn('LiftedNamespace', repr(srnp.linalg))
+    self.assertIn('LiftedUfunc', repr(srnp.sin))
 
   def test_ufunc_call_and_methods(self):
     def prog():
       a = Stream([np.array([1.0, 2.0]), np.array([3.0, 4.0])])
       b = Stream([np.array([10.0, 20.0]), np.array([30.0, 40.0])])
       return {
-          'sin': pnp.sin(a),
-          'add': pnp.add(a, b),
-          'add_same': pnp.add(a, a),
-          'red': pnp.add.reduce(a),
-          'acc': pnp.add.accumulate(a),
-          'outer': pnp.multiply.outer(a, b),
-          'redat': pnp.add.reduceat(b, [0, 1]),
-          'div_q': pnp.divmod(b, a)[0],
-          'div_r': pnp.divmod(b, a)[1],
+          'sin': srnp.sin(a),
+          'add': srnp.add(a, b),
+          'add_same': srnp.add(a, a),
+          'red': srnp.add.reduce(a),
+          'acc': srnp.add.accumulate(a),
+          'outer': srnp.multiply.outer(a, b),
+          'redat': srnp.add.reduceat(b, [0, 1]),
+          'div_q': srnp.divmod(b, a)[0],
+          'div_r': srnp.divmod(b, a)[1],
       }
 
     traces = Scheduler.run(prog, horizon=2)
@@ -131,10 +131,10 @@ class PsyreNumpyTest(absltest.TestCase):
       b = Stream([np.array([10.0, 20.0]), np.array([30.0, 40.0])])
       cond = Stream([np.array([True, False]), np.array([False, True])])
       return {
-          'null_out': pnp.add(a, b, out=None),
-          'where_s': pnp.where(cond, a, b),
-          'masked': pnp.add(a, b, where=cond),
-          'zeros_like': pnp.zeros_like(a),
+          'null_out': srnp.add(a, b, out=None),
+          'where_s': srnp.where(cond, a, b),
+          'masked': srnp.add(a, b, where=cond),
+          'zeros_like': srnp.zeros_like(a),
       }
 
     traces = Scheduler.run(prog, horizon=2)
@@ -150,19 +150,19 @@ class PsyreNumpyTest(absltest.TestCase):
 
     def bad_at():
       x = Stream([np.array([1.0, 2.0])])
-      return pnp.add.at(x, 0, 1.0)
+      return srnp.add.at(x, 0, 1.0)
 
     def bad_out_ufunc():
       x = Stream([np.array([1.0, 2.0])])
-      return pnp.sin(x, out=buf)
+      return srnp.sin(x, out=buf)
 
     def bad_out_tuple():
       x = Stream([np.array([1.0, 2.0])])
-      return pnp.divmod(x, 1.0, out=(buf, None))
+      return srnp.divmod(x, 1.0, out=(buf, None))
 
     def bad_out_func():
       x = Stream([np.array([1.0, 2.0])])
-      return pnp.sum(x, out=np.zeros(()))
+      return srnp.sum(x, out=np.zeros(()))
 
     for prog in (bad_at, bad_out_ufunc, bad_out_tuple, bad_out_func):
       with self.assertRaises(TypeError):
@@ -171,29 +171,29 @@ class PsyreNumpyTest(absltest.TestCase):
   def test_mutating_numpy_functions_rejected(self):
     mat = np.array([[1.0, 2.0], [3.0, 4.0]])
     calls = (
-        lambda s: pnp.copyto(s, s),
-        lambda s: pnp.fill_diagonal(s, 0.0),
-        lambda s: pnp.place(s, s > 0, 0.0),
-        lambda s: pnp.put(s, 0, 0.0),
-        lambda s: pnp.put_along_axis(s, np.array([0]), 0.0, axis=0),
-        lambda s: pnp.putmask(s, s > 0, 0.0),
-        pnp.random.shuffle,
+        lambda s: srnp.copyto(s, s),
+        lambda s: srnp.fill_diagonal(s, 0.0),
+        lambda s: srnp.place(s, s > 0, 0.0),
+        lambda s: srnp.put(s, 0, 0.0),
+        lambda s: srnp.put_along_axis(s, np.array([0]), 0.0, axis=0),
+        lambda s: srnp.putmask(s, s > 0, 0.0),
+        srnp.random.shuffle,
     )
     for fn_call in calls:
       with self.assertRaises(TypeError):
         build_graph(lambda fn=fn_call: fn(Stream([mat])))
 
   def test_array_coercion_rejected_on_stream_but_eager_on_literals(self):
-    arr = pnp.array([1.0, 2.0])
+    arr = srnp.array([1.0, 2.0])
     self.assertIsInstance(arr, np.ndarray)
     np.testing.assert_allclose(arr, [1.0, 2.0])
 
     for fn in (
-        pnp.array,
-        pnp.asarray,
-        pnp.asanyarray,
-        pnp.ascontiguousarray,
-        pnp.asfortranarray,
+        srnp.array,
+        srnp.asarray,
+        srnp.asanyarray,
+        srnp.ascontiguousarray,
+        srnp.asfortranarray,
     ):
       with self.assertRaises(TypeError):
         build_graph(lambda f=fn: f(Stream([1.0, 2.0])))
@@ -202,7 +202,7 @@ class PsyreNumpyTest(absltest.TestCase):
     def put(x, out=10):
       return x if out is None else x + out
 
-    lifted_put = pnp.lift(put, pure=True)
+    lifted_put = srnp.lift(put, pure=True)
     self.assertEqual(lifted_put(2, out=5), 7)
     self.assertEqual(lifted_put(2, out=None), 2)
     self.assertEqual(
@@ -214,7 +214,7 @@ class PsyreNumpyTest(absltest.TestCase):
     def array(x):
       return x + 1
 
-    lifted_array = pnp.lift(array, pure=True)
+    lifted_array = srnp.lift(array, pure=True)
     traces = Scheduler.run(
         lambda: {'y': lifted_array(Stream([1, 2]))}, horizon=2
     )
@@ -226,19 +226,19 @@ class PsyreNumpyTest(absltest.TestCase):
     def prog():
       a = Stream([np.array([5.0, 7.0])])
       b = Stream([np.array([2.0, 3.0])])
-      q, r = pnp.divmod(a, b)
-      frac, whole = pnp.modf(Stream([np.array([1.25, -2.5])]))
-      mant, exp = pnp.frexp(Stream([np.array([8.0, 1.0])]))
+      q, r = srnp.divmod(a, b)
+      frac, whole = srnp.modf(Stream([np.array([1.25, -2.5])]))
+      mant, exp = srnp.frexp(Stream([np.array([8.0, 1.0])]))
       m = Stream([mat])
-      sign, logdet = pnp.linalg.slogdet(m)
-      vals, vecs = pnp.linalg.eigh(m)
-      ev, _ = pnp.linalg.eig(m)
-      qm, rm = pnp.linalg.qr(m)
-      qh, qtau = pnp.linalg.qr(m, mode='raw')
-      r_only = pnp.linalg.qr(m, mode='r')
-      u, s, vt = pnp.linalg.svd(m)
-      s_only = pnp.linalg.svd(m, compute_uv=False)
-      sol, res, rank, sv = pnp.linalg.lstsq(
+      sign, logdet = srnp.linalg.slogdet(m)
+      vals, vecs = srnp.linalg.eigh(m)
+      ev, _ = srnp.linalg.eig(m)
+      qm, rm = srnp.linalg.qr(m)
+      qh, qtau = srnp.linalg.qr(m, mode='raw')
+      r_only = srnp.linalg.qr(m, mode='r')
+      u, s, vt = srnp.linalg.svd(m)
+      s_only = srnp.linalg.svd(m, compute_uv=False)
+      sol, res, rank, sv = srnp.linalg.lstsq(
           m, Stream([np.array([1.0, 2.0])]), rcond=None
       )
       return {
@@ -305,9 +305,9 @@ class PsyreNumpyTest(absltest.TestCase):
     # DCE strips unused projection nodes from multi-output ops.
     def keep_one():
       m = Stream([mat])
-      _, unused_rm = pnp.linalg.qr(m)
+      _, unused_rm = srnp.linalg.qr(m)
       del unused_rm
-      u, _, _ = pnp.linalg.svd(m)
+      u, _, _ = srnp.linalg.svd(m)
       return {'u': u}
 
     opt = build_graph(keep_one, optimize=True)
@@ -316,9 +316,9 @@ class PsyreNumpyTest(absltest.TestCase):
 
   def test_zero_stream_eager_constants_and_polymorphism(self):
     # Outside or inside Stage 1, pure calls with no streams return plain values.
-    z = pnp.zeros((2, 2))
+    z = srnp.zeros((2, 2))
     self.assertIsInstance(z, np.ndarray)
-    self.assertAlmostEqual(float(pnp.sin(0.5)), float(np.sin(0.5)))
+    self.assertAlmostEqual(float(srnp.sin(0.5)), float(np.sin(0.5)))
 
     def prog():
       mode = Stream([True, False, True, False])
@@ -329,12 +329,12 @@ class PsyreNumpyTest(absltest.TestCase):
           np.array([7.0, 8.0]),
       ])
       x_dyn = x + 0.0
-      # Inside match arms, `pnp.zeros(2)` / `pnp.ones(2)` are clock-polymorphic.
+      # Inside match arms, `srnp.zeros`/`srnp.ones` are clock-polymorphic.
       with match(mode) as m:
         with case(True):
-          m.y = x_dyn + pnp.ones(2)
+          m.y = x_dyn + srnp.ones(2)
         with case(False):
-          m.y = fby(pnp.zeros(2), x_dyn)
+          m.y = fby(srnp.zeros(2), x_dyn)
       return {'y': m.y}
 
     traces = Scheduler.run(prog, horizon=4)
@@ -347,14 +347,14 @@ class PsyreNumpyTest(absltest.TestCase):
     def prog():
       a = Stream([np.array([1.0, 2.0]), np.array([3.0, 4.0])])
       b = Stream([np.array([5.0, 6.0]), np.array([7.0, 8.0])])
-      cat = pnp.concatenate([a, b])
-      sel = pnp.select(
+      cat = srnp.concatenate([a, b])
+      sel = srnp.select(
           [a > 2.0, b > 5.0],
           [a * 10.0, b * 100.0],
           default=0.0,
       )
-      spec = pnp.fft.rfft(a)
-      lazy_sin = pnp.sin(lambda: a)
+      spec = srnp.fft.rfft(a)
+      lazy_sin = srnp.sin(lambda: a)
       return {'cat': cat, 'sel': sel, 'spec': spec, 'lazy_sin': lazy_sin}
 
     traces = Scheduler.run(prog, horizon=2)
@@ -368,7 +368,7 @@ class PsyreNumpyTest(absltest.TestCase):
   def test_cse_shares_ufunc_and_array_func_identity(self):
     def prog_ufunc():
       x = Stream([np.array([1.0, 2.0]), np.array([3.0, 4.0])])
-      return {'a': pnp.sin(x), 'b': pnp.sin(x), 'c': np.sin(x)}
+      return {'a': srnp.sin(x), 'b': srnp.sin(x), 'c': np.sin(x)}
 
     g_ufunc = build_graph(prog_ufunc, optimize=True)
     self.assertLen(g_ufunc.nodes, 1)
@@ -377,9 +377,9 @@ class PsyreNumpyTest(absltest.TestCase):
 
     def prog_sum():
       m = Stream([np.array([[1.0, 2.0], [3.0, 4.0]])])
-      s0a = pnp.sum(m, axis=0)
-      s0b = pnp.sum(m, axis=0)
-      s1 = pnp.sum(m, axis=1)
+      s0a = srnp.sum(m, axis=0)
+      s0b = srnp.sum(m, axis=0)
+      s1 = srnp.sum(m, axis=1)
       return {'s0a': s0a, 's0b': s0b, 's1': s1}
 
     g_sum = build_graph(prog_sum, optimize=True)
@@ -389,32 +389,34 @@ class PsyreNumpyTest(absltest.TestCase):
   def test_impure_empty_and_random_not_cse_and_tick_per_step(self):
     def prog_empty():
       x = Stream([np.array([1.0, 2.0])])
-      return {'a': pnp.empty_like(x), 'b': pnp.empty_like(x)}
+      return {'a': srnp.empty_like(x), 'b': srnp.empty_like(x)}
 
     g_empty = build_graph(prog_empty, optimize=True)
     self.assertIsNot(g_empty.output['a'], g_empty.output['b'])
+    self.assertTrue(all(n.is_stateful for n in g_empty.nodes))
 
     # `default_rng` returns an eager `Generator`; its samplers lift as impure.
-    rng = pnp.random.default_rng(123)
+    rng = srnp.random.default_rng(123)
     self.assertIsInstance(rng, np.random.Generator)
     g_gen = build_graph(
-        lambda: (pnp.lift(rng.random)(2), pnp.lift(rng.random)(2))
+        lambda: (srnp.lift(rng.random)(2), srnp.lift(rng.random)(2))
     )
     self.assertLen(g_gen.nodes, 2)
     with self.assertRaisesRegex(TypeError, 'In-place NumPy random'):
-      pnp.lift(rng.shuffle)(np.arange(3))
+      srnp.lift(rng.shuffle)(np.arange(3))
     with self.assertRaises(TypeError):
-      build_graph(lambda: pnp.sum(Stream([np.array([1.0])]), bogus_kwarg=1))
+      build_graph(lambda: srnp.sum(Stream([np.array([1.0])]), bogus_kwarg=1))
 
     def prog_rand():
       return {
-          'a': pnp.random.random(4),
-          'b': pnp.random.random(4),
+          'a': srnp.random.random(4),
+          'b': srnp.random.random(4),
       }
 
     g_rand = build_graph(prog_rand, optimize=True)
     self.assertIsNot(g_rand.output['a'], g_rand.output['b'])
     self.assertLen(g_rand.nodes, 2)
+    self.assertTrue(all(n.is_stateful for n in g_rand.nodes))
 
     traces = Scheduler.run(prog_rand, horizon=3)
     self.assertEqual(traces['a'][0].shape, (4,))
@@ -425,7 +427,7 @@ class PsyreNumpyTest(absltest.TestCase):
     def weighted(x, scale, *, op):
       return op(x) * scale, x + scale
 
-    lifted = pnp.lift(
+    lifted = srnp.lift(
         weighted,
         pure=True,
         nout=2,
@@ -452,9 +454,9 @@ class PsyreNumpyTest(absltest.TestCase):
     np.testing.assert_allclose(y2, [12.0, 13.0])
 
     with self.assertRaises(TypeError):
-      pnp.lift(123)  # type: ignore[arg-type]
+      srnp.lift(123)  # type: ignore[arg-type]
     with self.assertRaises(ValueError):
-      pnp.lift(np.sin, nout=0)
+      srnp.lift(np.sin, nout=0)
 
   def test_equations_forward_references(self):
     mat = np.array([[3.0, 1.0], [1.0, 2.0]])
@@ -463,11 +465,11 @@ class PsyreNumpyTest(absltest.TestCase):
     with psyre_equations() as prog:
 
       class block:
-        s = pnp.sin(x)
-        q, r = pnp.divmod(x, 2.0)
-        cat = pnp.concatenate([x, prev_x])
-        nrm = pnp.linalg.norm(x)
-        u, sv, vt = pnp.linalg.svd(m)
+        s = srnp.sin(x)
+        q, r = srnp.divmod(x, 2.0)
+        cat = srnp.concatenate([x, prev_x])
+        nrm = srnp.linalg.norm(x)
+        u, sv, vt = srnp.linalg.svd(m)
         prev_x = fby(np.array([0.0, 0.0]), x)
         x = Stream([np.array([3.0, 4.0]), np.array([5.0, 12.0])])
         m = Stream([mat])
@@ -495,7 +497,7 @@ class PsyreNumpyTest(absltest.TestCase):
       calls.append(x.copy())
       return np.sin(x)
 
-    lifted_sin = pnp.lift(tracked_sin, pure=False)
+    lifted_sin = srnp.lift(tracked_sin, pure=False)
 
     def prog():
       toggle = Stream([False, True, False, True])
@@ -503,7 +505,7 @@ class PsyreNumpyTest(absltest.TestCase):
       x_dyn = x + 0.0
       with automaton(init='idle') as a:
         with state('idle'):
-          a.val = Stream.constant(pnp.zeros(2))
+          a.val = Stream.constant(srnp.zeros(2))
           until(toggle, 'active')
         with state('active'):
           a.val = lifted_sin(x_dyn)
@@ -530,7 +532,7 @@ class PsyreNumpyTest(absltest.TestCase):
           np.array([3.0, 4.0]),
           np.array([5.0, 6.0]),
       ])
-      return {'sub': pnp.sin(when(c, x + 0.0))}
+      return {'sub': srnp.sin(when(c, x + 0.0))}
 
     g = build_graph(sub_prog, semantics=Semantics.SYNC, optimize=True)
     clocks = check_clocks(g)
@@ -542,11 +544,11 @@ class PsyreNumpyTest(absltest.TestCase):
     def prog():
       a = Stream([np.array([1.0, 2.0]), np.array([3.0, 4.0])])
       b = Stream([np.array([5.0, 6.0]), np.array([7.0, 8.0])])
-      st0 = pnp.stack_streams(a, b, axis=0)
-      st1 = pnp.stack_streams(a, b, axis=1)
-      u0, u1 = pnp.unstack_stream(st0, size=2, axis=0)
-      v0, v1 = pnp.unstack_stream(st1, size=2, axis=1)
-      st_lit = pnp.stack_streams(a, [9.0, 10.0], axis=0)
+      st0 = srnp.stack_streams(a, b, axis=0)
+      st1 = srnp.stack_streams(a, b, axis=1)
+      u0, u1 = srnp.unstack_stream(st0, size=2, axis=0)
+      v0, v1 = srnp.unstack_stream(st1, size=2, axis=1)
+      st_lit = srnp.stack_streams(a, [9.0, 10.0], axis=0)
       return {
           'st0': st0,
           'st1': st1,
@@ -571,24 +573,24 @@ class PsyreNumpyTest(absltest.TestCase):
       a = Stream([np.ones(2)])
       b = Stream([np.zeros(2)])
       return {
-          'x': pnp.stack_streams(a, b),
-          'y': pnp.stack_streams(a, b),
+          'x': srnp.stack_streams(a, b),
+          'y': srnp.stack_streams(a, b),
       }
 
     g = build_graph(dup_stack, optimize=True)
     self.assertIs(g.output['x'], g.output['y'])
 
     with self.assertRaises(ValueError):
-      pnp.stack_streams()
+      srnp.stack_streams()
     with self.assertRaises(TypeError):
-      pnp.stack_streams(Stream([1.0]), axis=True)
+      srnp.stack_streams(Stream([1.0]), axis=True)
     with self.assertRaises(ValueError):
-      pnp.unstack_stream(Stream([np.ones(2)]), size=0)
+      srnp.unstack_stream(Stream([np.ones(2)]), size=0)
     with self.assertRaises(TypeError):
-      pnp.unstack_stream(Stream([np.ones(2)]), size=2, axis=False)
+      srnp.unstack_stream(Stream([np.ones(2)]), size=2, axis=False)
     with self.assertRaises(ExceptionGroup) as ctx:
       Scheduler.run(
-          lambda: {'u': pnp.unstack_stream(Stream([np.ones((3, 2))]), 2)[0]},
+          lambda: {'u': srnp.unstack_stream(Stream([np.ones((3, 2))]), 2)[0]},
           horizon=1,
       )
     self.assertIsInstance(ctx.exception.exceptions[0], ValueError)
@@ -609,7 +611,7 @@ class PsyreNumpyTest(absltest.TestCase):
           np.array([1.0, 7.0, 2.0]),
           np.array([1.0, 1.0, 2.0]),
       ])
-      return pnp.batch_streams(lane_fsm, xs, size=3, name='np_lanes')
+      return srnp.batch_streams(lane_fsm, xs, size=3, name='np_lanes')
 
     ts = Scheduler.run(prog, horizon=3, semantics=Semantics.SYNC)
     np.testing.assert_allclose(ts[0], [0.0, 0.0, 0.0])
@@ -617,7 +619,7 @@ class PsyreNumpyTest(absltest.TestCase):
     np.testing.assert_allclose(ts[2], [-1.0, -1.0, 4.0])
 
   def test_vmap_axes_containers_and_errors(self):
-    @psyre_comb(pure=True)
+    @psyre_comb
     def affine(x, scale, bias):
       return x * scale + bias
 
@@ -633,14 +635,14 @@ class PsyreNumpyTest(absltest.TestCase):
           np.array([[2.0, 0.0], [0.0, 2.0], [1.0, 1.0]]),
       ])
       bias = Stream([np.array([10.0, 20.0])])
-      ys = pnp.vmap(affine, in_axes=(0, None, None))(xs, 2.0, bias)
-      ys_t = pnp.vmap(lambda v: v * 10.0, in_axes=1, out_axes=1)(
+      ys = srnp.vmap(affine, in_axes=(0, None, None))(xs, 2.0, bias)
+      ys_t = srnp.vmap(lambda v: v * 10.0, in_axes=1, out_axes=1)(
           Stream([np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])])
       )
-      pair_t, pair_s = pnp.vmap(multi, in_axes=(0, None), nout=2)(
+      pair_t, pair_s = srnp.vmap(multi, in_axes=(0, None), nout=2)(
           xs, np.array([1.0, 2.0])
       )
-      dout = pnp.vmap(dict_out)(xs)
+      dout = srnp.vmap(dict_out)(xs)
       return {
           'ys': ys,
           'ys_t': ys_t,
@@ -666,30 +668,30 @@ class PsyreNumpyTest(absltest.TestCase):
     )
 
     # Zero-stream eager call returns plain array.
-    eager = pnp.vmap(lambda x: x + 1.0)(np.array([10.0, 20.0, 30.0]))
+    eager = srnp.vmap(lambda x: x + 1.0)(np.array([10.0, 20.0, 30.0]))
     np.testing.assert_allclose(eager, [11.0, 21.0, 31.0])
 
     # Validation & runtime errors.
     with self.assertRaises(TypeError):
-      pnp.vmap(123)  # type: ignore[arg-type]
+      srnp.vmap(123)  # type: ignore[arg-type]
     with self.assertRaises(TypeError):
-      pnp.vmap(lambda x: x, out_axes=True)  # type: ignore[arg-type]
+      srnp.vmap(lambda x: x, out_axes=True)  # type: ignore[arg-type]
     with self.assertRaises(ValueError):
-      pnp.vmap(lambda x, y: x + y, in_axes=(0, 0))(
+      srnp.vmap(lambda x, y: x + y, in_axes=(0, 0))(
           np.ones((2, 3)), np.ones((4, 3))
       )
     with self.assertRaises(ValueError):
-      pnp.vmap(lambda x: x, in_axes=None)(np.ones(3))
+      srnp.vmap(lambda x: x, in_axes=None)(np.ones(3))
     with self.assertRaises(ValueError):
-      pnp.vmap(lambda x: x)(np.array(5.0))
+      srnp.vmap(lambda x: x)(np.array(5.0))
     with self.assertRaises(ValueError):
-      pnp.vmap(lambda x: x)(np.zeros((0, 2)))
+      srnp.vmap(lambda x: x)(np.zeros((0, 2)))
     with self.assertRaises(ValueError):
-      pnp.vmap(lambda x, y: x + y, in_axes=(0,))(np.ones(2), np.ones(2))
+      srnp.vmap(lambda x, y: x + y, in_axes=(0,))(np.ones(2), np.ones(2))
     lane_idx = iter((0, 1))
     with self.assertRaisesRegex(ValueError, 'mismatched'):
       build_graph(
-          lambda: pnp.batch_streams(
+          lambda: srnp.batch_streams(
               lambda x: (x,) if next(lane_idx) == 0 else (x, x),
               Stream([np.ones(2)]),
               size=2,
@@ -713,6 +715,19 @@ class PsyreNumpyTest(absltest.TestCase):
     with self.assertRaises(ExceptionGroup) as ctx:
       Scheduler.run(bad_prog, horizon=1)
     self.assertIsInstance(ctx.exception.exceptions[0], ValueError)
+
+  def test_ndarray_stream_setitem(self):
+    def prog():
+      arr = Stream.constant(np.zeros((2, 2), dtype=np.float32))
+      r = Stream([0, 1, 1])
+      c = Stream([1, 0, 1])
+      arr[r, c] = Stream([5.0, 7.0, 9.0])
+      return arr[0, 1], arr[1, 0], arr[1, 1]
+
+    v01, v10, v11 = Scheduler.run(prog, horizon=3)
+    self.assertEqual([float(x) for x in v01], [5.0, 5.0, 5.0])
+    self.assertEqual([float(x) for x in v10], [0.0, 7.0, 7.0])
+    self.assertEqual([float(x) for x in v11], [0.0, 0.0, 9.0])
 
 
 if __name__ == '__main__':

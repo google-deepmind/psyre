@@ -149,7 +149,7 @@ operate strictly in place and enforce five non-obvious soundness conditions:
 Pure stateless nodes—built-in `when`, `whennot`, `merge`, `switch` and any node
 where `common.is_pure_step_func(node.step_func)` is `True` (including built-in
 `Stream` ops, `psyre.math.{axpy,exp,sumprod,tanh,top2_softmax,grad_top2_softmax}`,
-`@psyre_comb(pure=True)`, and pure NumPy/JAX lifted ops)—are deduplicated when:
+`@psyre_comb`, and pure NumPy/JAX lifted ops)—are deduplicated when:
 
 1. They share the same hierarchy prefix names (`node.prefixes`), so CSE never
    merges across distinct `@psyre_node` / `automaton` scopes.

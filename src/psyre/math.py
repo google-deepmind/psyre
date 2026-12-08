@@ -26,28 +26,30 @@ from typing import Any
 from psyre.common import (  # pylint: disable=g-importing-member,g-multiple-import
     mark_builtin_scalar_op,
     psyre_comb,
+    psyre_sequ,
 )
 
 
-@psyre_comb(pure=True)
+@psyre_comb
 def exp(v):
   """Pointwise exponential stream function."""
   return math.exp(v)
 
 
-@psyre_comb
+@psyre_sequ
 def random_stream():
-  """Returns a random float in [0.0, 1.0) at each stream step."""
-  return random.random()
+  """Yields a random float in [0.0, 1.0) at each active stream step."""
+  while True:
+    yield random.random()
 
 
-@psyre_comb(pure=True)
+@psyre_comb
 def tanh(v):
   """Pointwise hyperbolic tangent stream function."""
   return math.tanh(v)
 
 
-@psyre_comb(pure=True)
+@psyre_comb
 def top2_softmax(scores: Sequence[float]) -> tuple[float, ...]:
   """Pointwise sparse top-2 softmax over `>= 2` scalar logits.
 
@@ -73,7 +75,7 @@ def top2_softmax(scores: Sequence[float]) -> tuple[float, ...]:
   return tuple(e / denom for e in exps)
 
 
-@psyre_comb(pure=True)
+@psyre_comb
 def grad_top2_softmax(
     gates: Sequence[float], dg: Sequence[float]
 ) -> tuple[float, ...]:
@@ -94,7 +96,7 @@ def grad_top2_softmax(
   return tuple(g * (d - dot) for g, d in zip(gates, dg, strict=True))
 
 
-@psyre_comb(pure=True)
+@psyre_comb
 def sumprod(p: Sequence[float], q: Sequence[float]) -> float:
   """Pointwise sum of products `math.sumprod(p, q)` over two sequences."""
   return math.sumprod(p, q)
@@ -127,7 +129,7 @@ def _axpy_tree(alpha: Any, x: Any, y: Any) -> Any:
   return y + alpha * x
 
 
-@psyre_comb(pure=True)
+@psyre_comb
 def axpy(alpha: Any, x: Any, y: Any = None) -> Any:
   """Pointwise `y + alpha * x` (or `alpha * x` when `y is None`).
 

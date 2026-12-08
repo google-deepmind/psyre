@@ -79,10 +79,9 @@ unification:
 2. **Phase 1 (Constraint Generation)**:
    - Unifies `node_term` with all non-polymorphic `rate_inputs()`.
    - Defers input-free nodes with arm scopes (`node.arms` on stateful or
-     input-bearing nodes; zero-input stateless nodes such as `random_stream()`
-     stay on `BASE_CLOCK`) or stateful reset scopes (`node.is_stateful` with
-     dynamic `node.resets`) so they anchor to their scope clocks rather than
-     premature `BASE_CLOCK`.
+     input-bearing nodes; zero-input stateless nodes stay on `BASE_CLOCK`) or
+     stateful reset scopes (`node.is_stateful` with dynamic `node.resets`) so
+     they anchor to their scope clocks rather than premature `BASE_CLOCK`.
    - Emits output `_OnTerm` constraints for `when`, `whennot`, and `buffer`, and
      subclock port constraints for `merge` arms (`1 + idx`) and `buffer` input
      port `0`.

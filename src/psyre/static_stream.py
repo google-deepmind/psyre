@@ -132,7 +132,7 @@ def same_const_value(av: Any, bv: Any) -> bool:
     ):
       return same_const_value(av.item(), bv.item())
     return av is bv
-  if isinstance(av, _MUTABLE_CONTAINERS):
+  if isinstance(av, _MUTABLE_CONTAINERS) or hasattr(type(av), '__setitem__'):
     return av is bv
   return _safe_eq(av, bv) and zero_sign_key(av) == zero_sign_key(bv)
 

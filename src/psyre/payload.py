@@ -1206,7 +1206,7 @@ def make_stack_streams(
       return stack_fn(vals, axis=axis)
 
     _do_stack.__name__ = 'stack_streams'
-    return make_step_fn(_do_stack, name='stack_streams', pure=True)
+    return make_step_fn(_do_stack, name='stack_streams')
 
   def stack_streams(*streams: Any, axis: int = 0, name: str = '') -> Any:
     if not streams:
@@ -1250,7 +1250,7 @@ def make_unstack_stream(
       return moved[idx]
 
     _slice_axis.__name__ = 'unstack_stream'
-    return make_step_fn(_slice_axis, name='unstack_stream', pure=True)
+    return make_step_fn(_slice_axis, name='unstack_stream')
 
   def unstack_stream(
       stream: Any, size: int, *, axis: int = 0, name: str = ''

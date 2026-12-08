@@ -45,7 +45,7 @@ except ImportError as err:  # pragma: no cover
   ) from err
 
 # pylint: disable=g-importing-member,g-multiple-import
-from psyre import numpy as pnp
+from psyre import numpy as srnp
 from psyre.builder import build_graph
 from psyre.common import fby
 from psyre.graph import Graph
@@ -418,31 +418,31 @@ class Cnn:
   ) -> tuple[Stream, Stream, Stream, Stream]:
     """Builds `(params, next_params, cce, ce)` streams with `fby` feedback."""
     params = fby(self._require_params(), lambda: next_params, name='params')
-    conv_w, conv_b, fc1_w, fc1_b, fc2_w, fc2_b = pnp.lift(
+    conv_w, conv_b, fc1_w, fc1_b, fc2_w, fc2_b = srnp.lift(
         tuple, pure=True, nout=6
     )(params)
 
-    a1, c1 = pnp.lift(self._conv_fwd, pure=True, nout=2)(
+    a1, c1 = srnp.lift(self._conv_fwd, pure=True, nout=2)(
         x_batch, conv_w, conv_b
     )
-    a2, c2 = pnp.lift(self._pool_fwd, pure=True, nout=2)(a1)
-    flat, shape = pnp.lift(_flatten_fwd, pure=True, nout=2)(a2)
-    h1, z1 = pnp.lift(_fc_relu_fwd, pure=True, nout=2)(flat, fc1_w, fc1_b)
-    probs = pnp.lift(_fc_softmax_fwd, pure=True)(h1, fc2_w, fc2_b)
+    a2, c2 = srnp.lift(self._pool_fwd, pure=True, nout=2)(a1)
+    flat, shape = srnp.lift(_flatten_fwd, pure=True, nout=2)(a2)
+    h1, z1 = srnp.lift(_fc_relu_fwd, pure=True, nout=2)(flat, fc1_w, fc1_b)
+    probs = srnp.lift(_fc_softmax_fwd, pure=True)(h1, fc2_w, fc2_b)
 
-    cce, ce, dz2 = pnp.lift(_loss_and_grad, pure=True, nout=3)(probs, y_batch)
+    cce, ce, dz2 = srnp.lift(_loss_and_grad, pure=True, nout=3)(probs, y_batch)
 
-    dh1, dw_fc2, db_fc2 = pnp.lift(_fc_bwd, pure=True, nout=3)(dz2, h1, fc2_w)
-    dflat, dw_fc1, db_fc1 = pnp.lift(_fc_relu_bwd, pure=True, nout=3)(
+    dh1, dw_fc2, db_fc2 = srnp.lift(_fc_bwd, pure=True, nout=3)(dz2, h1, fc2_w)
+    dflat, dw_fc1, db_fc1 = srnp.lift(_fc_relu_bwd, pure=True, nout=3)(
         dh1, flat, z1, fc1_w
     )
-    da2 = pnp.lift(np.reshape, pure=True)(dflat, shape)
-    da1 = pnp.lift(self._pool_bwd, pure=True)(da2, c2)
-    _, dw_conv, db_conv = pnp.lift(self._conv_bwd, pure=True, nout=3)(
+    da2 = srnp.lift(np.reshape, pure=True)(dflat, shape)
+    da1 = srnp.lift(self._pool_bwd, pure=True)(da2, c2)
+    _, dw_conv, db_conv = srnp.lift(self._conv_bwd, pure=True, nout=3)(
         da1, conv_w, c1
     )
 
-    next_params = pnp.lift(self._sgd_step, pure=True)(
+    next_params = srnp.lift(self._sgd_step, pure=True)(
         params, dw_conv, db_conv, dw_fc1, db_fc1, dw_fc2, db_fc2
     )
     return params, next_params, cce, ce
