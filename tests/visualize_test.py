@@ -2182,6 +2182,19 @@ class VisualizeTest(absltest.TestCase):
     svg_cyc = visualize.render_svg(g_cyc)
     self.assertIn('CAUSALITY_CYCLE=true', svg_cyc)
 
+  def test_truncated_constant_labels_close_delimiters_and_streams_use_brackets(
+      self,
+  ):
+    zero_mat = ((0.0, 0.0, 0.0, 0.0),) * 4
+    g = build_graph(
+        lambda: ifthenelse(
+            Stream([True, False, True, False, True, False]), zero_mat, (0.0,)
+        ),
+        optimize=False,
+    )
+    svg = visualize.render_svg(g)
+    self.assertIn('((0.0, 0.0, 0.0, 0.0), …)', svg)
+    self.assertIn('[True, False, True, False, …]+[False]', svg)
 
 if __name__ == '__main__':
   absltest.main()

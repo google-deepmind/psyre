@@ -380,6 +380,20 @@ class PayloadTest(absltest.TestCase):
     self.assertEqual(
         StaticSequence.constant(d1).format_compact(), 'bfloat16[4,8]'
     )
+    # Truncating structured constants appends matching closing delimiters.
+    zero_mat = ((0.0, 0.0, 0.0, 0.0),) * 4
+    self.assertEqual(
+        StaticSequence.constant(zero_mat).format_compact(),
+        '((0.0, 0.0, 0.0, 0.0), …)',
+    )
+    self.assertEqual(
+        format_tag({'alpha': 'hello world'}, 16), "{'alpha': 'hell…'}"
+    )
+    self.assertEqual(format_tag(('a(b', 'cdefghijkl'), 14), "('a(b', 'cdef…')")
+    self.assertEqual(
+        format_tag(_StrictArrayDuck((10, 20, 30, 40, 50), 'float32'), 12),
+        'float32[10,…]',
+    )
     self.assertIn('bfloat16[4,8]', str(Stream.constant(d1)))
     self.assertIsNone(when_selector_matches_const(None, d1))
     self.assertTrue(same_const_value(d1, d1))

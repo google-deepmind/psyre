@@ -147,7 +147,8 @@ enforcing first-order streams and preventing double-thunk escape bugs.
   from `psyre`)*.
 - `reject_sentinel(value: Any, *, label: str = 'Stream value') -> None`.
 - `tag_key(tag: Any) -> TagKey`, `matches_tag(selector_value: Any, target_tag: Any) -> bool`,
-  `format_tag(value: Any, max_len: int | None = None) -> str`,
+  `format_tag(value: Any, max_len: int | None = None) -> str` (balances open
+  delimiters/quotes on truncation),
   `tag_sort_key(item: TagKey) -> tuple[str, str]`.
 - `callable_name(fn, default='') -> str`, `unwrap_inst_func(fn) -> Callable`,
   `prepare_iterated_n(n: int, op_name: str = 'iterated op') -> int`.

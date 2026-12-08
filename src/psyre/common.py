@@ -221,6 +221,33 @@ def matches_tag(selector_value: Any, target_tag: Any) -> bool:
   return safe_scalar_eq(selector_value, target_tag)
 
 
+_CLOSE_FOR: Mapping[str, str] = {'(': ')', '[': ']', '{': '}'}
+
+
+def _unclosed_delimiters(text: str) -> str:
+  """Returns matching closers for unclosed `()`, `[]`, `{}` or quotes."""
+  stack: list[str] = []
+  quote = ''
+  escaped = False
+  for ch in text:
+    if quote:
+      if escaped:
+        escaped = False
+      elif ch == '\\':
+        escaped = True
+      elif ch == quote:
+        quote = ''
+    elif ch in ("'", '"'):
+      quote = ch
+    elif (closer := _CLOSE_FOR.get(ch)) is not None:
+      stack.append(closer)
+    elif stack and ch == stack[-1]:
+      stack.pop()
+  if quote:
+    stack.append(quote)
+  return ''.join(reversed(stack))
+
+
 def format_tag(value: Any, max_len: int | None = None) -> str:
   """Formats a scalar, Enum, or array descriptor concisely for diagnostics."""
   if isinstance(value, enum.Enum):
@@ -231,7 +258,8 @@ def format_tag(value: Any, max_len: int | None = None) -> str:
   else:
     text = repr(value)
   if max_len is not None and len(text) > max_len:
-    return f'{text[: max_len - 1]}…'
+    prefix = text[: max_len - 1]
+    return f'{prefix}…{_unclosed_delimiters(prefix)}'
   return text
 
 
