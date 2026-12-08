@@ -187,9 +187,10 @@ chord-aligned routing and tracks a constrained-edge DAG during emission:
   forced `:e`/`:s` tail compass points so Graphviz clips each wire naturally
   along the chord direction while keeping left-side input ports
   (`:w` / `:in{idx}:w`) and top selector ports (`:n` in LR, `:w` in TB) on
-  forward consumers. IEEE logic gates (`and_gate`, `or_gate`, `not_gate`) and
-  dashed feedback back-edges pin outgoing tails to `:e` (`LR`) or `:s` (`TB`)
-  so they exit from the output side of nodes, glyphs, and collapsed boxes.
+  forward consumers. IEEE logic gates (`and_gate`, `or_gate`, `not_gate`), `LR`
+  `merge`/`current` mux trapezoids, and dashed feedback back-edges pin outgoing
+  tails to `:e` (`LR`) or `:s` (`TB`) so they exit from the output side of
+  nodes, glyphs, and collapsed boxes.
 - Each visible `fby`/`pre` node designates its lowest-ID forward same-cluster
   consumer as its primary immediate successor (`weight=10`, always kept direct).
 - Direct delayed feedback edges (`fby` port `>= 1` and `pre`, excluding

@@ -137,10 +137,27 @@ _LEGEND_ITEMS: tuple[tuple[str, str], ...] = (
      'morph · Σ · FIFO'),
     (f'background:{STYLE_STATIC_STREAM[0]};'
      f'border:1px solid {STYLE_STATIC_STREAM[1]}', 'u(v)<sup>ω</sup> static'),
-    ('background:transparent;border-top:2px dashed #7C3AED;height:0',
-     'back-edge'),
-    ('background:transparent;border-top:2px dashed #DC2626;height:0', 'reset'),
-    ('background:#FEE2E2;border:1px solid #DC2626', 'cycle'),
+    (
+        (
+            'background:#F8FAFC;border:1px dashed #94A3B8;'
+            'width:13px;border-radius:4px'
+        ),
+        'clock domain',
+    ),
+    (
+        (
+            'background:transparent;border-top:2px dashed #7C3AED;'
+            'width:16px;height:0;border-radius:0'
+        ),
+        'back-edge',
+    ),
+    (
+        (
+            'background:transparent;border-top:2px dotted #E11D48;'
+            'width:16px;height:0;border-radius:0'
+        ),
+        'reset',
+    ),
 )
 
 _VIEWER_CSS = (
@@ -1154,8 +1171,8 @@ def _build_logic_gate(
 
 def _apply_custom_glyph(
     group: ET.Element, spec: NodeShapeSpec, rankdir: RankDir
-) -> tuple[float, float] | None:
-  """Rewrites `<g class="node">` into its glyph, returning logic-gate tip."""
+) -> tuple[float, float, float] | None:
+  """Rewrites `<g class="node">` into its glyph, returning output anchor."""
   if spec.kind == 'static_stream':
     for parent in group.iter():
       for child in list(parent):
@@ -1454,7 +1471,9 @@ def _apply_custom_glyph(
   if elems:
     poly_parent[poly_index + 1 : poly_index + 1] = elems
   if spec.kind in _LOGIC_GATE_SHAPES:
-    return (x1, cy) if rankdir == 'LR' else (cx, y1)
+    return (x1, cy, cy) if rankdir == 'LR' else (cx, y1, y1)
+  if rankdir == 'LR' and spec.kind in ('merge', 'current'):
+    return (x1, y0 + 0.18 * height, y1 - 0.18 * height)
   return None
 
 
@@ -1910,37 +1929,45 @@ def _unwrap_svg_anchors(root: ET.Element) -> None:
         idx += 1
 
 
-def _snap_edge_tail_to_tip(
+def _snap_edge_tail(
     path_el: ET.Element,
-    tip_x: float,
-    tip_y: float,
+    x_target: float,
+    y_min: float,
+    y_max: float,
     *,
     reversed_in_dot: bool,
 ) -> None:
-  """Snaps an outgoing edge `<path>` tail endpoint onto `(tip_x, tip_y)`."""
+  """Snaps an outgoing edge `<path>` tail onto `(x_target, [y_min, y_max])`."""
   d_attr = path_el.get('d', '')
   if not d_attr:
     return
   if reversed_in_dot:
     matches = list(_PATH_COORD_RE.finditer(d_attr))
-    if not matches:
-      return
-    match = matches[-1]
+    match = matches[-1] if matches else None
   else:
     match = _PATH_COORD_RE.search(d_attr)
-    if match is None:
-      return
+  if match is None:
+    return
   px, py = float(match.group(1)), float(match.group(2))
-  tip_str = f'{tip_x:.2f},{tip_y:.2f}'
-  if math.hypot(px - tip_x, py - tip_y) <= 4.0:
+  if y_min < y_max:
+    if abs(px - x_target) <= 1.5 and y_min <= py <= y_max:
+      return
+    inset = min(2.0, 0.15 * (y_max - y_min))
+    tip_y = min(max(py, y_min + inset), y_max - inset)
+    tip_str = f'{x_target:.2f},{tip_y:.2f}'
     new_d = f'{d_attr[:match.start()]}{tip_str}{d_attr[match.end():]}'
-  elif reversed_in_dot:
-    new_d = f'{d_attr} L{tip_str}'
   else:
-    new_d = (
-        f'{d_attr[:match.start()]}{tip_str} L{px:.2f},{py:.2f}'
-        f'{d_attr[match.end():]}'
-    )
+    tip_y = y_min
+    tip_str = f'{x_target:.2f},{tip_y:.2f}'
+    if math.hypot(px - x_target, py - tip_y) <= 4.0:
+      new_d = f'{d_attr[:match.start()]}{tip_str}{d_attr[match.end():]}'
+    elif reversed_in_dot:
+      new_d = f'{d_attr} L{tip_str}'
+    else:
+      new_d = (
+          f'{d_attr[:match.start()]}{tip_str} L{px:.2f},{py:.2f}'
+          f'{d_attr[match.end():]}'
+      )
   path_el.set('d', new_d)
 
 
@@ -1953,8 +1980,8 @@ def render_view_svg(view: SchematicView) -> str:
   group_by_id: dict[str, ET.Element] = {}
   node_by_key: dict[str, ET.Element] = {}
   cluster_shapes: list[tuple[ET.Element, list[float]]] = []
-  gate_tips: dict[str, tuple[float, float]] = {}
-  edge_groups: list[tuple[str, ET.Element]] = []
+  out_anchors: dict[str, tuple[float, float, float]] = {}
+  edge_groups: list[tuple[str, ET.Element, str]] = []
   attr_maps = (
       ('data-psyre-fsm-box', view.fsm_box_by_dom_id),
       ('data-psyre-fsm-cluster', view.fsm_cluster_by_dom_id),
@@ -1987,16 +2014,20 @@ def render_view_svg(view: SchematicView) -> str:
       if collect_static and node_key:
         node_by_key[node_key] = group
     elif group_cls == 'edge':
-      if not group.get('data-psyre-src') and '->' in raw_key:
+      src_port = ''
+      if '->' in raw_key:
         src_raw, dst_raw = raw_key.split('->', 1)
         if dom_id in view.reversed_edge_ids:
           src_raw, dst_raw = dst_raw, src_raw
-        group.set('data-psyre-src', src_raw.split(':', 1)[0].strip())
-        group.set('data-psyre-dst', dst_raw.split(':', 1)[0].strip())
-        if ':' in dst_raw:
-          group.set('data-psyre-dst-port', dst_raw.split(':', 1)[1].strip())
+        if ':' in src_raw:
+          src_port = src_raw.split(':', 1)[1].strip()
+        if not group.get('data-psyre-src'):
+          group.set('data-psyre-src', src_raw.split(':', 1)[0].strip())
+          group.set('data-psyre-dst', dst_raw.split(':', 1)[0].strip())
+          if ':' in dst_raw:
+            group.set('data-psyre-dst-port', dst_raw.split(':', 1)[1].strip())
       if dom_id not in view.static_edge_to_node:
-        edge_groups.append((dom_id, group))
+        edge_groups.append((dom_id, group, src_port))
       if view.round_edge_corners and dom_id not in view.static_edge_to_node:
         edge_path = group.find(_TAG_PATH)
         if edge_path is None:
@@ -2012,24 +2043,26 @@ def render_view_svg(view: SchematicView) -> str:
         title_el.text = info
     if (spec := view.shape_specs.get(dom_id)) is not None:
       group.set('data-psyre-kind', spec.kind)
-      tip = _apply_custom_glyph(group, spec, view.rankdir)
-      if tip is not None and (g_key := group.get('data-psyre-key')):
-        gate_tips[g_key] = tip
+      anchor = _apply_custom_glyph(group, spec, view.rankdir)
+      if anchor is not None and (g_key := group.get('data-psyre-key')):
+        out_anchors[g_key] = anchor
     elif group_cls == 'node' and dom_id in view.net_by_dom_id:
       for text_el in group.findall(f'.//{_TAG_TEXT}'):
         _format_static_stream_text(text_el)
-  if gate_tips:
-    for e_dom_id, edge_g in edge_groups:
-      if (tip := gate_tips.get(edge_g.get('data-psyre-src', ''))) is None:
+  if out_anchors:
+    for e_dom_id, edge_g, src_port in edge_groups:
+      anchor = out_anchors.get(edge_g.get('data-psyre-src', ''))
+      if anchor is None or (anchor[1] < anchor[2] and src_port in ('n', 's')):
         continue
       edge_path = edge_g.find(_TAG_PATH)
       if edge_path is None:
         edge_path = edge_g.find(f'.//{_TAG_PATH}')
       if edge_path is not None:
-        _snap_edge_tail_to_tip(
+        _snap_edge_tail(
             edge_path,
-            tip[0],
-            tip[1],
+            anchor[0],
+            anchor[1],
+            anchor[2],
             reversed_in_dot=e_dom_id in view.reversed_edge_ids,
         )
   graph_g = root.find(_TAG_G)
@@ -2104,9 +2137,26 @@ def _wrap_interactive_html(
         f'<div class="psyre-viz-view{active_cls}" '
         f'data-psyre-view="{escaped_key}">{svg_markup}</div>'
     )
-  legend_html = fsm_legend_html + ''.join(
-      f'<span><i class="psyre-swatch" style="{st}"></i>{lbl}</span>'
-      for st, lbl in _LEGEND_ITEMS
+  has_cycle = False
+  for svg_markup in svg_views.values():
+    low = svg_markup.lower()
+    if 'fill="#fee2e2"' in low or 'stroke="#dc2626"' in low:
+      has_cycle = True
+      break
+  if has_cycle:
+    cycle_legend_html = (
+        f'<span><i class="psyre-swatch" style="background:{STYLE_CYCLE[0]};'
+        f'border:1px solid {STYLE_CYCLE[1]}"></i>causality cycle</span>'
+    )
+  else:
+    cycle_legend_html = ''
+  legend_html = (
+      fsm_legend_html
+      + ''.join(
+          f'<span><i class="psyre-swatch" style="{st}"></i>{lbl}</span>'
+          for st, lbl in _LEGEND_ITEMS
+      )
+      + cycle_legend_html
   )
   css = (
       _VIEWER_CSS.replace('__R__', f'#{uid}_root')

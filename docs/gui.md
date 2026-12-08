@@ -42,9 +42,10 @@ pass:
    - `when` / `whennot` / `merge` / `current`: Opposing trapezoids in `LR`
      layout (`when` flares left-to-right; `merge` and `current` narrow
      left-to-right), with an active-low white bubble (`r=3.2`) on the selector
-     wall for `whennot` and a double-bordered concentric inner trapezoid
+     wall for `whennot`, a double-bordered concentric inner trapezoid
      (`psyre-current-inner`, or `peripheries=2` `invtrapezium` in `TB`) for
-     `current`.
+     `current`, and outgoing wire tails on `LR` `merge`/`current` glyphs
+     anchored/clamped onto the narrowed right vertical face.
    - `ifthenelse`: Symmetric diamond.
    - `and_gate` / `or_gate` / `not_gate`: IEEE-style logic gates (`and-gate`
      D-shape, `or-gate` concave-back shield with port lead-in stubs in `LR`,

@@ -2101,7 +2101,14 @@ class _DotBuilder:
     else:
       base_src = src_ep.split(':', 1)[0]
       src_spec = self.shape_specs.get(f'psyre_{base_src}')
-      if src_spec is not None and src_spec.kind in _LOGIC_GATE_KINDS:
+      if src_spec is not None and (
+          src_spec.kind in _LOGIC_GATE_KINDS
+          or (
+              self.opts.rankdir == 'LR'
+              and ':' not in src_ep
+              and src_spec.kind in ('merge', 'current')
+          )
+      ):
         src_ep = f'{base_src}:{self.out_port}'
       elif (
           not is_inline

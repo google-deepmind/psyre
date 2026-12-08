@@ -2394,6 +2394,89 @@ class VisualizeTest(absltest.TestCase):
     self.assertIn('mutable=mem', collapsed_svg)
     self.assertIn('⊞ blk', collapsed_svg)
 
+  def test_legend_swatches_and_lr_merge_outgoing_edge_attachment(self):
+    def merge_fanout_prog():
+      mode = Stream([0, 1, 2, 3], name='mode')
+      x = Stream([1, 2, 3, 4], name='x')
+      with match(mode) as m:
+        with case(0):
+          m.y = x + 10
+        with case(1):
+          m.y = x + 20
+        with case(2):
+          m.y = x + 30
+        with case(3):
+          m.y = x + 40
+      y = m.y
+      return y + 1, y + 2, y + 3, y + 4, fby(0, y)
+
+    g = build_graph(merge_fanout_prog, optimize=False)
+    html_out = visualize.render_html(g)
+    self.assertIn(
+        'border-top:2px dotted #E11D48;width:16px;height:0;border-radius:0'
+        '"></i>reset',
+        html_out,
+    )
+    self.assertIn(
+        'border:1px dashed #94A3B8;width:13px;border-radius:4px'
+        '"></i>clock domain',
+        html_out,
+    )
+    self.assertNotIn('>cycle<', html_out)
+    self.assertNotIn('causality cycle', html_out)
+
+    for splines in ('spline', 'rounded', 'ortho'):
+      svg = visualize.render_svg(g, rankdir='LR', splines=splines)
+      root = ET.fromstring(svg)
+      merge_nodes = {
+          el.get('data-psyre-key', ''): el
+          for el in root.iter(f'{_SVG_NS}g')
+          if el.get('data-psyre-kind') == 'merge'
+      }
+      self.assertNotEmpty(merge_nodes)
+      checked = 0
+      for m_key, m_el in merge_nodes.items():
+        poly = m_el.find(f'.//{_SVG_NS}polygon')
+        self.assertIsNotNone(poly)
+        pts = [
+            tuple(float(v) for v in p.split(','))
+            for p in poly.get('points', '').split()
+        ]
+        # LR mux-trapezoid right vertical face spans `pts[1]` -> `pts[2]`.
+        x1, y_top = pts[1]
+        _, y_bot = pts[2]
+        for edge_g in root.iter(f'{_SVG_NS}g'):
+          if (
+              edge_g.get('class') != 'edge'
+              or edge_g.get('data-psyre-src') != m_key
+          ):
+            continue
+          path_el = edge_g.find(f'.//{_SVG_NS}path')
+          self.assertIsNotNone(path_el)
+          coords = gui._extract_path_coords(path_el.get('d', ''))  # pylint: disable=protected-access
+          self.assertNotEmpty(coords)
+          # Check whichever endpoint sits at the merge source (`coords[0]` for
+          # forward edges, `coords[-1]` for reversed dashed back-edges).
+          px, py = min(
+              (coords[0], coords[-1]),
+              key=lambda pt, rx=x1: abs(pt[0] - rx),
+          )
+          self.assertAlmostEqual(px, x1, delta=1.5)
+          self.assertGreaterEqual(py, y_top - 0.5)
+          self.assertLessEqual(py, y_bot + 0.5)
+          checked += 1
+      self.assertGreaterEqual(checked, 5)
+
+    # Graphs with a causality cycle show the explicit `causality cycle` swatch.
+    def cyclic_prog():
+      s: Stream
+      with reset(lambda: s):
+        s = Stream([True, False], name='cyc')
+      return s
+
+    cyc_html = visualize.render_html(build_graph(cyclic_prog, optimize=False))
+    self.assertIn('causality cycle', cyc_html)
+
 
 if __name__ == '__main__':
   absltest.main()
