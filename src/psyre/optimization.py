@@ -1066,6 +1066,13 @@ def _simplify_static_stream(
           and clocks.node_clock(cons) != node_clk
       ):
         return None
+      if (
+          cons.is_primitive('buffer')
+          and len(cons.inputs) >= 3
+          and (cons.inputs[1] is out_s or cons.inputs[2] is out_s)
+          and clocks.node_clock(cons) != node_clk
+      ):
+        return None
       only_merge_arm = (
           cons.is_primitive('merge')
           and cons.inputs

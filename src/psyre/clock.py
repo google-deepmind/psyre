@@ -313,9 +313,10 @@ class ClockAnalysis:
     """Returns the expected execution `Clock` at `node.inputs[port_index]`.
 
     For same-clock inputs this equals `node_clock(node)`. For `merge` arms,
-    `buffer`'s input port (`0`), and `current`'s subclocked data input port
-    (`1`), this returns the concrete clock on which that port is consumed (and
-    on which a polymorphic static input is instantiated).
+    `buffer`'s data input (`0`) and strictly subclocked predicate ports
+    (`1`/`2`), and `current`'s subclocked data input (`1`), this returns the
+    concrete clock on which that port is consumed (and on which a polymorphic
+    static input is instantiated).
 
     Args:
       node: `Node` belonging to `self.graph`.
@@ -486,6 +487,7 @@ class _ClockAnalyzer:
     self._all_vars: list[_ClockVar] = []
     self._node_terms: dict[int, _ClockTerm] = {}
     self._stream_terms: dict[int, _ClockTerm] = {}
+    self._buffer_pred_terms: dict[tuple[int, int], _ClockTerm] = {}
     self._node_clocks: dict[int, Clock] = {}
     self._stream_clocks: dict[int, Clock] = {}
     self._port_clocks: dict[tuple[int, int], Clock] = {}
@@ -606,6 +608,81 @@ class _ClockAnalyzer:
         selector_label=self._label(sel_stream) if label is None else label,
     )
 
+  def _expand_lifted_bool_merge(
+      self,
+      term: _OnTerm,
+      base_dec: _Decomposed,
+      resolving: frozenset[int],
+  ) -> _Decomposed | None:
+    """Expands `base on merge(s, p, False)` into `base on (s == ...) on p`."""
+    sel = term.selector
+    if sel is not None:
+      is_pos_bool = sel.is_boolean and not sel.negated
+      is_tagged_true = (
+          not sel.is_boolean
+          and not sel.negated
+          and sel.values == frozenset({(True, True)})
+      )
+      if not (is_pos_bool or is_tagged_true):
+        return None
+    inner_resolving = (
+        resolving | {term.owner_id} if term.owner_id is not None else resolving
+    )
+    curr = self._graph.resolve_stream(term.cond)
+    if not self._graph.is_lifted_bool_merge(curr):
+      return None
+    prod = self._graph.producer(curr)
+    if (
+        prod is None
+        or prod.id in inner_resolving
+        or not prod.is_primitive('merge')
+        or len(prod.inputs) < 2
+    ):
+      return None
+    lookup = prod.kwargs.get('lookup')
+    if not isinstance(lookup, MergeSelector):
+      return None
+    prod_term = self._node_terms.get(prod.id)
+    if prod_term is None:
+      return None
+    next_resolving = inner_resolving | {prod.id}
+    prod_dec = self._decompose(prod_term, next_resolving)
+    if not _dec_is_prefix(prod_dec, base_dec):
+      return None
+    non_false: list[tuple[int, Stream]] = []
+    all_const_bool = True
+    for idx, arm_stream in enumerate(prod.inputs[1:]):
+      cb = self._graph.const_bool(arm_stream)
+      if cb is None:
+        all_const_bool = False
+        non_false.append((idx, arm_stream))
+      elif cb:
+        non_false.append((idx, arm_stream))
+    if all_const_bool or len(non_false) != 1:
+      return None
+    active_idx, active_arm = non_false[0]
+    sel_stream = prod.inputs[0]
+    for candidate in (sel_stream, active_arm):
+      if (
+          self._graph.is_polymorphic_static(candidate)
+          and not candidate.is_one_periodic
+          and not _dec_is_equal(prod_dec, base_dec)
+      ):
+        return None
+    mid_term = _OnTerm(
+        term.base,
+        sel_stream,
+        lookup.arm_selector(active_idx),
+        owner_id=term.owner_id,
+    )
+    next_term = _OnTerm(
+        mid_term,
+        active_arm,
+        _TRUE_SELECTOR,
+        owner_id=term.owner_id,
+    )
+    return self._decompose(next_term, next_resolving)
+
   def _decompose(
       self,
       term: _ClockTerm,
@@ -616,6 +693,9 @@ class _ClockAnalyzer:
     if isinstance(t, (_BaseTerm, _ClockVar)):
       return (t, (), (t,))
     base_dec = self._decompose(t.base, resolving)
+    expanded = self._expand_lifted_bool_merge(t, base_dec, resolving)
+    if expanded is not None:
+      return expanded
     step = self._resolve_step(
         base_dec, t.cond, t.selector, t.owner_id, resolving
     )
@@ -777,6 +857,18 @@ class _ClockAnalyzer:
         for s in streams
     )
 
+  def _buffer_pred_term(self, node: Node, port_idx: int) -> _ClockTerm:
+    """Returns the clock term governing `buffer` predicate port `1` or `2`."""
+    pred = node.inputs[port_idx]
+    if not self._graph.is_polymorphic_static(pred):
+      return self._stream_terms[pred.id]
+    key = (node.id, port_idx)
+    term = self._buffer_pred_terms.get(key)
+    if term is None:
+      term = self._fresh_var()
+      self._buffer_pred_terms[key] = term
+    return term
+
   def _subclock_port_terms(
       self, node: Node, node_term: _ClockTerm
   ) -> list[tuple[int, Stream, _ClockTerm, str]]:
@@ -797,7 +889,11 @@ class _ClockAnalyzer:
       return [(
           0,
           node.inputs[0],
-          _OnTerm(node_term, node.inputs[1], _TRUE_SELECTOR),
+          _OnTerm(
+              self._buffer_pred_term(node, 1),
+              node.inputs[1],
+              _TRUE_SELECTOR,
+          ),
           'buffer input',
       )]
     return []
@@ -832,8 +928,25 @@ class _ClockAnalyzer:
     # Phase 1a: unify `rate_inputs()`, clock-changing outputs, and un-scoped
     # input-free nodes (anchored to `_BASE_TERM`).
     scoped_defaults: list[Node] = []
+    buffer_nodes: list[Node] = []
     for node in order:
       node_term = self._node_terms[node.id]
+      if node.is_primitive('buffer'):
+        buffer_nodes.append(node)
+        self._buffer_pred_term(node, 1)
+        op_term = self._buffer_pred_term(node, 2)
+        self._unify(
+            self._stream_terms[node.output.id],
+            _OnTerm(
+                op_term,
+                node.inputs[2],
+                _TRUE_SELECTOR,
+                owner_id=node.id,
+            ),
+            node=node,
+            is_output=True,
+        )
+        continue
       dyn_ins = [
           s
           for s in node.rate_inputs()
@@ -858,15 +971,6 @@ class _ClockAnalyzer:
         self._unify(
             self._stream_terms[node.output.id],
             _OnTerm(node_term, node.inputs[0], sel, owner_id=node.id),
-            node=node,
-            is_output=True,
-        )
-      elif node.is_primitive('buffer'):
-        self._unify(
-            self._stream_terms[node.output.id],
-            _OnTerm(
-                node_term, node.inputs[2], _TRUE_SELECTOR, owner_id=node.id
-            ),
             node=node,
             is_output=True,
         )
@@ -909,11 +1013,15 @@ class _ClockAnalyzer:
       )
 
     # Phase 2 (Grounding): default any still-free clock variables to their
-    # enclosing scope default, deepest `current` consumer, or `_BASE_TERM`.
+    # enclosing scope default, deepest `current` consumer, or `_BASE_TERM`,
+    # then anchor `buffer` nodes to the longest common prefix of their
+    # `i_p_stream` and `o_p_stream` clocks.
+    buffer_node_ids = {n.id for n in buffer_nodes}
     scoped_nodes = [
         n
         for n in order
-        if self._has_arm_scope(n) or (n.is_stateful and n.resets)
+        if n.id not in buffer_node_ids
+        and (self._has_arm_scope(n) or (n.is_stateful and n.resets))
     ]
     scoped_nodes.sort(
         key=lambda n: (
@@ -953,10 +1061,47 @@ class _ClockAnalyzer:
             overlap = k
             break
         self._unify(i_root, n_prefixes[len(n_steps) - overlap], node=node)
+    # Ground free polymorphic static `buffer` predicate vars: inherit from a
+    # dynamic sibling predicate when present, otherwise from enclosing scope.
+    for node in buffer_nodes:
+      for poly_idx, dyn_idx in ((1, 2), (2, 1)):
+        pred_var = self._buffer_pred_terms.get((node.id, poly_idx))
+        if (
+            pred_var is not None
+            and isinstance(self._find(pred_var), _ClockVar)
+            and not self._graph.is_polymorphic_static(node.inputs[dyn_idx])
+        ):
+          self._unify(
+              pred_var,
+              self._stream_terms[node.inputs[dyn_idx].id],
+              node=node,
+          )
+    for node in buffer_nodes:
+      if not (self._has_arm_scope(node) or (node.is_stateful and node.resets)):
+        continue
+      default_term = self._default_node_term(node)
+      default_root, default_steps, _ = self._decompose(default_term)
+      if default_root is _BASE_TERM and not default_steps:
+        continue
+      for poly_idx in (1, 2):
+        pred_var = self._buffer_pred_terms.get((node.id, poly_idx))
+        if pred_var is not None and isinstance(self._find(pred_var), _ClockVar):
+          self._unify(pred_var, default_term, node=node)
+    deferred_buf_vars = {id(self._node_terms[n.id]) for n in buffer_nodes}
     for var in self._all_vars:
+      if id(var) in deferred_buf_vars:
+        continue
       root = self._find(var)
-      if isinstance(root, _ClockVar):
+      if isinstance(root, _ClockVar) and id(root) not in deferred_buf_vars:
         root.link = _BASE_TERM
+    for node in buffer_nodes:
+      _, s1, p1 = self._decompose(self._buffer_pred_term(node, 1))
+      _, s2, _ = self._decompose(self._buffer_pred_term(node, 2))
+      common_len = 0
+      limit = min(len(s1), len(s2))
+      while common_len < limit and s1[common_len] == s2[common_len]:
+        common_len += 1
+      self._unify(self._node_terms[node.id], p1[common_len], node=node)
 
     # Phase 3 (Materialization & Validation): convert grounded terms into
     # concrete `Clock`s and validate prefix/reset/scope constraints.
@@ -996,12 +1141,61 @@ class _ClockAnalyzer:
           self._materialize(t) for t in prefix_terms
       )
     node_clk = self._node_clocks[node.id]
-    for stream in node.rate_inputs():
-      if self._graph.is_polymorphic_static(stream):
-        continue
-      eff_clk = self._stream_clocks[stream.id]
-      if eff_clk != node_clk:
-        self._raise_mismatch(node_clk.steps, eff_clk.steps, node, None)
+    if node.is_primitive('buffer'):
+      for pred_idx in (1, 2):
+        if pred_idx >= len(node.inputs):
+          continue
+        pred_s = node.inputs[pred_idx]
+        if self._graph.is_polymorphic_static(pred_s):
+          pred_clk = self._materialize(
+              self._buffer_pred_terms[(node.id, pred_idx)]
+          )
+          if pred_clk != node_clk:
+            if pred_idx == 1:
+              expected_in = self._materialize(
+                  _OnTerm(self._node_terms[node.id], pred_s, _TRUE_SELECTOR)
+              )
+              in_s = node.inputs[0]
+              in_clk = self._stream_clocks[in_s.id]
+              self._raise_mismatch(
+                  in_clk.steps,
+                  expected_in.steps,
+                  node,
+                  ('buffer input', in_s),
+              )
+            expected_out = self._materialize(
+                _OnTerm(
+                    self._node_terms[node.id],
+                    pred_s,
+                    _TRUE_SELECTOR,
+                    owner_id=node.id,
+                )
+            )
+            out_clk = self._stream_clocks[node.output.id]
+            self._raise_mismatch(
+                out_clk.steps,
+                expected_out.steps,
+                node,
+                ('buffer output', node.output),
+            )
+          continue
+        pred_clk = self._stream_clocks[pred_s.id]
+        if not node_clk.is_prefix_of(pred_clk):
+          self._raise_mismatch(
+              node_clk.steps,
+              pred_clk.steps,
+              node,
+              (f'buffer predicate {pred_idx}', pred_s),
+          )
+        if pred_clk != node_clk:
+          self._port_clocks[(node.id, pred_idx)] = pred_clk
+    else:
+      for stream in node.rate_inputs():
+        if self._graph.is_polymorphic_static(stream):
+          continue
+        eff_clk = self._stream_clocks[stream.id]
+        if eff_clk != node_clk:
+          self._raise_mismatch(node_clk.steps, eff_clk.steps, node, None)
     for port_idx, port_stream, expected_term, desc in self._subclock_port_terms(
         node, self._node_terms[node.id]
     ):

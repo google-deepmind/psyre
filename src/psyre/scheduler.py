@@ -493,8 +493,8 @@ class Scheduler:
     else:
       if requires_clock_analysis(self._graph):
         raise ClockError(
-            'KAHN execution with subclocked resets, static streams, or '
-            'current() inputs requires clock analysis '
+            'KAHN execution with subclocked resets, static streams, '
+            'current() inputs, or buffer() predicates requires clock analysis '
             '(pass clock_calculus=True to Scheduler.run() or clocks=... to '
             'Scheduler.run_graph()).'
         )

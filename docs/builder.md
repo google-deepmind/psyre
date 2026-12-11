@@ -86,12 +86,19 @@ four composable lowerings:
      `_psyre_standard_reader=True` for sliding-window eviction) holds an
      ancestor reset firing on an inactive tick until the subclock's very next
      active tick before downsampling with `emit_when`.
-4. **KAHN subclocked `current()` lifting**: Under `Semantics.KAHN` only, when a
-   `current(b, i, default)` node's dynamic `i` lies on a strict subclock
-   `i_clk != node_clk`, walks intervening `ClockStep`s bottom-up nesting
-   complementary `merge` nodes (`lifted_i`, `present`) and gates `b` by
-   `present` so the shared `current` kernel executes on a single dense clock
-   matching `SYNC` up to `Absent`/`Bottom` elision.
+4. **KAHN subclocked `current()` and `buffer()` lifting**: Under
+   `Semantics.KAHN` only:
+   - When a `current(b, i, default)` node's dynamic `i` lies on a strict
+     subclock `i_clk != node_clk`, walks intervening `ClockStep`s bottom-up
+     nesting complementary `merge` nodes (`lifted_i`, `present`) and gates `b`
+     by `present` so the shared `current` kernel executes on a single dense
+     clock matching `SYNC` up to `Absent`/`Bottom` elision.
+   - When a `buffer(i_stream, i_p_stream, o_p_stream)` node's dynamic write
+     predicate `i_p_stream` or read predicate `o_p_stream` lies on a strict
+     subclock of `node_clk`, walks intervening `ClockStep`s bottom-up nesting
+     `merge(..., False)` so `kahn_primitives.buffer` pulls both predicates in
+     lockstep on `node_clk` while preserving exact subclocked token counts and
+     clock-checking idempotency.
 
 Finally, any `ArmScope.cond` referencing a lowered polymorphic static stream is
 patched to the synthesized `static_stream` output, newly added nodes are
@@ -101,8 +108,9 @@ resolved, and the cloned `Graph` is finalized and marked lowered.
 
 When running under `Semantics.KAHN` with `clock_calculus=False` (or
 `clocks=None`), `Scheduler` calls `requires_clock_analysis(graph)` to detect
-whether subclocked `current()` inputs, subclocked static ports, all-static
-subclocked nodes, or subclocked stateful resets require `check_clocks` +
+whether subclocked `current()` inputs, subclocked `buffer()` predicates,
+subclocked static ports, all-static subclocked nodes, or subclocked stateful
+resets require `check_clocks` +
 `lower_resets()`. If so, execution raises `ClockError` rather than silently
 producing wrong token counts.
 

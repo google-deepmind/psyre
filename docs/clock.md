@@ -77,24 +77,29 @@ unification:
    and a distinct output `_ClockVar` to clock-changing ops (`when`, `whennot`,
    `buffer`).
 2. **Phase 1 (Constraint Generation)**:
-   - Unifies `node_term` with all non-polymorphic `rate_inputs()`.
+   - Unifies `node_term` with all non-polymorphic `rate_inputs()` (for `buffer`
+     with two dynamic predicates `i_p_stream` and `o_p_stream`, allows them to
+     lie on independent subclocks rather than forcing equality).
    - Defers input-free nodes with arm scopes (`node.arms` on stateful or
      input-bearing nodes; zero-input stateless nodes stay on `BASE_CLOCK`) or
      stateful reset scopes (`node.is_stateful` with dynamic `node.resets`) so
      they anchor to their scope clocks rather than premature `BASE_CLOCK`.
-   - Emits output `_OnTerm` constraints for `when`, `whennot`, and `buffer`, and
-     subclock port constraints for `merge` arms (`1 + idx`) and `buffer` input
-     port `0`.
+   - Emits output `_OnTerm` constraints for `when`, `whennot`, and `buffer`
+     (`clk(o_p_stream) on o_p_stream`), and subclock port constraints for
+     `merge` arms (`1 + idx`) and `buffer` input port `0`
+     (`clk(i_p_stream) on i_p_stream`).
 3. **Phase 2 (Grounding)**: Grounds any remaining free `_ClockVar`s in priority
    order: enclosing scope defaults (`arms` / stateful `resets`),
    deepest `current` consumers (for unbound `i_stream`), and finally
-   `BASE_CLOCK`.
+   `BASE_CLOCK`; then anchors dual-predicate `buffer` nodes to the longest
+   common prefix of `clk(i_p_stream)` and `clk(o_p_stream)`.
 4. **Phase 3 (Materialization & Validation)**:
    - Assigns polymorphic names (`'a`, `'b`, …) to polymorphic static streams and
      materializes all concrete `Clock`s.
-   - Verifies all `rate_inputs()` match `node_clk` and all `merge`/`buffer`
-     subclock ports match their expected subclocks, recording per-port clocks
-     for [`builder.lower_resets`](builder.md#lower_resets).
+   - Verifies all `rate_inputs()` match `node_clk` (for `buffer`, verifies
+     `node_clk.is_prefix_of(clk(pred))` on ports `1`/`2`), and verifies all
+     `merge`/`buffer` subclock ports match their expected subclocks, recording
+     per-port clocks for [`builder.lower_resets`](builder.md#lower_resets).
    - **Prefix/ancestor `current` contract**: Validates
      `node_clk.is_prefix_of(i_clk)` for dynamic `current(b, i, default)` inputs
      (allowing same-clock or arbitrarily nested subclocks while rejecting faster
@@ -179,7 +184,8 @@ Immutable query table returned by `check_clocks(graph)`:
 - `node_clock(node: Node) -> Clock`: Validates node ownership.
 - `input_clock(node: Node, port_index: int) -> Clock`: Returns the expected
   clock of `node.inputs[port_index]` (differing from `node_clock` on `merge`
-  arms, `buffer` port `0`, and strictly subclocked `current` port `1`).
+  arms, `buffer` data port `0` and strictly subclocked predicate ports `1`/`2`,
+  and strictly subclocked `current` port `1`).
 - `reset_clock(node: Node, reset_index: int) -> Clock`: Returns the clock of
   `node.resets[reset_index]`.
 - `arm_prefix_clocks(node: Node) -> tuple[Clock, ...]`: Selector evaluation

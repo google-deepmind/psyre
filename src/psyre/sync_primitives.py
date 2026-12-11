@@ -149,11 +149,26 @@ async def switch(o_stream, s_stream, *arm_streams, lookup):
 
 @psyre_loop(prepare=prepare_buffer)
 async def buffer(o_stream, i_stream, i_p_stream, o_p_stream, *, size=1):
-  """Length-preserving bounded FIFO buffer emitting `Absent` when not pushing.
+  """Length-preserving bounded FIFO buffer emitting `Absent` when not reading.
 
-  Executes `pull` before `push` on each active tick, backed by `RingBuffer`
-  with empty slots initialized/cleared to `Bottom`. Raises `BufferError` on
-  overflow (pull into an occupied slot) or underflow (push from an empty slot).
+  Stage-1 code calls `psyre.buffer(i_stream, i_p_stream, o_p_stream, size=1)`
+  returning `o_stream`; like all `@psyre_loop` Stage-2 kernels, `o_stream` is
+  passed first by `Scheduler`.
+
+  On each active tick of the buffer's execution clock (the longest common
+  prefix of `clk(i_p_stream)` and `clk(o_p_stream)`), writes (enqueues) before
+  reading (dequeuing), backed by `RingBuffer` with empty slots cleared to
+  `Bottom`:
+    * When `i_p_stream` is present and truthy, pulls from `i_stream` and
+      enqueues into the ring buffer; otherwise skips `Absent` on `i_stream`.
+    * When `o_p_stream` is present and truthy, dequeues from the ring buffer
+      and pushes onto `o_stream`; otherwise pushes `Absent`.
+
+  Because enqueue runs before dequeue, simultaneous truthy `i_p_stream` and
+  `o_p_stream` on an empty (or non-full) buffer passes through instantaneously
+  on the same tick. Raises `BufferError` on overflow (enqueue into an occupied
+  slot, including simultaneous write+read on a full buffer) or underflow
+  (dequeue from an empty slot).
   """
   buf = RingBuffer(size)
   while True:
@@ -164,14 +179,17 @@ async def buffer(o_stream, i_stream, i_p_stream, o_p_stream, *, size=1):
       o_p_stream.skip_absent()
       o_stream.push(Absent)
       continue
-    pull_p, push_p = await pull_all(i_p_stream, o_p_stream)
+    write_p, read_p = await pull_all(i_p_stream, o_p_stream)
     if start:
       buf = RingBuffer(size)
-    if pull_p:
+    if write_p is not Absent and write_p:
       buf.enqueue(await pull(i_stream))
     else:
       i_stream.skip_absent()
-    o_stream.push(buf.dequeue() if push_p else Absent)
+    if read_p is not Absent and read_p:
+      o_stream.push(buf.dequeue())
+    else:
+      o_stream.push(Absent)
 
 
 async def fby_step_1(

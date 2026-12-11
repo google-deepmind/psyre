@@ -72,7 +72,8 @@ named `merge`, `when`, `fby`, `ifthenelse`, etc.:
   as instantaneous and `inputs[1:]` as delayed; all other primitives (including
   `buffer`) and all `resets` are instantaneous.
 - **Rate-determining inputs (`rate_inputs`)**: `merge` → `(inputs[0],)`
-  (selector only); `buffer` → `inputs[1:3]` (`pull_p`, `push_p`); `current` →
+  (selector only); `buffer` → `inputs[1:3]` (`i_p_stream`, `o_p_stream`, whose
+  longest common prefix clock determines `node_clk`); `current` →
   `(inputs[0], inputs[2])` (`b`, `default`, excluding subclocked `i`); all
   others → `inputs`.
 - **Value-forwarding ports (`value_forward_args`)**: Single source of truth for

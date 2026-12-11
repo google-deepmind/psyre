@@ -25,8 +25,8 @@ Instantaneous dependencies are read exclusively from
 - **Instantaneous edges (do *not* break cycles)**: `fby`'s initial value
   (`inputs[0]`), all enclosing `resets`, `post`, `when`, `whennot`, `merge`,
   `switch`, `current`, `morph`, `ifthenelse`, `buffer` (because `buffer`
-  executes `pull` before `push`, so an empty buffer passes through on the same
-  tick), and all combinational/sequential user nodes.
+  executes write/`enqueue` before read/`dequeue`, so an empty buffer passes
+  through on the same tick), and all combinational/sequential user nodes.
 
 ### Deterministic Peeling & Elementary Cycle Extraction
 

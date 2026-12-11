@@ -38,15 +38,20 @@ them with identity (`is Absent` / `is Bottom`).
 
 `RingBuffer(size)` backs the `buffer` primitive in both `SYNC` and `KAHN`:
 
-- Initializes `slots = [Bottom] * size` with `pull_idx = 0`, `push_idx = 0`.
+- Initializes `slots = [Bottom] * size` with write cursor `pull_idx = 0` and
+  read cursor `push_idx = 0`.
 - Using `Bottom` for empty/drained slots allows `None` to be buffered safely and
   distinguishes full (`slots[pull_idx] is not Bottom`) from empty
   (`slots[push_idx] is Bottom`) in `O(1)` time without a length counter.
-- `enqueue(val)` (aliased as `pull(val)`) rejects `Absent`/`Bottom`
-  (`TypeError`) and raises `BufferError` on overflow without mutating indices
-  or slots.
-- `dequeue()` (aliased as `push()`) raises `BufferError` on underflow without
-  advancing `push_idx`, and resets each popped slot back to `Bottom`.
+- `enqueue(val)` (compatibility alias `pull(val)`, pulling from `i_stream`)
+  rejects `Absent`/`Bottom` (`TypeError`) and raises `BufferError` on overflow
+  without mutating indices or slots.
+- `dequeue()` (compatibility alias `push()`, pushing to `o_stream`) raises
+  `BufferError` on underflow without advancing `push_idx`, and resets each
+  popped slot back to `Bottom`.
+- `buffer` executes `enqueue` before `dequeue`, so simultaneous write and read
+  passes through instantaneously on a non-full buffer (and raises `BufferError`
+  on a full buffer).
 
 ### Type-Disambiguated Tag & Selector Algebra
 

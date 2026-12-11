@@ -286,7 +286,12 @@ class Node:
     return _unique_streams((*self.inputs, *self.resets))
 
   def rate_inputs(self) -> tuple[Stream, ...]:
-    """Returns input streams whose clock determines this node's execution clock."""
+    """Returns input streams whose clocks determine this node's execution clock.
+
+    For `buffer(i_stream, i_p_stream, o_p_stream)`, returns `(i_p_stream,
+    o_p_stream)`; those predicates may live on independent subclocks, in which
+    case the buffer's execution clock is their longest common prefix.
+    """
     self._require_resolved()
     if self.is_primitive('merge'):
       return self.inputs[:1]
@@ -446,6 +451,7 @@ class Graph:
     self._consumers: dict[int, list[Node]] = {}
     self._stream_aliases: dict[int, Stream] = {}
     self._base_clock_streams: set[int] = set()
+    self._lifted_bool_merge_streams: set[int] = set()
     self._lowered_semantics: set[Semantics] = set()
     self._arm_remap_cache: dict[int, ArmScope] = {}
     self._finalized = False
@@ -482,6 +488,14 @@ class Graph:
   def is_base_clock_pinned(self, stream: Stream) -> bool:
     """Returns True if `stream` is pinned to the base clock `.`."""
     return stream.id in self._base_clock_streams
+
+  def mark_lifted_bool_merge(self, stream: Stream) -> None:
+    """Marks a synthetic KAHN-lifted `merge(..., False)` predicate stream."""
+    self._lifted_bool_merge_streams.add(stream.id)
+
+  def is_lifted_bool_merge(self, stream: Stream) -> bool:
+    """Returns True if `stream` is a synthetic lifted boolean `merge`."""
+    return stream.id in self._lifted_bool_merge_streams
 
   def mark_resets_lowered(self, semantics: Semantics) -> None:
     """Records that `lower_resets()` already aligned this Graph for semantics."""
@@ -803,6 +817,7 @@ class Graph:
       )
     cloned._stream_aliases.update(self._stream_aliases)  # pylint: disable=protected-access
     cloned._base_clock_streams.update(self._base_clock_streams)  # pylint: disable=protected-access
+    cloned._lifted_bool_merge_streams.update(self._lifted_bool_merge_streams)  # pylint: disable=protected-access
     if self._output is not None:
       cloned.set_output(self._output)
     return cloned
@@ -842,6 +857,8 @@ class Graph:
           new_graph.add_stream_name(stream_map[stream.id], alias)
       if self.is_base_clock_pinned(stream):
         new_graph.pin_base_clock(stream_map[stream.id])
+      if self.is_lifted_bool_merge(stream):
+        new_graph.mark_lifted_bool_merge(stream_map[stream.id])
     for old_id, target in self._stream_aliases.items():
       resolved = self.resolve_stream(target)
       mapped = stream_map.get(resolved.id)

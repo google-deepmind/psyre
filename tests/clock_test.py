@@ -2640,6 +2640,196 @@ class ClockTest(absltest.TestCase):
 
     self.assertEqual(Scheduler.run(reset_false_poly, horizon=4), [0, 10, 0, 20])
 
+  def test_buffer_independent_predicate_clocks(self):
+    # 1. Base-clock write predicates paired with complementary subclocked read
+    #    predicates merge directly onto `. on any_pop` without dummy fill.
+    def dual_lane_merge():
+      x = Stream.on_base([10, 20, 30, 40, 50, 60])
+      lane0 = Stream.on_base(
+          [True, False, True, False, True, False], name='lane0'
+      )
+      pop0 = Stream.on_base(
+          [False, True, False, True, False, True], name='pop0'
+      )
+      pop1 = Stream.on_base(
+          [False, False, True, False, True, False], name='pop1'
+      )
+      any_pop = pop0 | pop1
+      any_pop.name = 'any_pop'
+      sel = when(any_pop, pop0, name='sel')
+      q0 = buffer(when(lane0, x), lane0, sel, size=2, name='q0')
+      q1 = buffer(when(~lane0, x), ~lane0, ~sel, size=2, name='q1')
+      out = merge(sel, q0, q1, name='out')
+      return q0, q1, out
+
+    g_sync = build_graph(dual_lane_merge, semantics=Semantics.SYNC)
+    clks = check_clocks(g_sync)
+    q0_s, q1_s, out_s = g_sync.output
+    q0_node = g_sync.producer(q0_s)
+    self.assertIsNotNone(q0_node)
+    self.assertEqual(clks.node_clock(q0_node), BASE_CLOCK)
+    self.assertEqual(str(clks.input_clock(q0_node, 0)), '. on lane0')
+    self.assertEqual(clks.input_clock(q0_node, 1), BASE_CLOCK)
+    self.assertEqual(str(clks.input_clock(q0_node, 2)), '. on any_pop')
+    self.assertEqual(str(clks.stream_clock(q0_s)), '. on any_pop on sel')
+    self.assertEqual(str(clks.stream_clock(q1_s)), '. on any_pop on not sel')
+    self.assertEqual(str(clks.stream_clock(out_s)), '. on any_pop')
+
+    g_kahn = build_graph(dual_lane_merge, semantics=Semantics.KAHN)
+    for g in (g_sync, g_kahn):
+      self._assert_lower_resets_idempotent(g)
+    sync_q0, sync_q1, sync_out = Scheduler.run_graph(
+        g_sync, horizon=6, clocks=clks
+    )
+    kahn_q0, kahn_q1, kahn_out = Scheduler.run_graph(
+        g_kahn, horizon=6, clocks=check_clocks(g_kahn)
+    )
+    self.assertEqual(sync_out, [Absent, 10, 20, 30, 40, 50])
+    self.assertEqual(kahn_out, [10, 20, 30, 40, 50])
+    self._assert_sync_kahn_elision(sync_q0, kahn_q0)
+    self._assert_sync_kahn_elision(sync_q1, kahn_q1)
+    with self.assertRaisesRegex(ClockError, 'requires clock analysis'):
+      Scheduler.run(
+          dual_lane_merge,
+          horizon=6,
+          semantics=Semantics.KAHN,
+          clock_calculus=False,
+      )
+
+    # 2. Disjoint subclocks (`i_p` on `. on c1`, `o_p` on `. on c2`) with
+    #    instantaneous pass-through on simultaneous write and read (`size=1`).
+    def disjoint_pred_clocks():
+      c1 = Stream.on_base([True, False, True, True, False, True], name='c1')
+      c2 = Stream.on_base([True, True, False, True, True, True], name='c2')
+      p1 = when(
+          c1, Stream.on_base([True, False, True, False, False, True]), name='p1'
+      )
+      p2 = when(
+          c2, Stream.on_base([True, False, False, True, False, True]), name='p2'
+      )
+      data = when(p1, when(c1, Stream.on_base([100, 0, 200, 0, 0, 300])))
+      return buffer(data, p1, p2, size=1)
+
+    g_disj_s = build_graph(disjoint_pred_clocks, semantics=Semantics.SYNC)
+    g_disj_k = build_graph(disjoint_pred_clocks, semantics=Semantics.KAHN)
+    c_disj = check_clocks(g_disj_s)
+    b_disj = g_disj_s.producer(g_disj_s.output)
+    self.assertIsNotNone(b_disj)
+    self.assertEqual(c_disj.node_clock(b_disj), BASE_CLOCK)
+    self.assertEqual(str(c_disj.input_clock(b_disj, 0)), '. on c1 on p1')
+    self.assertEqual(str(c_disj.input_clock(b_disj, 1)), '. on c1')
+    self.assertEqual(str(c_disj.input_clock(b_disj, 2)), '. on c2')
+    self.assertEqual(str(c_disj.stream_clock(g_disj_s.output)), '. on c2 on p2')
+    for g in (g_disj_s, g_disj_k):
+      self._assert_lower_resets_idempotent(g)
+    self.assertEqual(
+        Scheduler.run_graph(g_disj_s, horizon=6, clocks=c_disj),
+        [100, Absent, Absent, 200, Absent, 300],
+    )
+    self.assertEqual(
+        Scheduler.run_graph(g_disj_k, horizon=6, clocks=check_clocks(g_disj_k)),
+        [100, 200, 300],
+    )
+
+    # 3. Shared subclock prefix (`i_p` on `. on c`, `o_p` on `. on c on d`):
+    #    node_clk is `. on c`, so an enclosing reset is required and coarse
+    #    base resets latch cleanly onto `. on c`.
+    def _shared_prefix_inputs():
+      c = Stream.on_base([True, False, True, True, False, True], name='c')
+      d = when(
+          c, Stream.on_base([False, False, True, True, False, True]), name='d'
+      )
+      ip = when(
+          c, Stream.on_base([True, False, True, True, False, True]), name='ip'
+      )
+      op_c = when(
+          c, Stream.on_base([False, False, True, True, False, True]), name='op'
+      )
+      op = when(d, op_c)
+      x = when(ip, when(c, Stream.on_base([10, 20, 30, 40, 50, 60])))
+      return x, ip, op
+
+    def shared_prefix_unwrapped():
+      x, ip, op = _shared_prefix_inputs()
+      return buffer(x, ip, op, size=2)
+
+    with self.assertRaisesRegex(ClockError, 'stateful node executes on'):
+      check_clocks(build_graph(shared_prefix_unwrapped, optimize=False))
+
+    def shared_prefix_reset():
+      x, ip, op = _shared_prefix_inputs()
+      with reset(Stream.on_base([False, True, False, False, False, False])):
+        return buffer(x, ip, op, size=2)
+
+    g_pre_s = build_graph(shared_prefix_reset, semantics=Semantics.SYNC)
+    g_pre_k = build_graph(shared_prefix_reset, semantics=Semantics.KAHN)
+    c_pre = check_clocks(g_pre_s)
+    b_pre = g_pre_s.producer(g_pre_s.output)
+    self.assertIsNotNone(b_pre)
+    self.assertEqual(str(c_pre.node_clock(b_pre)), '. on c')
+    self.assertEqual(str(c_pre.input_clock(b_pre, 2)), '. on c on d')
+    self.assertEqual(
+        str(c_pre.stream_clock(g_pre_s.output)), '. on c on d on op'
+    )
+    for g in (g_pre_s, g_pre_k):
+      self._assert_lower_resets_idempotent(g)
+    self.assertEqual(
+        Scheduler.run_graph(g_pre_s, horizon=6, clocks=c_pre),
+        [Absent, Absent, 30, 40, Absent, 60],
+    )
+    self.assertEqual(
+        Scheduler.run_graph(g_pre_k, horizon=6, clocks=check_clocks(g_pre_k)),
+        [30, 40, 60],
+    )
+
+    # 4. Tagged multi-level subclock on `o_p` works in SYNC/KAHN and stays
+    #    idempotent; mismatched `i_stream` clock is still rejected.
+    def tagged_multilevel():
+      mode = Stream.on_base(
+          [_TagMode.FAST, _TagMode.SLOW, _TagMode.FAST, _TagMode.FAST],
+          name='mode',
+      )
+      ip = Stream.on_base([True, True, False, True], name='ip')
+      x = when(ip, Stream.on_base([1, 2, 3, 4]))
+      d = when(
+          mode,
+          Stream.on_base([True, False, True, True], name='d'),
+          values=_TagMode.FAST,
+      )
+      op = when(
+          d,
+          when(
+              mode,
+              Stream.on_base([True, False, False, True]),
+              values=_TagMode.FAST,
+          ),
+          name='op',
+      )
+      return buffer(x, ip, op, size=2)
+
+    g_tag_s = build_graph(tagged_multilevel, semantics=Semantics.SYNC)
+    g_tag_k = build_graph(tagged_multilevel, semantics=Semantics.KAHN)
+    for g in (g_tag_s, g_tag_k):
+      self._assert_lower_resets_idempotent(g)
+    self.assertEqual(
+        Scheduler.run_graph(g_tag_s, horizon=4, clocks=check_clocks(g_tag_s)),
+        [1, Absent, Absent, 2],
+    )
+    self.assertEqual(
+        Scheduler.run_graph(g_tag_k, horizon=4, clocks=check_clocks(g_tag_k)),
+        [1, 2],
+    )
+
+    def bad_subclocked_input():
+      c1 = Stream.on_base([True, False, True, False], name='c1')
+      p1_raw = Stream.on_base([True, True, True, False], name='p1')
+      p1 = when(c1, p1_raw)
+      p2 = Stream.on_base([False, True, False, True], name='p2')
+      return buffer(when(p1_raw, Stream.on_base([1, 2, 3, 4])), p1, p2, size=2)
+
+    with self.assertRaisesRegex(ClockError, 'buffer input'):
+      check_clocks(build_graph(bad_subclocked_input, optimize=False))
+
 
 if __name__ == '__main__':
   absltest.main()

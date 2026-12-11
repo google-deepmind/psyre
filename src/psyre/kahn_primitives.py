@@ -121,15 +121,28 @@ async def merge(o_stream, s_stream, *arm_streams, lookup):
 
 @psyre_loop(prepare=prepare_buffer)
 async def buffer(o_stream, i_stream, i_p_stream, o_p_stream, *, size=1):
-  """Bounded lossless FIFO buffer (`pull` before `push`, checks `Bottom`)."""
+  """Bounded lossless FIFO buffer (enqueue before dequeue, checks `Bottom`).
+
+  Stage-1 code calls `psyre.buffer(i_stream, i_p_stream, o_p_stream, size=1)`
+  returning `o_stream`; like all `@psyre_loop` Stage-2 kernels, `o_stream` is
+  passed first by `Scheduler`.
+
+  When `i_p_stream` is truthy, pulls from `i_stream` and enqueues into
+  `RingBuffer`; when `o_p_stream` is truthy, dequeues from `RingBuffer` and
+  pushes onto `o_stream`. Enqueue precedes dequeue so simultaneous truthy
+  `i_p_stream` and `o_p_stream` passes through instantaneously on a non-full
+  buffer (`BufferError` on overflow or underflow). Under `Semantics.KAHN`,
+  `builder.lower_resets` lifts any strictly subclocked `i_p_stream` or
+  `o_p_stream` to the buffer's execution clock before Stage-2 execution.
+  """
   buf = RingBuffer(size)
   while True:
     if (yield):
       buf = RingBuffer(size)
-    pull_p, push_p = await pull_all(i_p_stream, o_p_stream)
-    if pull_p:
+    write_p, read_p = await pull_all(i_p_stream, o_p_stream)
+    if write_p:
       buf.enqueue(await pull(i_stream))
-    if push_p:
+    if read_p:
       o_stream.push(buf.dequeue())
 
 

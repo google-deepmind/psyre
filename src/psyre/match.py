@@ -225,9 +225,38 @@ def _lower_arms(builder: GraphBuilder) -> None:
   ) -> tuple[_StepKey, ...]:
     # Zero-input stateless nodes carry no input to emit `Absent`, so they run
     # on `BASE_CLOCK` and are sampled downstream.
-    base_steps = (
+    arm_steps = (
         scopes_to_steps(node.arms) if (node.is_stateful or inputs) else ()
     )
+    if node.is_primitive('buffer') and len(inputs) >= 3:
+      ip_s, op_s = inputs[1], inputs[2]
+      if not graph.is_polymorphic_static(op_s):
+        op_steps = stream_steps.get(op_s.id, ())
+        if len(arm_steps) > len(op_steps) and _steps_prefix(
+            op_steps, arm_steps
+        ):
+          op_steps = arm_steps
+      elif not graph.is_polymorphic_static(ip_s):
+        op_steps = stream_steps.get(ip_s.id, ())
+        if len(arm_steps) > len(op_steps) and _steps_prefix(
+            op_steps, arm_steps
+        ):
+          op_steps = arm_steps
+      else:
+        op_steps = arm_steps
+        if resets:
+          rst_steps = [
+              r_steps
+              for r in resets
+              if not graph.is_polymorphic_static(r)
+              and len(r_steps := stream_steps.get(r.id, ())) > len(op_steps)
+              and r_steps[: len(op_steps)] == op_steps
+          ]
+          if rst_steps:
+            op_steps = max(rst_steps, key=len)
+      extra_step = selector_step(op_s, None, base_steps=op_steps)
+      return op_steps if extra_step is None else op_steps + (extra_step,)
+    base_steps = arm_steps
     has_concrete_input = False
     for h in node.rate_inputs():
       if not graph.is_polymorphic_static(h):
@@ -253,8 +282,6 @@ def _lower_arms(builder: GraphBuilder) -> None:
           op=node.op,
           base_steps=base_steps,
       )
-    elif node.is_primitive('buffer') and len(inputs) >= 3:
-      extra_step = selector_step(inputs[2], None, base_steps=base_steps)
     return base_steps if extra_step is None else base_steps + (extra_step,)
 
   initial_nodes = list(graph.nodes)

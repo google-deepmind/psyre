@@ -377,6 +377,21 @@ class KahnTest(absltest.TestCase):
     size_two = Scheduler.run(inner, horizon=7, semantics=Semantics.KAHN)
     self.assertEqual(size_two, [10, 20, 30, 40])
 
+    # Simultaneous write (`i_p_stream=True`) and read (`o_p_stream=True`) passes
+    # through instantaneously on a size=1 empty buffer via keyword arguments.
+    def passthrough():
+      return buffer(
+          i_stream=[10, 20, 30],
+          i_p_stream=[True, False, True, True],
+          o_p_stream=[True, False, True, True],
+          size=1,
+      )
+
+    self.assertEqual(
+        Scheduler.run(passthrough, horizon=4, semantics=Semantics.KAHN),
+        [10, 20, 30],
+    )
+
     # Valid `None` stream values flow cleanly through `buffer` in KAHN.
     def none_payload():
       inp = [None, 20, None, 40]

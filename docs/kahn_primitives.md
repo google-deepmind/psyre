@@ -60,10 +60,15 @@ because they change token counts instead of emitting `Absent`:
   `arm_streams[lookup(tag)]`. Unselected arm streams are never pulled or skipped
   because they carry no `Absent` placeholders.
 - **`buffer`**: Backed by [`RingBuffer(size)`](common.md#strict-lossless-ringbuffer)
-  (reset on truthy `start`). Pulls `(pull_p, push_p)` and enforces strict
-  pull-before-push (`BufferError` on overflow/underflow): if `pull_p` is truthy,
-  pulls `i_stream` into the ring buffer (does *not* skip `i_stream` when falsy);
-  if `push_p` is truthy, emits `buf.push()` (emits **nothing** when falsy).
+  (reset on truthy `start`). Pulls `(i_p_stream, o_p_stream)` and enforces
+  strict **write (`enqueue`) before read (`dequeue`)** (`BufferError` on
+  overflow/underflow, allowing instantaneous pass-through on simultaneous
+  write+read when non-full): if `i_p_stream` is truthy, pulls `i_stream` and
+  writes into the ring buffer (does *not* skip `i_stream` when falsy); if
+  `o_p_stream` is truthy, reads `buf.dequeue()` and pushes onto `o_stream`
+  (emits **nothing** when falsy). When `i_p_stream` or `o_p_stream` lies on a
+  strict subclock of the buffer's execution clock, `builder.lower_resets` lifts
+  it via nested `merge(..., False)` before Stage-2 execution.
 
 ## Public API Reference
 

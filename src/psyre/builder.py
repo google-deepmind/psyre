@@ -512,6 +512,16 @@ def requires_clock_analysis(graph: Graph) -> bool:
       for n in graph.nodes
   ):
     return True
+  if any(
+      n.is_primitive('buffer')
+      and len(n.inputs) >= 3
+      and (
+          n.inputs[1].id in subclocked_streams
+          or n.inputs[2].id in subclocked_streams
+      )
+      for n in graph.nodes
+  ):
+    return True
 
   for node in graph.nodes:
     if node.id not in subclocked_nodes:
@@ -564,11 +574,14 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
   * Under `Semantics.KAHN`, `static_stream` caps port 0 of subclocked
     `merge`/`when`/`whennot`/`post` nodes, predicate ports 1 and 2 of subclocked
     `buffer` nodes, stateless nodes whose inputs are all polymorphic static, and
-    stateful nodes whose resets are all polymorphic static, and any `current`
-    node whose dynamic data input port 1 lives on a strict subclock of
+    stateful nodes whose resets are all polymorphic static; any `current` node
+    whose dynamic data input port 1 lives on a strict subclock of
     `clocks.node_clock(node)` is lowered via nested `merge` + presence-gated
-    control back to `node_clock`, ensuring finite-horizon token counts match
-    `SYNC` under `Absent`/`Bottom` elision (`present_values`).
+    control back to `node_clock`; and any `buffer` node whose dynamic predicate
+    port 1 (`i_p_stream`) or 2 (`o_p_stream`) lives on a strict subclock of
+    `clocks.node_clock(node)` is lifted back to `node_clock` via nested
+    `merge(..., False)`, ensuring finite-horizon token counts match `SYNC` under
+    `Absent`/`Bottom` elision (`present_values`).
 
   Leaves `graph` unmodified, returning it directly when no lowering is needed.
   Calling `lower_resets(lowered, check_clocks(lowered))` on the result is a
@@ -661,11 +674,27 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
       and not graph.is_polymorphic_static(n.inputs[1])
       and clocks.stream_clock(n.inputs[1]) != clocks.node_clock(n)
   }
+  subclock_buffers: dict[int, tuple[bool, bool]] = {}
+  if semantics == Semantics.KAHN:
+    for n in graph.nodes:
+      if n.is_primitive('buffer') and len(n.inputs) >= 3:
+        n_clk = clocks.node_clock(n)
+        lift_ip = (
+            not graph.is_polymorphic_static(n.inputs[1])
+            and clocks.stream_clock(n.inputs[1]) != n_clk
+        )
+        lift_op = (
+            not graph.is_polymorphic_static(n.inputs[2])
+            and clocks.stream_clock(n.inputs[2]) != n_clk
+        )
+        if lift_ip or lift_op:
+          subclock_buffers[n.id] = (lift_ip, lift_op)
   if not (
       needs_reset_lowering
       or node_static_inputs
       or node_static_resets
       or subclock_currents
+      or subclock_buffers
   ):
     graph.mark_resets_lowered(semantics)
     return graph
@@ -783,6 +812,30 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
     result = (lifted, present)
     lifted_currents[key] = result
     return result
+
+  lifted_bools: dict[tuple[int, Clock], Stream] = {}
+
+  def lift_subclock_bool(
+      src: Stream, target_clk: Clock, src_clk: Clock
+  ) -> Stream:
+    """Lifts predicate `src` from `src_clk` to `target_clk` (False absent)."""
+    key = (src.id, target_clk)
+    cached = lifted_bools.get(key)
+    if cached is not None:
+      return cached
+    steps = src_clk.steps[len(target_clk) :]
+    prefixes: list[Clock] = [target_clk]
+    for step in steps[:-1]:
+      prefixes.append(prefixes[-1].on(step))
+    lifted = src
+    for parent_clk, step in reversed(list(zip(prefixes, steps))):
+      ws = step.to_when_selector()
+      sel = align(step.selector, parent_clk, latch=False)
+      with CapturedEnv(arms=clock_arms(parent_clk)).restore():
+        lifted = _mux_step(sel, ws, lifted, False)
+      lowered.mark_lifted_bool_merge(lifted)
+    lifted_bools[key] = lifted
+    return lifted
 
   def activation_const(clk: Clock, value: bool = False) -> Stream:
     base = base_bool_consts.get(value)
@@ -941,6 +994,21 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
             else:
               eff_b = ifthenelse(b_port, present, False)
           new_inputs = (eff_b, lifted_i, *new_inputs[2:])
+          inputs_changed = True
+        if orig_node.id in subclock_buffers:
+          node_clk = clocks.node_clock(orig_node)
+          lift_ip, lift_op = subclock_buffers[orig_node.id]
+          eff_ip = new_inputs[1]
+          if lift_ip:
+            eff_ip = lift_subclock_bool(
+                eff_ip, node_clk, clocks.stream_clock(orig_node.inputs[1])
+            )
+          eff_op = new_inputs[2]
+          if lift_op:
+            eff_op = lift_subclock_bool(
+                eff_op, node_clk, clocks.stream_clock(orig_node.inputs[2])
+            )
+          new_inputs = (new_inputs[0], eff_ip, eff_op, *new_inputs[3:])
           inputs_changed = True
 
         new_resets = cloned_node.resets

@@ -241,6 +241,21 @@ class SyncTest(absltest.TestCase):
         size_two, [Absent, Absent, 10, 20, Absent, 30, 40]
     )
 
+    # Simultaneous write (`i_p_stream=True`) and read (`o_p_stream=True`) passes
+    # through instantaneously on a size=1 empty buffer via keyword arguments.
+    def passthrough():
+      return buffer(
+          i_stream=[10, 20, 30],
+          i_p_stream=[True, False, True, True],
+          o_p_stream=[True, False, True, True],
+          size=1,
+      )
+
+    self.assertEqual(
+        Scheduler.run(passthrough, horizon=4, semantics=Semantics.SYNC),
+        [10, Absent, 20, 30],
+    )
+
     # Valid `None` stream values flow cleanly through RingBuffer (distinct from
     # empty `Bottom` slots).
     def none_payload():

@@ -2906,7 +2906,10 @@ class GraphTest(absltest.TestCase):
     for fn, params in (
         (psyre.fby, ['init', 'x', 'n', 'name']),
         (psyre.when, ['c', 'i', 'values', 'negated', 'selector', 'name']),
-        (psyre.buffer, ['i', 'pull_p', 'push_p', 'size', 'name']),
+        (
+            psyre.buffer,
+            ['i_stream', 'i_p_stream', 'o_p_stream', 'size', 'name'],
+        ),
         (psyre.current, ['b', 'i', 'default', 'name']),
     ):
       self.assertEqual(list(inspect.signature(fn).parameters), params)

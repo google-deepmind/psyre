@@ -633,15 +633,27 @@ def prepare_post(
 
 
 def prepare_buffer(
-    i: Any,
-    pull_p: Any,
-    push_p: Any,
+    i_stream: Any,
+    i_p_stream: Any,
+    o_p_stream: Any,
     size: int = 1,
 ) -> tuple[tuple[Any, ...], dict[str, Any]]:
-  """Validates `buffer` arguments and returns positional stream ports."""
+  """Validates `buffer` arguments and returns positional stream ports.
+
+  Args:
+    i_stream: Input data stream clocked on `clk(i_p_stream) on i_p_stream`.
+    i_p_stream: Write/enqueue predicate stream; when truthy, pulls from
+      `i_stream` and writes into the ring buffer.
+    o_p_stream: Read/dequeue predicate stream; when truthy, reads from the ring
+      buffer and pushes onto the output stream `o_stream`.
+    size: Positive fixed capacity of the ring buffer (`size >= 1`).
+
+  Returns:
+    `((i_stream, i_p_stream, o_p_stream), {'size': size})`.
+  """
   if not is_int_ge(size, 1):
     raise ValueError(f'buffer size must be >= 1, got {size!r}.')
-  return (i, pull_p, push_p), {'size': size}
+  return (i_stream, i_p_stream, o_p_stream), {'size': size}
 
 
 def prepare_whennot(
@@ -738,18 +750,23 @@ class RingBuffer:
   """Strict fixed-capacity ring buffer for the `buffer` primitive.
 
   Circular-slice invariant: live buffered items (`slot is not Bottom`) always
-  occupy the contiguous modular range `[push_idx, pull_idx) mod size`. Storing
-  `Bottom` in empty/drained slots separates an empty slot from a valid buffered
-  `None` payload *and* distinguishes empty (`slots[push_idx] is Bottom`) from
-  full (`slots[pull_idx] is not Bottom`) when `pull_idx == push_idx` without a
-  separate occupancy counter.
+  occupy the contiguous modular range `[push_idx, pull_idx) mod size`, where
+  `pull_idx` is the write (enqueue) cursor and `push_idx` is the read (dequeue)
+  cursor. Storing `Bottom` in empty/drained slots separates an empty slot from a
+  valid buffered `None` payload *and* distinguishes empty
+  (`slots[push_idx] is Bottom`) from full (`slots[pull_idx] is not Bottom`) when
+  `pull_idx == push_idx` without a separate occupancy counter.
 
-  Both `sync_primitives.buffer` and `kahn_primitives.buffer` execute `pull`
-  *before* `push` on each active tick, so a full buffer of capacity `size`
-  cannot accept a simultaneous `pull` and `push` (raises `BufferError`).
-  `pull()` rejects `Absent`/`Bottom` and raises `BufferError` on overflow;
-  `push()` resets the popped slot to `Bottom` and raises `BufferError` on
-  underflow so `Bottom` never escapes the buffer.
+  Both `sync_primitives.buffer` and `kahn_primitives.buffer` write (`enqueue`)
+  from `i_stream` *before* reading (`dequeue`) to `o_stream` on each active
+  tick. Therefore simultaneous write and read on an empty (or non-full) buffer
+  passes the written value through instantaneously on the same tick, whereas a
+  full buffer of capacity `size` cannot accept a simultaneous write and read
+  (raises `BufferError`). `enqueue()` rejects `Absent`/`Bottom` and raises
+  `BufferError` on overflow; `dequeue()` resets the popped slot to `Bottom` and
+  raises `BufferError` on underflow so `Bottom` never escapes the buffer.
+  `pull`/`push` are compatibility aliases matching the stream-port perspective
+  (pull from `i_stream` into the buffer; push from the buffer to `o_stream`).
   """
 
   def __init__(self, size: int = 1):
@@ -1859,9 +1876,14 @@ def make_primitive(
 buffer = make_primitive(
     'buffer',
     doc=(
-        'Bounded FIFO buffer `buffer(i, pull_p, push_p, size=1)` with '
-        'pull-before-push ordering; raises `BufferError` on '
-        'overflow/underflow.'
+        'Bounded lossless FIFO `buffer(i_stream, i_p_stream, o_p_stream, '
+        'size=1)`: writes (enqueues) from `i_stream` when `i_p_stream` is '
+        'truthy and reads (dequeues) to `o_stream` when `o_p_stream` is '
+        'truthy. Enqueue precedes dequeue on each tick, so simultaneous truthy '
+        '`i_p_stream` and `o_p_stream` passes through instantaneously on a '
+        'non-full buffer (and raises `BufferError` on overflow or underflow). '
+        '`i_stream` is clocked on `clk(i_p_stream) on i_p_stream` and the '
+        'returned `o_stream` on `clk(o_p_stream) on o_p_stream`.'
     ),
     signature=_sig_from(prepare_buffer),
 )
