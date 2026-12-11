@@ -834,7 +834,7 @@ class PervasivesTest(absltest.TestCase):
           semantics=Semantics.SYNC,
       )
 
-    # Unsampled base-clock producer (`counter()`) instead of `. on ip` is
+    # Unsampled base-clock producer (`counter()`) instead of `clock(ip)` is
     # rejected by check_clocks just like primitive `buffer`:
     def bad_clock():
       ip = Stream([True, False, True, False])

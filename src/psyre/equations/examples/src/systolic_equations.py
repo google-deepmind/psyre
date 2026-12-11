@@ -17,6 +17,9 @@ Note: Everything under `psyre/equations/` is experimental; APIs and internals
 may change without notice. Replicates `examples/src/systolic.py` without
 explicit `lambda:` thunks in `systolic_pe`, reusing the decoupled hardware
 wrapper and clock-synchronized software layer from `examples/src/systolic.py`.
+Stage-1 `@psyre_node` signatures (`check_clocks(g).format_node_signatures()`)
+match `examples/src/systolic.py` verbatim across all 6 top-level scopes and all
+16 `systolic_array/pe_r_c [systolic_pe]` cells.
 """
 
 from collections.abc import Sequence

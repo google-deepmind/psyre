@@ -259,13 +259,34 @@ class SystolicTest(absltest.TestCase):
           any(n.name.startswith(scope) for n in g.nodes),
           f'Missing @psyre_node scope {scope!r}',
       )
-    # Verify strict nearest-neighbor systolic topology: no nodes outside PEs,
-    # data/wavefront inputs enter only row 0 / col 0, and outputs exit only
-    # from the South edge (row 3).
-    self.assertTrue(
-        all(len(name.split('/')) >= 3 for name in hw_names),
-        f'Unexpected top-level systolic_array nodes: {hw_names}',
+    # Verify strict nearest-neighbor systolic topology on the unoptimized graph
+    # (no nodes outside PEs), and verify that cross-scope CSE on the optimized
+    # graph only hoists pure combinational shared nodes to `systolic_array/`
+    # while keeping all stateful PE nodes and inter-PE edges strictly local and
+    # nearest-neighbor.
+    g_raw = build_graph(
+        lambda: mod.systolic_system(
+            [mod.MatmulJob(mod.SystolicMode.OS, _A0, _B0)]
+        ),
+        optimize=False,
     )
+    hw_raw_names = [
+        n.name for n in g_raw.nodes if n.name.startswith('systolic_array/')
+    ]
+    self.assertTrue(
+        all(len(name.split('/')) >= 3 for name in hw_raw_names),
+        f'Unexpected top-level unoptimized systolic nodes: {hw_raw_names}',
+    )
+    for n in g.nodes:
+      if n.name.startswith('systolic_array/') and len(n.name.split('/')) < 3:
+        self.assertFalse(
+            n.is_stateful,
+            f'Unexpected stateful top-level systolic_array node: {n.name}',
+        )
+        self.assertNotEmpty(
+            n.cse_scope_ids,
+            f'Unexpected non-CSE top-level systolic_array node: {n.name}',
+        )
     boundary_in_ids = {
         s.id
         for s in (
@@ -301,7 +322,9 @@ class SystolicTest(absltest.TestCase):
         elif s.id in boundary_in_ids:
           self.assertTrue(r == 0 or c == 0)
       for cons in g.consumers(n.output):
-        if not cons.name.startswith('systolic_array/pe_'):
+        if not cons.name.startswith('systolic_array/pe_') and not (
+            cons.name.startswith('systolic_array/') and cons.cse_scope_ids
+        ):
           self.assertEqual(
               r,
               mod.ARRAY_SIZE - 1,
@@ -498,6 +521,107 @@ class SystolicTest(absltest.TestCase):
     self.assertEqual(present_values(kahn_ver), present_values(sync_ver))
     self.assertEqual(present_values(kahn_act), present_values(sync_act))
     self.assertEqual(present_values(kahn_ver), [True, True])
+
+  def test_stage1_node_signatures_and_subgraph_dumps(self):
+    mod = self.MOD
+    g = build_graph(
+        lambda: mod.systolic_system(
+            [mod.MatmulJob(mod.SystolicMode.OS, _A0, _B0)]
+        )
+    )
+    clks = check_clocks(g)
+    pe_paths: list[str] = []
+    for i in range(mod.ARRAY_SIZE):
+      for j in range(mod.ARRAY_SIZE):
+        pe_paths.append(f'systolic_array/pe_{i}_{j}')
+    self.assertEqual(
+        [s.path for s in g.node_scopes],
+        [
+            'host_job_source',
+            'software_feed',
+            'software_controller',
+            'systolic_array',
+            *pe_paths,
+            'software_drain',
+            'host_verify',
+        ],
+    )
+
+    # Top-level module boundary clocks in dependent clock syntax.
+    src_sig = clks.node_signature('host_job_source')
+    self.assertEqual(
+        [(p.name, p.clock_expr) for p in src_sig.inputs],
+        [('fetch_job', 'base')],
+    )
+    self.assertEqual(
+        [(p.name, p.clock_expr) for p in src_sig.outputs],
+        [
+            ('fetched_job', 'clock(software_controller/fetch_job)'),
+            ('job_launch', 'base'),
+            ('expected_matrix', 'clock(host_job_source/job_launch)'),
+        ],
+    )
+    self.assertEmpty(src_sig.captured)
+
+    ctrl_sig = clks.node_signature('software_controller')
+    self.assertEmpty(ctrl_sig.captured)
+    self.assertEqual(
+        [(p.name, p.clock_expr) for p in ctrl_sig.outputs],
+        [
+            ('control.mode', 'base'),
+            ('control.load_weights', 'base'),
+            ('input_valid', 'base'),
+            ('fetch_job', 'base'),
+        ],
+    )
+
+    drain_sig = clks.node_signature('software_drain')
+    self.assertEqual(
+        [(p.name, p.clock_expr) for p in drain_sig.outputs],
+        [
+            ('matrix_ready', 'base'),
+            ('actual_matrix', 'clock(software_drain/matrix_ready)'),
+        ],
+    )
+
+    ver_sig = clks.node_signature('host_verify')
+    self.assertEqual(
+        [(p.name, p.clock_expr) for p in ver_sig.inputs],
+        [
+            ('actual_matrix', 'clock(software_drain/matrix_ready)'),
+            ('matrix_ready', 'base'),
+            ('expected_on_launch', 'clock(host_job_source/job_launch)'),
+            ('job_launch', 'base'),
+        ],
+    )
+    self.assertEqual(
+        [(p.name, p.clock_expr) for p in ver_sig.outputs],
+        [('verified', 'clock(software_drain/matrix_ready)')],
+    )
+
+    # Corner PE `pe_3_3` has its unused East/South registers pruned by DCE.
+    pe00 = clks.scope_subgraph('systolic_array/pe_0_0')
+    pe33 = clks.scope_subgraph('systolic_array/pe_3_3')
+    self.assertLen([n for n in pe00.nodes if n.op == 'fby'], 4)
+    self.assertLen([n for n in pe33.nodes if n.op == 'fby'], 2)
+    self.assertEqual(
+        [(p.name, p.clock_expr) for p in pe33.signature.outputs[:2]],
+        [('row_out', '<pruned>'), ('col_out', '<pruned>')],
+    )
+
+    # Subgraph dump of `host_verify` exposes its FIFO rate transition.
+    ver_dump = clks.format_node_signature('host_verify', include_subgraph=True)
+    self.assertIn('@psyre_node host_verify(', ver_dump)
+    self.assertIn(
+        'expected_fifo = buffer(expected_on_launch : '
+        'clock(host_job_source/job_launch), job_launch, matrix_ready, size=4)',
+        ver_dump,
+    )
+    self.assertIn(
+        '-> verified : clock(software_drain/matrix_ready)  at '
+        'clock(software_drain/matrix_ready)',
+        ver_dump,
+    )
 
 
 if __name__ == '__main__':

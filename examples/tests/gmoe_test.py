@@ -187,9 +187,9 @@ class GmoeTest(absltest.TestCase):
     _assert_no_post_nodes(self, graph)
     traces = Scheduler.run_graph(graph, horizon=8, clocks=clocks)
 
-    self.assertEqual(str(clocks.stream_clock(graph.output['o1'])), '. on c1')
-    self.assertEqual(str(clocks.stream_clock(graph.output['o2'])), '. on c2')
-    self.assertEqual(str(clocks.stream_clock(graph.output['o3'])), '. on c3')
+    self.assertEqual(str(clocks.stream_clock(graph.output['o1'])), 'clock(c1)')
+    self.assertEqual(str(clocks.stream_clock(graph.output['o2'])), 'clock(c2)')
+    self.assertEqual(str(clocks.stream_clock(graph.output['o3'])), 'clock(c3)')
 
     self.assertEqual(
         traces['o1'], [3.0, Absent, 7.0, Absent, 11.0, Absent, 5.0, Absent]
@@ -1093,6 +1093,129 @@ class GmoeTest(absltest.TestCase):
     )
     self.assertEmpty(
         [n.name for n in Scheduler.graph.nodes if '__getitem__' in n.name]
+    )
+
+  def test_stage1_node_signatures_and_subgraph_dumps(self):
+    gmoe_mod = self.GMOE
+
+    # 1. Fixed GMoE demo: zero-node `gating_network` + 3 subclocked experts.
+    g_demo = build_graph(gmoe_mod.mixture_of_experts_demo)
+    c_demo = check_clocks(g_demo)
+    self.assertEqual(
+        c_demo.format_node_signatures(),
+        '\n'.join((
+            (
+                '@psyre_node gating_network [fixed_gating_network](x: ?a) -> '
+                '(g1: ?b, g2: ?c, g3: ?d)'
+            ),
+            (
+                '@psyre_node expert1 [demo_expert1](x_sub: clock(c1)) -> '
+                '(o1: clock(c1))'
+            ),
+            (
+                '@psyre_node expert2 [demo_expert2](x_sub: clock(c2)) -> '
+                '(o2: clock(c2))'
+            ),
+            (
+                '@psyre_node expert3 [demo_expert3](x_sub: clock(c3)) -> '
+                '(o3: clock(c3))'
+            ),
+        )),
+    )
+    self.assertEqual(c_demo.node_signature('gating_network').node_count, 0)
+    e1_dump = c_demo.format_node_signature('expert1', include_subgraph=True)
+    self.assertIn('nodes (2):', e1_dump)
+    self.assertIn('-> o1 : clock(c1)  at clock(c1)', e1_dump)
+
+    # 2. Hierarchical TRAINING automaton: nested `GRAD_DESCENT >> clock(c{k})`.
+    samples = _build_hierarchical_dataset()
+    g_train = build_graph(
+        lambda: gmoe_mod.hierarchical_model(
+            dataset=samples,
+            initial_mode=gmoe_mod.Mode.TRAINING,
+            train_init_state=gmoe_mod.TrainingState.INIT_RANDOM,
+        )
+    )
+    c_train = check_clocks(g_train)
+    self.assertEqual(
+        [s.path for s in g_train.node_scopes],
+        [
+            'train/pass_gating_network',
+            'train/expert1/rnn_perceptron_rtrl',
+            'train/expert2/rnn_perceptron_rtrl',
+            'train/expert3/rnn_perceptron_rtrl',
+            'train/grad_pass_gating_network',
+        ],
+    )
+    gate_sig = c_train.node_signature('train/pass_gating_network')
+    self.assertEmpty(gate_sig.resets)
+    self.assertEmpty(gate_sig.captured)
+    self.assertEqual(
+        [(p.name, p.clock_expr) for p in gate_sig.outputs],
+        [('gates', "clock(train/pns == 'GRAD_DESCENT')")],
+    )
+    for k in (1, 2, 3):
+      e_sig = c_train.node_signature(f'train/expert{k}/rnn_perceptron_rtrl')
+      clk = f"clock(train/pns == 'GRAD_DESCENT') >> clock(c{k})"
+      self.assertEqual(
+          [(p.name, p.clock_expr) for p in e_sig.inputs],
+          [('x', clk), ('params', clk)],
+      )
+      self.assertEqual(
+          [(p.name, p.clock_expr) for p in e_sig.resets],
+          [(f'train/rst_e{k}', clk)],
+      )
+      self.assertEmpty(e_sig.captured)
+      self.assertEqual([p.clock_expr for p in e_sig.outputs], [clk])
+
+    # 3. Mode-switching hierarchical model: `gmoe_core` filters `BlockHandle`
+    #    `top` to `(top.run, top.x, top.y)` and chains `clock(top/run) >> clock(c{k})`.
+    init_p = _initial_chained_params(gmoe_mod)
+    g_sw = build_graph(
+        lambda: gmoe_mod.hierarchical_model(
+            dataset=samples,
+            params=init_p,
+            initial_mode=gmoe_mod.Mode.INFERENCE,
+            switch_mode=when(Stream(True), Stream.once(19)),
+            train_init_state=gmoe_mod.TrainingState.INIT_LOAD,
+        )
+    )
+    c_sw = check_clocks(g_sw)
+    core_sig = c_sw.node_signature('gmoe_core')
+    self.assertEqual(
+        [(p.name, p.clock_expr) for p in core_sig.inputs],
+        [
+            ('top.run', 'base'),
+            ('top.x', 'base'),
+            ('top.y', 'base'),
+            ('cur_params', 'base'),
+        ],
+    )
+    self.assertEqual(
+        [(p.name, p.clock_expr) for p in core_sig.outputs],
+        [('loss', 'base'), ('updated', 'base')],
+    )
+    self.assertEqual(
+        core_sig.child_scopes,
+        (
+            'gmoe_core/pass_gating_network',
+            'gmoe_core/expert1/rnn_perceptron_rtrl',
+            'gmoe_core/expert2/rnn_perceptron_rtrl',
+            'gmoe_core/expert3/rnn_perceptron_rtrl',
+            'gmoe_core/grad_pass_gating_network',
+        ),
+    )
+    e1_sw = c_sw.node_signature('gmoe_core/expert1/rnn_perceptron_rtrl')
+    self.assertEqual(
+        [(p.name, p.clock_expr) for p in e1_sw.inputs],
+        [
+            ('x', 'clock(top/run) >> clock(c1)'),
+            ('params', 'clock(top/run) >> clock(c1)'),
+        ],
+    )
+    self.assertEqual(
+        [p.clock_expr for p in e1_sw.resets],
+        ['clock(top/run)', 'clock(top/run) >> clock(c1)'],
     )
 
 

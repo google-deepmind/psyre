@@ -101,6 +101,34 @@ named `merge`, `when`, `fby`, `ifthenelse`, etc.:
   caller-supplied rate-prefix guards (`can_unwrap_when`, `can_unwrap_node`,
   `can_unwrap_poly`).
 
+### `@psyre_node` Scope Tracking (`NodeScope`)
+
+Every `@psyre_node` invocation during Stage-1 elaboration records an immutable
+`NodeScope` on `Graph.node_scopes` (preserving nested `parent_id`, formal
+`inputs`, formal `outputs`, and entry `resets`) and tags each created `Node`
+with its enclosing `node_scopes: tuple[tuple[int, int], ...]` (`(scope_id,
+reset_depth)` pairs):
+
+- **Zero-node pass-through scopes**: `@psyre_node` functions that emit no
+  primitive nodes (returning static or forwarded streams) are still recorded
+  and survive `retain_nodes()` whenever at least one of their outputs remains
+  live.
+- **Thunk & `BlockHandle` handling**: Deferred thunk arguments resolve through
+  `GraphBuilder`'s memoized thunk cache (never double-forcing side-effecting
+  thunks), and `BlockHandle` inputs are filtered to the fields actually read
+  inside the scope.
+- **Local vs. captured streams & resets**: `Graph.scope_resets()` isolates
+  enclosing resets active on scope entry (`node.resets[:entry_reset_depth]`,
+  filtering out constant-`False` and synthetic `when(..., False)` cadence
+  anchors by default), while `Graph.scope_captured_inputs()` reports only
+  genuine free external streams (excluding local named static streams recorded
+  via `set_stream_node_scopes` and compiler-inserted arm projections of formal
+  inputs).
+- **Preserved across rewrites**: `clone_unfinalized()`, `clone_streams()`,
+  `retain_nodes()`, and `psyre.jax.jit.fuse_jit_islands()` preserve live
+  `NodeScope` metadata and prune dead scopes whose nodes, outputs, and child
+  scopes are all dead.
+
 ### Cloning Utilities
 
 - `clone_unfinalized()`: Shallow-copies nodes and metadata while sharing
@@ -121,6 +149,26 @@ named `merge`, `when`, `fby`, `ifthenelse`, etc.:
 - `iter_output_leaves(value: Any) -> Iterator[Stream]`: Yields all `Stream`
   leaves of a validated output PyTree.
 
+### `NodeScope`
+
+Re-exported from top-level `psyre`.
+
+```python
+@dataclasses.dataclass(frozen=True)
+class NodeScope:
+    id: int
+    func_name: str
+    name: str
+    prefixes: tuple[str, ...]
+    parent_id: int | None
+    inputs: tuple[tuple[str, Stream], ...]
+    outputs: tuple[tuple[str, Stream], ...]
+    resets: tuple[Stream, ...] = ()
+```
+
+Immutable Stage-1 record of a `@psyre_node` invocation (`path` property joins
+`prefixes` with `'/'`).
+
 ### `Node`
 
 Re-exported from top-level `psyre`.
@@ -129,30 +177,43 @@ Re-exported from top-level `psyre`.
   `step_func: Callable`, `kwargs: dict[str, Any]`, `inputs: tuple[Stream, ...]`,
   `resets: tuple[Stream, ...]`, `is_stateful: bool`,
   `arms: tuple[ArmScope, ...]`, `prefixes: tuple[tuple[str, int], ...]`,
+  `node_scopes: tuple[tuple[int, int], ...]`,
   `merge_arms: tuple[tuple[ArmScope, ...], ...] | None`.
 - **Properties & methods**: `is_resolved`, `resolve(*, inputs, resets=())`,
   `input_streams()`, `rate_inputs()`, `is_primitive(*ops)`,
   `is_stream_op(*ops)`, `is_static_stream()`, `is_reset_latch()`,
   `builtin_op()`, `arms_at_reset(reset_index)`,
-  `prefixes_at_reset(reset_index)`, `value_forward_args(args=None)`,
-  `instantaneous_input_streams()`, `delayed_input_streams()`.
+  `prefixes_at_reset(reset_index)`, `scopes_at_reset(reset_index)`,
+  `value_forward_args(args=None)`, `instantaneous_input_streams()`,
+  `delayed_input_streams()`.
 
 ### `Graph`
 
 Re-exported from top-level `psyre`.
 
 - **Attribute & properties**: `semantics: Semantics | None`, `output`,
-  `nodes: tuple[Node, ...]`, `streams: tuple[Stream, ...]`, `is_finalized`.
+  `nodes: tuple[Node, ...]`, `node_scopes: tuple[NodeScope, ...]`,
+  `streams: tuple[Stream, ...]`, `is_finalized`.
 - **Construction & mutation**: `add_stream(stream)`, `add_node(...)`,
+  `add_node_scope(scope)`, `set_stream_node_scopes(stream, scope_ids)`,
   `rewire_node(node, *, inputs, resets=())`, `set_output(output)`,
   `mark_finalized()`, `pin_base_clock(stream)`,
   `mark_resets_lowered(semantics)`, `add_stream_name(stream, name)`,
   `replace_stream(old_stream, new_stream)`, `retain_nodes(live_nodes) -> int`.
 - **Cloning**: `clone_unfinalized()`, `clone_streams(*, exclude_ids=frozenset())`,
   `remap_arms(scopes, stream_map)`, `copy_node_into(node, stream_map, *, step_func=None, kwargs=None)`.
+- **`@psyre_node` scope queries & unclocked subgraph dump**:
+  `find_node_scopes(name=None)`, `resolve_node_scope(scope)`,
+  `scope_nodes(scope, *, recursive=True)`,
+  `scope_inputs(scope, *, live_only=True)`,
+  `scope_outputs(scope, *, live_only=True)`,
+  `scope_resets(scope, *, include_const_false=False)`,
+  `scope_captured_inputs(scope)`, `scope_streams(scope, *, recursive=True)`,
+  `format_subgraph(scope=None, *, recursive=True, indent='')`.
 - **Queries & lookups**: `require_finalized()`, `validate_node(node)`,
   `has_stream(stream)`, `is_base_clock_pinned(stream)`,
   `is_resets_lowered_for(semantics)`, `is_polymorphic_static(stream)`,
+  `is_const_false_reset(stream)`,
   `stream_names(stream)`, `is_explicit_stream_name(stream, name)`,
   `explicit_stream_names()`, `resolve_stream(stream)`,
   `resolve_stream_id(stream_id)`, `resolve_named_streams(names)`,

@@ -317,36 +317,42 @@ def _lower_arms(builder: GraphBuilder) -> None:
       val_stream: Stream,
       arm_prefix: tuple[ArmScope, ...],
       raw_pfxs: tuple[tuple[str, int], ...],
+      raw_scopes: tuple[tuple[int, int], ...] = (),
   ) -> Stream:
     raw_cond = resolve_scope_cond(arm)
     visit_stream(raw_cond)
     cond_s = (
-        lower_stream(raw_cond, arm_prefix, raw_pfxs)
+        lower_stream(raw_cond, arm_prefix, raw_pfxs, raw_scopes)
         if arm_prefix
         else raw_cond
     )
     pfx_names = tuple(p for p, _ in raw_pfxs)
+    scope_ids = tuple(sid for sid, _ in raw_scopes)
     bucket = when_cache.setdefault((cond_s.id, scopes_to_steps(arm_prefix)), [])
-    for c_sel, c_val, c_pfxs, c_out in bucket:
+    for c_sel, c_val, c_pfxs, c_scopes, c_out in bucket:
       if (
           c_sel == norm_sel
           and c_pfxs == pfx_names
+          and c_scopes == scope_ids
           and same_stream_or_const(c_val, val_stream)
       ):
         return c_out
     sel_obj = selector_from_norm(norm_sel, fallback=arm.selector)
-    with CapturedEnv(arms=arm_prefix, prefixes=raw_pfxs).restore():
+    with CapturedEnv(
+        arms=arm_prefix, prefixes=raw_pfxs, node_scopes=raw_scopes
+    ).restore():
       prev_len = len(graph.nodes)
       out_stream = emit_when_node(cond_s, val_stream, sel_obj)
       builder.resolve_pending_nodes(prev_len, resolve_stream)
       stream_steps[out_stream.id] = scopes_to_steps((*arm_prefix, arm))
-      bucket.append((norm_sel, val_stream, pfx_names, out_stream))
+      bucket.append((norm_sel, val_stream, pfx_names, scope_ids, out_stream))
       return out_stream
 
   def lower_stream(
       stream: Stream,
       target_arms: tuple[ArmScope, ...],
       raw_pfxs: tuple[tuple[str, int], ...],
+      raw_scopes: tuple[tuple[int, int], ...] = (),
   ) -> Stream:
     if graph.is_polymorphic_static(stream):
       return stream
@@ -366,6 +372,7 @@ def _lower_arms(builder: GraphBuilder) -> None:
     if d < len(target_steps) and target_steps[:d] == steps:
       prod = graph.producer(stream)
       prod_pfxs = prod.prefixes if prod is not None else ()
+      prod_scopes = prod.node_scopes if prod is not None else ()
       for idx, arm, _ in active_arms[d:]:
         # Keep the synthetic `when` node placed inside the narrowest enclosing
         # visualization hierarchy shared by the consumer (`raw_pfxs`) and either
@@ -378,6 +385,15 @@ def _lower_arms(builder: GraphBuilder) -> None:
             and raw_pfxs[: len(prod_pfxs)] == prod_pfxs
         ):
           arm_pfxs = prod_pfxs
+        arm_scopes = (
+            tuple(sc for sc in arm.node_scopes if sc in raw_scopes)
+            or arm.node_scopes
+        )
+        if (
+            len(prod_scopes) > len(arm_scopes)
+            and raw_scopes[: len(prod_scopes)] == prod_scopes
+        ):
+          arm_scopes = prod_scopes
         raw_cond = resolve_scope_cond(arm)
         norm_arm = graph.normalize_when_selector(raw_cond, arm.selector)
         stream = emit_when(
@@ -386,6 +402,7 @@ def _lower_arms(builder: GraphBuilder) -> None:
             stream,
             target_arms[:idx],
             arm_pfxs,
+            arm_scopes,
         )
     return stream
 
@@ -398,6 +415,7 @@ def _lower_arms(builder: GraphBuilder) -> None:
     node_arms = node.arms
     merge_stacks = node.merge_arms
     raw_pfxs = node.prefixes
+    raw_scopes = node.node_scopes
     for s in node.instantaneous_input_streams():
       visit_stream(s)
 
@@ -405,17 +423,21 @@ def _lower_arms(builder: GraphBuilder) -> None:
     new_inputs = list(orig_inputs)
     if merge_stacks is not None and node.is_primitive('merge'):
       if new_inputs:
-        new_inputs[0] = lower_stream(new_inputs[0], node_arms, raw_pfxs)
+        new_inputs[0] = lower_stream(
+            new_inputs[0], node_arms, raw_pfxs, raw_scopes
+        )
       for arm_idx, arm_stack_entry in enumerate(merge_stacks):
         port = arm_idx + 1
         if port < len(new_inputs):
           new_inputs[port] = lower_stream(
-              new_inputs[port], arm_stack_entry, raw_pfxs
+              new_inputs[port], arm_stack_entry, raw_pfxs, raw_scopes
           )
     elif node_arms and not node.is_primitive('pre'):
       inst_len = 1 if node.is_primitive('fby') else len(new_inputs)
       for i in range(min(inst_len, len(new_inputs))):
-        new_inputs[i] = lower_stream(new_inputs[i], node_arms, raw_pfxs)
+        new_inputs[i] = lower_stream(
+            new_inputs[i], node_arms, raw_pfxs, raw_scopes
+        )
 
     new_resets: list[Stream] = []
     if node.is_stateful and (node.resets or node_arms):
@@ -423,7 +445,8 @@ def _lower_arms(builder: GraphBuilder) -> None:
       for r_idx, r_s in enumerate(node.resets):
         r_arms = node.arms_at_reset(r_idx)
         r_pfxs = node.prefixes_at_reset(r_idx)
-        new_resets.append(lower_stream(r_s, r_arms, r_pfxs))
+        r_scopes = node.scopes_at_reset(r_idx)
+        new_resets.append(lower_stream(r_s, r_arms, r_pfxs, r_scopes))
         has_full_depth = has_full_depth or (
             not graph.is_polymorphic_static(r_s)
             and len(r_arms) == len(node_arms)
@@ -435,7 +458,9 @@ def _lower_arms(builder: GraphBuilder) -> None:
         if base_false is None:
           base_false = Stream(False)
           graph.pin_base_clock(base_false)
-        new_resets.append(lower_stream(base_false, node_arms, raw_pfxs))
+        new_resets.append(
+            lower_stream(base_false, node_arms, raw_pfxs, raw_scopes)
+        )
 
     if _streams_differ(new_inputs, orig_inputs) or _streams_differ(
         new_resets, node.resets
@@ -460,7 +485,9 @@ def _lower_arms(builder: GraphBuilder) -> None:
     if delayed_port >= len(node.inputs):
       continue
     delayed_s = node.inputs[delayed_port]
-    delayed_new = lower_stream(delayed_s, node.arms, node.prefixes)
+    delayed_new = lower_stream(
+        delayed_s, node.arms, node.prefixes, node.node_scopes
+    )
     if delayed_new is not delayed_s:
       new_inputs = list(node.inputs)
       new_inputs[delayed_port] = delayed_new
@@ -485,7 +512,9 @@ def _lower_arms(builder: GraphBuilder) -> None:
       cached = scope_cache.get(scope)
       if cached is None:
         raw_cond = resolve_scope_cond(scope)
-        cond_s = lower_stream(raw_cond, orig_arms[:idx], scope.prefixes)
+        cond_s = lower_stream(
+            raw_cond, orig_arms[:idx], scope.prefixes, scope.node_scopes
+        )
         cached = (
             scope
             if cond_s is raw_cond

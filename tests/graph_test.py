@@ -40,6 +40,7 @@ from psyre.common import (
     Bottom,
     LazyThunk,
     Semantics,
+    active_builder,
     active_scheduler,
     buffer,
     counter,
@@ -633,7 +634,7 @@ class GraphTest(absltest.TestCase):
       bool_idemp = (c & c) | (c | c)
       bool_dneg = ~~c
 
-      # Pure combinational CSE within same scope, preserved across prefixes:
+      # Pure combinational CSE breaks through `@psyre_node` boundaries:
       dup1 = x + y
       dup2 = x + y
       w1 = when(c, x)
@@ -663,10 +664,22 @@ class GraphTest(absltest.TestCase):
     # Only the non-degenerate merge remains, and duplicate when(c, x) is CSE'd:
     self.assertLen([n for n in opt_g.nodes if n.op == 'merge'], 1)
     self.assertLen([n for n in opt_g.nodes if n.op == 'when'], 1)
-    # Scoped @psyre_node ops stay distinct across box_a vs box_b:
+    # CSE breaks through @psyre_node boundaries, merging `box_a` and `box_b`
+    # with `dup1`/`dup2` into a single hoisted `__add__` at root:
     opt_names = [n.name for n in opt_g.nodes]
-    self.assertIn('box_a/__add__', opt_names)
-    self.assertIn('box_b/__add__', opt_names)
+    self.assertNotIn('box_a/__add__', opt_names)
+    self.assertNotIn('box_b/__add__', opt_names)
+    named_xy = opt_g.resolve_named_streams(('x', 'y'))
+    self.assertLen(
+        [
+            n
+            for n in opt_g.nodes
+            if n.op == '__add__'
+            and tuple(s.id for s in n.inputs)
+            == (named_xy['x'].id, named_xy['y'].id)
+        ],
+        1,
+    )
     # Results match unoptimized execution exactly:
     self.assertEqual(
         Scheduler.run_graph(opt_g, horizon=4),
@@ -866,14 +879,14 @@ class GraphTest(absltest.TestCase):
           m.m_s = merge(b, 5, 5)
           m.w_triv = when(Stream(True), seq)
           m.add_l = seq + 1
-          m.add_r = seq + 1  # CSE-eligible (same subclock `. on c`)
+          m.add_r = seq + 1  # CSE-eligible (same subclock `clock(c)`)
         with case(False):
           m.inv_c = False
           m.inv_d = False
           m.m_c = False
           m.m_s = 0
           m.w_triv = 0
-          m.add_l = seq + 1  # Distinct subclock `. on not c` (no CSE w/ above!)
+          m.add_l = seq + 1  # Distinct subclock `clock(~c)` (no CSE w/ above!)
           m.add_r = 0
       return (
           m.inv_c,
@@ -883,7 +896,7 @@ class GraphTest(absltest.TestCase):
           m.w_triv,
           m.add_l,
           m.add_r,
-          seq + 1,  # Base-clock `.` (distinct from both subclocks!)
+          seq + 1,  # Base-clock `base` (distinct from both subclocks!)
       )
 
     def bool_absorb_identity_symmetry():
@@ -989,7 +1002,7 @@ class GraphTest(absltest.TestCase):
     )
 
     # Same-subclock CSE keeps `add_l` / `add_r` shared (3 distinct `__add__`
-    # nodes: base `.`, `. on c`, and `. on not c`).
+    # nodes: `base`, `clock(c)`, and `clock(~c)`).
     g_sub = build_graph(
         subclock_static_preservation, semantics=Semantics.SYNC, optimize=True
     )
@@ -1663,7 +1676,7 @@ class GraphTest(absltest.TestCase):
             Scheduler.run_graph(g, horizon=7, clocks=clks), expected
         )
 
-    # Manual subclocked reset (`node.arms == ()`) resets on `. on c`.
+    # Manual subclocked reset (`node.arms == ()`) resets on `clock(c)`.
     def subclock_manual_reset():
       c = Stream([True, False, True, True, False, True])
       r = Stream([False, False, True, False, False, False])
@@ -3314,6 +3327,430 @@ class GraphTest(absltest.TestCase):
             ),
             expected_pe,
         )
+
+  def test_node_scope_tracking_queries_cloning_and_pruning(self):
+    # Verify public top-level re-exports.
+    for sym in (
+        'NodeScope',
+        'NodeSignature',
+        'PortClock',
+        'SubgraphInfo',
+        'SubgraphNodeInfo',
+        'SubgraphStreamInfo',
+        'format_clock_expr',
+        'format_clock_step_expr',
+    ):
+      self.assertTrue(hasattr(psyre, sym), f'Missing top-level export {sym}')
+
+    class _Pair(NamedTuple):
+      sum_out: Stream
+      unused: Stream
+
+    thunk_calls = 0
+
+    def scope_prog():
+      nonlocal thunk_calls
+      ext_free = Stream([10, 20, 30], name='ext_free')
+      rst_outer = Stream.once(2, name='rst_outer')
+
+      @psyre_node('passthrough')
+      def make_static(x):
+        del x
+        return Stream([1, 2, 3], name='pt_out')
+
+      @psyre_node('inner')
+      def inner_step(val, thunk_arg, *, local_rst):
+        local_flag = Stream.once(0, name='local_flag')
+        with reset(local_rst):
+          acc = fby(0, val + ext_free, name='acc')
+        return ifthenelse(local_flag, acc, thunk_arg, name='inner_out')
+
+      @psyre_node('outer')
+      def outer_step(a, b):
+        res = inner_step(a, b, local_rst=Stream.once(3, name='inner_rst'))
+        dead_branch = a + 999
+        return _Pair(sum_out=res + 1, unused=dead_branch)
+
+      @psyre_node('dead_scope')
+      def dead_step(a):
+        return a + 42
+
+      def side_effect_thunk():
+        nonlocal thunk_calls
+        thunk_calls += 1
+        return Stream([5, 6, 7], name='thunk_s')
+
+      x = counter(0, name='x')
+      pt = make_static(x)
+      _ = dead_step(x)
+      with reset(rst_outer):
+        out_pair = outer_step(x, side_effect_thunk)
+      return pt, out_pair.sum_out
+
+    g = build_graph(scope_prog, optimize=True)
+    # Side-effecting thunk argument must not be forced twice by scope capture.
+    self.assertEqual(thunk_calls, 1)
+
+    # Dead scope is pruned by DCE; live zero-node passthrough & nested survive.
+    paths = [s.path for s in g.node_scopes]
+    self.assertEqual(paths, ['passthrough', 'outer', 'outer/inner'])
+    self.assertNotIn('dead_scope', paths)
+
+    pt_scope = g.resolve_node_scope('passthrough')
+    outer_scope = g.resolve_node_scope('outer')
+    inner_scope = g.resolve_node_scope('outer/inner')
+    self.assertEqual(inner_scope.parent_id, outer_scope.id)
+    self.assertIs(g.resolve_node_scope('inner'), inner_scope)
+    self.assertIs(g.resolve_node_scope('inner_step'), inner_scope)
+    self.assertIs(g.resolve_node_scope(inner_scope), inner_scope)
+
+    with self.assertRaises(KeyError):
+      g.resolve_node_scope('nonexistent')
+
+    # Zero-node passthrough scope has 0 nodes and live static output.
+    self.assertEmpty(g.scope_nodes(pt_scope))
+    self.assertEqual([n for n, _ in g.scope_outputs(pt_scope)], ['pt_out'])
+
+    # `recursive=False` excludes child scope nodes; `recursive=True` includes.
+    outer_direct = g.scope_nodes(outer_scope, recursive=False)
+    outer_all = g.scope_nodes(outer_scope, recursive=True)
+    inner_nodes = g.scope_nodes(inner_scope, recursive=True)
+    self.assertGreater(len(outer_all), len(outer_direct))
+    self.assertLen(outer_all, len(outer_direct) + len(inner_nodes))
+
+    # `scope_outputs(live_only=False)` keeps DCE'd `unused`; `live_only=True`
+    # drops it.
+    self.assertEqual(
+        [n for n, _ in g.scope_outputs(outer_scope, live_only=False)],
+        ['sum_out', 'unused'],
+    )
+    self.assertEqual(
+        [n for n, _ in g.scope_outputs(outer_scope, live_only=True)],
+        ['sum_out'],
+    )
+
+    # Enclosing `rst_outer` appears in `scope_resets`; internal `local_rst`
+    # does NOT duplicate into `scope_resets`.
+    self.assertEqual(
+        [r.name for r in g.scope_resets(inner_scope)], ['rst_outer']
+    )
+    self.assertEqual(
+        [r.name for r in g.scope_resets(outer_scope)], ['rst_outer']
+    )
+
+    # Genuine captured `ext_free` appears in `scope_captured_inputs`; local
+    # named static stream `local_flag` does NOT.
+    self.assertEqual(
+        [c.name for c in g.scope_captured_inputs(inner_scope)], ['ext_free']
+    )
+    self.assertEqual(
+        [c.name for c in g.scope_captured_inputs(outer_scope)], ['ext_free']
+    )
+
+    # Unclocked `Graph.format_subgraph` works on both scopes and full graphs.
+    sub_txt = g.format_subgraph('outer/inner')
+    self.assertIn('@psyre_node outer/inner [inner_step]', sub_txt)
+    self.assertIn('streams (', sub_txt)
+    self.assertIn('nodes (', sub_txt)
+    full_txt = g.format_subgraph()
+    self.assertIn(f'graph ({len(g.nodes)} nodes)', full_txt)
+
+    # `clone_unfinalized` and `clone_streams` preserve scopes & stream scopes.
+    g_unfin = g.clone_unfinalized()
+    g_unfin.mark_finalized()
+    self.assertEqual([s.path for s in g_unfin.node_scopes], paths)
+    self.assertEqual(
+        [c.name for c in g_unfin.scope_captured_inputs('outer/inner')],
+        ['ext_free'],
+    )
+
+    g_cloned, s_map = g.clone_streams()
+    for node in g.nodes:
+      g_cloned.copy_node_into(node, s_map)
+    g_cloned.set_output(tuple(s_map[s.id] for s in g.output))
+    g_cloned.mark_finalized()
+    self.assertEqual([s.path for s in g_cloned.node_scopes], paths)
+    self.assertEqual(
+        [c.name for c in g_cloned.scope_captured_inputs('outer/inner')],
+        ['ext_free'],
+    )
+
+    # Ambiguous leaf scope names raise `ValueError` unless qualified by path.
+    def dup_scope_prog():
+      @psyre_node('dup')
+      def dup_fn(v):
+        return v + 1
+
+      x = counter(0)
+      return dup_fn(x), dup_fn(x + 2)
+
+    g_dup = build_graph(dup_scope_prog)
+    self.assertLen(g_dup.find_node_scopes('dup'), 2)
+    with self.assertRaisesRegex(ValueError, 'Ambiguous'):
+      g_dup.resolve_node_scope('dup')
+
+    # Exception raised inside a `@psyre_node` aborts its pending scope cleanly.
+    def abort_scope_prog():
+      @psyre_node('failing')
+      def bad(v):
+        _ = v + 1
+        raise RuntimeError('boom')
+
+      @psyre_node('good')
+      def ok(v):
+        return v + 2
+
+      x = counter(0)
+      try:
+        bad(x)
+      except RuntimeError:
+        pass
+      return ok(x)
+
+    g_abort = build_graph(abort_scope_prog)
+    self.assertEqual([s.path for s in g_abort.node_scopes], ['good'])
+
+  def test_node_scope_match_lowering_resets_thunks_and_cse_boundaries(self):
+    # 1. `match._lower_arms()` Pass 2 (delayed fby/pre) and Pass 3 (nested arm
+    #    selectors) preserve `node_scopes` without spurious captured inputs.
+    def match_pass2_pass3_prog():
+      c1 = Stream.on_base([True, False, True, True], name='c1')
+      c2 = Stream.on_base([True, True, False, True], name='c2')
+      x = counter(1, name='x')
+
+      @psyre_node('delayed_box')
+      def delayed_box(inp):
+        local_src = Stream.on_base([10, 20, 30, 40], name='local_src')
+        # Zero-input stateless node stays on BASE_CLOCK and gets delayed `when`
+        # lowered in Pass 2; inner `match` selector `c2` lowers in Pass 3.
+        with match(c1) as m1:
+          with case(True):
+            acc = fby(0, local_src, name='acc')
+            with match(c2) as m2:
+              with case(True):
+                m2.v = acc + inp
+              with case(False):
+                m2.v = acc
+            m1.out = m2.v
+          with case(False):
+            m1.out = 0
+        return m1.out
+
+      return delayed_box(x)
+
+    g_m = build_graph(match_pass2_pass3_prog, optimize=False)
+    box_scope = g_m.resolve_node_scope('delayed_box')
+    for nd in g_m.nodes:
+      if nd.prefixes and nd.prefixes[0][0] == 'delayed_box':
+        self.assertTrue(
+            any(sid == box_scope.id for sid, _ in nd.node_scopes),
+            f'Node {nd} has prefix delayed_box but missing node_scopes',
+        )
+    # `local_src` is local to `delayed_box`; only `c1` / `c2` are external.
+    cap_names = {c.name for c in g_m.scope_captured_inputs(box_scope)}
+    self.assertNotIn('local_src', cap_names)
+    self.assertEqual(
+        Scheduler.run_graph(g_m, horizon=4),
+        Scheduler.run(match_pass2_pass3_prog, horizon=4, optimize=True),
+    )
+
+    # 2. `Graph.scope_resets()` treats 0-node passthrough and combinational-only
+    #    `@psyre_node` scopes consistently inside `with reset(r):` -> `()`.
+    def stateless_reset_prog():
+      rst = Stream.on_base([False, True, False, False], name='rst')
+      x = counter(0, name='x')
+
+      @psyre_node('zero_node')
+      def zero_node(v):
+        return v
+
+      @psyre_node('comb_only')
+      def comb_only(v):
+        return v + 1
+
+      with reset(rst):
+        return zero_node(x), comb_only(x)
+
+    g_sr = build_graph(stateless_reset_prog, optimize=True)
+    self.assertEmpty(g_sr.scope_resets('zero_node'))
+    self.assertEmpty(g_sr.scope_resets('comb_only'))
+
+    # 3. `GraphBuilder._resolved_thunks` clears on finalize and validates thunk
+    #    identity rather than raw `id()` reuse.
+    builder = GraphBuilder(semantics=Semantics.SYNC)
+    tok = active_builder.set(builder)
+    try:
+      x_s = Stream.on_base([1, 2, 3], name='x')
+      y_s = Stream.on_base([10, 20, 30], name='y')
+      t1 = lambda: x_s
+      t2 = lambda: y_s
+      out_s = fby(0, t1, name='fb')
+      builder.bind_output(out_s)
+      builder.resolve_pending_nodes(0, GraphBuilder.resolve_stream)
+      # Simulate an `id()` collision where `t2` probes a cached slot held by t1.
+      builder._resolved_thunks[id(t2)] = (t1, x_s)  # pylint: disable=protected-access
+      self.assertIs(builder._resolve_scope_stream(t2), y_s)  # pylint: disable=protected-access
+      builder.finalize()
+      self.assertEmpty(builder._resolved_thunks)  # pylint: disable=protected-access
+    finally:
+      active_builder.reset(tok)
+
+    # 4. Duplicate-prefix `@psyre_node` calls stay isolated under
+    #    `optimize=False` (via `when_cache` scope keys) and share hoisted pure
+    #    ops under `optimize=True` (CSE breaks through `@psyre_node` walls).
+    def dup_box_prog():
+      c = Stream.on_base([True, False, True, False], name='c')
+      x = counter(1, name='x')
+
+      @psyre_node('dup')
+      def dup_fn(v):
+        with match(c) as m:
+          with case(True):
+            m.y = v + 10
+          with case(False):
+            m.y = 0
+        return m.y
+
+      return dup_fn(x), dup_fn(x)
+
+    g_unopt = build_graph(dup_box_prog, optimize=False)
+    self.assertLen([n for n in g_unopt.nodes if n.op == '__add__'], 2)
+    self.assertLen(
+        [n for n in g_unopt.nodes if n.name == 'dup/when'], 2
+    )
+    for sc in g_unopt.find_node_scopes('dup'):
+      # Each duplicate scope owns its own lowered `when` under `optimize=False`.
+      self.assertLen(
+          [n for n in g_unopt.scope_nodes(sc) if n.name == 'dup/when'], 1
+      )
+      self.assertEqual(
+          [s.name for s in g_unopt.scope_captured_inputs(sc)], ['c']
+      )
+
+    g_opt = build_graph(dup_box_prog, optimize=True)
+    # CSE breaks through both `@psyre_node('dup')` calls and hoists shared ops.
+    opt_adds = [n for n in g_opt.nodes if n.op == '__add__']
+    self.assertLen(opt_adds, 1)
+    self.assertEqual(opt_adds[0].node_scopes, ())
+    self.assertLen(opt_adds[0].cse_scope_ids, 2)
+    self.assertEqual(opt_adds[0].prefixes, (('dup', 0),))
+    self.assertEqual(
+        Scheduler.run_graph(g_opt, horizon=4),
+        Scheduler.run_graph(g_unopt, horizon=4),
+    )
+
+    # 5. Switch-guard factoring breaks through `@psyre_node` boundaries cleanly.
+    def cross_scope_factor_prog():
+      sel = Stream.on_base(['A', 'B', 'A', 'B'], name='sel')
+      guard = Stream.on_base([True, False, True, False], name='guard')
+      x = counter(1, name='x')
+
+      @psyre_node('arm_a')
+      def arm_a(g, v):
+        return ifthenelse(g, v, 0)
+
+      @psyre_node('arm_b')
+      def arm_b(g, v):
+        return ifthenelse(g, v + 1, 0)
+
+      return switch(sel, {'A': arm_a(guard, x), 'B': arm_b(guard, x)})
+
+    g_fac_raw = build_graph(cross_scope_factor_prog, optimize=False)
+    g_fac_opt = build_graph(cross_scope_factor_prog, optimize=True)
+    self.assertLen([n for n in g_fac_opt.nodes if n.op == 'ifthenelse'], 1)
+    self.assertEqual(
+        Scheduler.run_graph(g_fac_opt, horizon=4),
+        Scheduler.run_graph(g_fac_raw, horizon=4),
+    )
+
+    # 6. Cross-scope CSE hoisting avoids spurious captured ports while still
+    #    reporting genuine lexically-captured free streams inside hoisted ops.
+    def cse_capture_precision_prog():
+      x = counter(1, name='x')
+      ext_free = counter(100, name='ext_free')
+
+      @psyre_node('clean_a')
+      def clean_a(v):
+        return (v + 1) * 2
+
+      @psyre_node('clean_b')
+      def clean_b(v):
+        return (v + 1) * 3
+
+      @psyre_node('free_a')
+      def free_a(v):
+        return (v + ext_free) * 2
+
+      @psyre_node('free_b')
+      def free_b(v):
+        return (v + ext_free) * 3
+
+      return clean_a(x), clean_b(x), free_a(x), free_b(x)
+
+    g_cap = build_graph(cse_capture_precision_prog, optimize=True)
+    hoisted_adds = [n for n in g_cap.nodes if n.op == '__add__']
+    self.assertLen(hoisted_adds, 2)
+    for nd in hoisted_adds:
+      self.assertEqual(nd.node_scopes, ())
+      self.assertEqual(nd.prefixes, ())
+    self.assertEmpty(g_cap.scope_captured_inputs('clean_a'))
+    self.assertEmpty(g_cap.scope_captured_inputs('clean_b'))
+    self.assertEqual(
+        [s.name for s in g_cap.scope_captured_inputs('free_a')], ['ext_free']
+    )
+    self.assertEqual(
+        [s.name for s in g_cap.scope_captured_inputs('free_b')], ['ext_free']
+    )
+
+    # 7. `lower_resets` ignores source-less `base` nodes when computing a
+    #    subclocked `@psyre_node` scope's original clock, so `base`-clock
+    #    synthetic helpers (`reset_latch` / `when`) stay outside the scope and
+    #    preserve `NodeSignature.base_clock` and prefix activity clocks.
+    def sourceless_in_subclock_prog():
+      rst = Stream.on_base([False, True, False, False, False], name='rst')
+      cond = Stream.on_base([True, False, True, True, True], name='cond')
+      x = Stream.on_base([10, 20, 30, 40, 50], name='x')
+      p = Stream.periodic([], [1, 2])
+
+      @psyre_comb
+      def zero_in():
+        return 7
+
+      @psyre_node('sub_box')
+      def sub_box(v):
+        aux = zero_in()
+        acc = fby(0, v) + p
+        return acc, aux
+
+      with reset(rst):
+        y, aux_out = sub_box(when(cond, x))
+      return psyre.current(cond, y, default=-1), aux_out
+
+    g_sl = build_graph(sourceless_in_subclock_prog, optimize=True)
+    clks_sl = check_clocks(g_sl)
+    self.assertEqual(
+        clks_sl.node_signature('sub_box').base_clock_expr, 'clock(cond)'
+    )
+    low_sl = lower_resets(g_sl, clks_sl)
+    low_clks_sl = check_clocks(low_sl)
+    sig_after = low_clks_sl.node_signature('sub_box')
+    self.assertEqual(sig_after.base_clock_expr, 'clock(cond)')
+    self.assertEqual([r.name for r in sig_after.resets], ['rst'])
+    sub_scope = low_sl.resolve_node_scope('sub_box')
+    sub_ops = [n.op for n in low_sl.scope_nodes(sub_scope)]
+    self.assertNotIn('reset_latch', sub_ops)
+    self.assertNotIn('when', sub_ops)
+    self.assertIn('static_stream', sub_ops)
+    for nd in low_sl.nodes:
+      if nd.is_reset_latch() or nd.op == 'when':
+        self.assertFalse(
+            nd.prefixes and nd.prefixes[0][0] == 'sub_box',
+            f'base-clock synthetic helper {nd} leaked into sub_box prefixes',
+        )
+    self.assertEqual(
+        Scheduler.run_graph(low_sl, horizon=5, clocks=low_clks_sl),
+        ([1, 1, 2, 31, 42], [7, 7, 7, 7, 7]),
+    )
 
 
 if __name__ == '__main__':

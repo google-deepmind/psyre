@@ -33,6 +33,7 @@ from collections.abc import (
 )
 import contextlib
 import dataclasses
+import itertools
 from typing import Any
 
 # pylint: disable=g-importing-member,g-multiple-import
@@ -47,7 +48,9 @@ from psyre.clock import (
 from psyre.common import (
     Absent,
     ArmScope,
+    BlockHandle,
     CapturedEnv,
+    LazyThunk,
     MergeSelector,
     PrepareFn,
     Semantics,
@@ -58,19 +61,26 @@ from psyre.common import (
     arm_stack,
     callable_name,
     emit_when,
+    force_thunk,
     ifthenelse,
+    is_namedtuple,
     is_stateful_step_func,
     is_thunk,
     merge,
+    node_scope_stack,
     prefix_stack,
     pull,
     reset_stack,
     switch,
     when_selector_matches_const,
 )
-from psyre.graph import Graph, Node
+from psyre.graph import Graph, Node, NodeScope
 from psyre.optimization import optimize_graph
-from psyre.payload import BUILTIN_SCALAR_TYPES, is_array_object
+from psyre.payload import (
+    BUILTIN_SCALAR_TYPES,
+    decompose_registered_pytree,
+    is_array_object,
+)
 from psyre.static_stream import StaticSequence, StaticWord, static_stream
 from psyre.stream import Stream, StreamPort, resolve_stream
 
@@ -199,6 +209,120 @@ def _may_materialize_state(val: Any, seen: set[int] | None = None) -> bool:
     active.discard(obj_id)
 
 
+@dataclasses.dataclass
+class _PendingNodeScope:
+  """Unresolved `@psyre_node` invocation record held until `finalize()`."""
+
+  id: int
+  func_name: str
+  name: str
+  prefixes: tuple[str, ...]
+  parent_id: int | None
+  raw_inputs: tuple[tuple[str, Any, bool], ...]
+  raw_resets: tuple[Any, ...]
+  raw_outputs: tuple[tuple[str, Any, bool], ...] = ()
+  completed: bool = False
+
+
+def _extract_scope_leaves(
+    value: Any,
+    prefix: str,
+    *,
+    is_output: bool = False,
+    from_block_handle: bool = False,
+    seen: set[int] | None = None,
+) -> list[tuple[str, Any, bool]]:
+  """Flattens `Stream` and thunk leaves in a `@psyre_node` arg/return tree."""
+  if value is None:
+    return []
+  if isinstance(value, Stream) or is_thunk(value):
+    label = prefix or 'out'
+    return [(label, value, from_block_handle if not is_output else not prefix)]
+  if isinstance(value, BlockHandle):
+    ctx = value._ctx  # pylint: disable=protected-access
+    if not ctx.finalized:
+      return []
+    leaves: list[tuple[str, Any, bool]] = []
+    for key, item in value.items():
+      sub = f'{prefix}.{key}' if prefix else str(key)
+      leaves.extend(
+          _extract_scope_leaves(
+              item, sub, is_output=is_output, from_block_handle=True, seen=seen
+          )
+      )
+    if ctx.kind == 'automaton' and ctx.s_stream is not None:
+      sub = f'{prefix}.state' if prefix else 'state'
+      leaves.append((sub, ctx.s_stream, True))
+    return leaves
+  reg = decompose_registered_pytree(value)
+  if reg is None and not isinstance(value, (tuple, list, Mapping)):
+    return []
+  active = set() if seen is None else seen
+  obj_id = id(value)
+  if obj_id in active:
+    return []
+  active.add(obj_id)
+  try:
+    out: list[tuple[str, Any, bool]] = []
+    if is_namedtuple(value):
+      for field_name, item in zip(value._fields, value):
+        sub = f'{prefix}.{field_name}' if prefix else field_name
+        out.extend(
+            _extract_scope_leaves(
+                item,
+                sub,
+                is_output=is_output,
+                from_block_handle=from_block_handle,
+                seen=active,
+            )
+        )
+    elif reg is not None:
+      base = prefix or 'out'
+      for idx, item in enumerate(reg[1]):
+        out.extend(
+            _extract_scope_leaves(
+                item,
+                f'{base}[{idx}]',
+                is_output=is_output,
+                from_block_handle=from_block_handle,
+                seen=active,
+            )
+        )
+    elif isinstance(value, Mapping):
+      for key, item in value.items():
+        key_str = str(key)
+        sub = f'{prefix}.{key_str}' if prefix else key_str
+        out.extend(
+            _extract_scope_leaves(
+                item,
+                sub,
+                is_output=is_output,
+                from_block_handle=from_block_handle,
+                seen=active,
+            )
+        )
+    else:
+      base = prefix or 'out'
+      is_anon_root = is_output and not prefix
+      for idx, item in enumerate(value):
+        sub = f'{base}[{idx}]'
+        if is_anon_root and (isinstance(item, Stream) or is_thunk(item)):
+          out.append((sub, item, True))
+        else:
+          out.extend(
+              _extract_scope_leaves(
+                  item,
+                  sub,
+                  is_output=is_output,
+                  from_block_handle=from_block_handle,
+                  seen=active,
+              )
+          )
+    return out
+  finally:
+    active.discard(obj_id)
+
+
 class GraphBuilder:
   """Stage-1 builder constructing and finalizing a Psyre dataflow Graph."""
 
@@ -214,6 +338,10 @@ class GraphBuilder:
     """Initializes a fresh Stage-1 GraphBuilder."""
     self._graph = Graph(semantics=semantics) if graph is None else graph
     self._pending: dict[int, tuple[tuple[Any, ...], tuple[Any, ...]]] = {}
+    self._pending_scopes: list[_PendingNodeScope] = []
+    self._scope_by_id: dict[int, _PendingNodeScope] = {}
+    self._next_scope_id = 0
+    self._resolved_thunks: dict[int, tuple[Any, Stream]] = {}
     self._next_fsm_id = 0
     self.scoped_lasts: list[tuple[Stream, tuple[ArmScope, ...]]] = []
 
@@ -243,9 +371,59 @@ class GraphBuilder:
     self._next_fsm_id += 1
     return fsm_id
 
-  def add_stream(self, stream: Stream) -> Stream:
+  def add_stream(
+      self, stream: Stream, *, created_here: bool = False
+  ) -> Stream:
     """Registers a Stream in the underlying Graph and returns it."""
+    if created_here and not self._graph.has_stream(stream):
+      if scopes := tuple(sid for sid, _ in node_scope_stack.get()):
+        self._graph.set_stream_node_scopes(stream, scopes)
     return self._graph.add_stream(stream)
+
+  def begin_node_scope(
+      self,
+      *,
+      func_name: str,
+      name: str,
+      bound_inputs: Sequence[tuple[str, Any]],
+  ) -> int:
+    """Starts tracking a `@psyre_node` call and returns its unique scope ID."""
+    scope_id = self._next_scope_id
+    self._next_scope_id += 1
+    enclosing_pfxs = tuple(p for p, _ in prefix_stack.get())
+    enclosing_scopes = node_scope_stack.get()
+    parent_id = enclosing_scopes[-1][0] if enclosing_scopes else None
+    raw_inputs: list[tuple[str, Any, bool]] = []
+    for param_name, val in bound_inputs:
+      raw_inputs.extend(_extract_scope_leaves(val, param_name))
+    pending = _PendingNodeScope(
+        id=scope_id,
+        func_name=func_name,
+        name=name,
+        prefixes=(*enclosing_pfxs, name),
+        parent_id=parent_id,
+        raw_inputs=tuple(raw_inputs),
+        raw_resets=reset_stack.get(),
+    )
+    self._pending_scopes.append(pending)
+    self._scope_by_id[scope_id] = pending
+    return scope_id
+
+  def end_node_scope(self, scope_id: int, output: Any) -> None:
+    """Records the return value of a completed `@psyre_node` scope."""
+    pending = self._scope_by_id.get(scope_id)
+    if pending is None:
+      return
+    pending.raw_outputs = tuple(
+        _extract_scope_leaves(output, '', is_output=True)
+    )
+    pending.completed = True
+
+  def abort_node_scope(self, scope_id: int) -> None:
+    """Discards an aborted `@psyre_node` scope after an exception."""
+    pending = self._scope_by_id.pop(scope_id, None)
+    if pending is not None and pending in self._pending_scopes:
+      self._pending_scopes.remove(pending)
 
   def add_loop_node(
       self,
@@ -275,6 +453,7 @@ class GraphBuilder:
     is_stateful = is_stateful_step_func(step_func)
     arms = arm_stack.get()
     prefixes = prefix_stack.get()
+    node_scopes = node_scope_stack.get()
     if prefixes and name:
       prefix = '/'.join(p for p, _ in prefixes)
       if not name.startswith(f'{prefix}/'):
@@ -291,6 +470,7 @@ class GraphBuilder:
         is_stateful=is_stateful,
         arms=arms,
         prefixes=prefixes,
+        node_scopes=node_scopes,
     )
     self._pending[node.id] = (args, reset_stack.get())
     return o_stream
@@ -352,7 +532,14 @@ class GraphBuilder:
         if reset_index is None
         else node.prefixes_at_reset(reset_index)
     )
-    with CapturedEnv(arms=arms, prefixes=pfxs, resets=resets).restore():
+    scopes = (
+        node.node_scopes
+        if reset_index is None
+        else node.scopes_at_reset(reset_index)
+    )
+    with CapturedEnv(
+        arms=arms, prefixes=pfxs, resets=resets, node_scopes=scopes
+    ).restore():
       yield
 
   def bind_output(self, output: Any) -> None:
@@ -373,18 +560,144 @@ class GraphBuilder:
         if not node.is_resolved:
           raw_inputs, raw_resets = self._pending.pop(node.id, ((), ()))
           with self._enter_thunk(node, raw_resets):
-            inputs = _dedup_mux_arms(
-                node, tuple(resolve_fn(s) for s in raw_inputs)
-            )
+            resolved_in: list[Stream] = []
+            for raw_s in raw_inputs:
+              res_s = resolve_fn(raw_s)
+              if is_thunk(raw_s):
+                self._resolved_thunks[id(raw_s)] = (raw_s, res_s)
+              resolved_in.append(res_s)
+            inputs = _dedup_mux_arms(node, tuple(resolved_in))
           if node.is_stateful and raw_resets:
             resolved_resets: list[Stream] = []
             for r_idx, raw_r in enumerate(raw_resets):
               with self._enter_thunk(node, raw_resets, r_idx):
-                resolved_resets.append(resolve_fn(raw_r))
+                res_r = resolve_fn(raw_r)
+                if is_thunk(raw_r):
+                  self._resolved_thunks[id(raw_r)] = (raw_r, res_r)
+                resolved_resets.append(res_r)
             resets = tuple(resolved_resets)
           else:
             resets = ()
           self._graph.rewire_node(node, inputs=inputs, resets=resets)
+
+  def _resolve_scope_stream(self, raw_val: Any) -> Stream | None:
+    """Resolves a recorded scope stream or thunk without creating new nodes."""
+    if isinstance(raw_val, Stream):
+      return self._graph.resolve_stream(raw_val)
+    if not is_thunk(raw_val):
+      return None
+    cached = self._resolved_thunks.get(id(raw_val))
+    if cached is not None and cached[0] is raw_val:
+      return self._graph.resolve_stream(cached[1])
+    # Probe without an active builder so side-effecting thunks cannot emit
+    # duplicate Stage-1 nodes; pure references (e.g. `lambda: ctrl.fetch_job`)
+    # and memoized `LazyThunk`s resolve safely.
+    token = active_builder.set(None)
+    try:
+      forced = (
+          raw_val.__psyre_force__()
+          if isinstance(raw_val, LazyThunk)
+          else force_thunk(raw_val)
+      )
+    except Exception:  # pylint: disable=broad-exception-caught
+      return None
+    finally:
+      active_builder.reset(token)
+    if isinstance(forced, Stream):
+      return self._graph.resolve_stream(forced)
+    return None
+
+  def _finalize_node_scopes(self) -> None:
+    """Resolves pending `@psyre_node` scope records onto `self._graph`."""
+    try:
+      if not self._pending_scopes:
+        return
+      explicit_names = self._graph.explicit_stream_names()
+      consumed_by_scope: dict[int, set[int]] = {}
+      has_nodes_by_scope: set[int] = set()
+      for node in self._graph.nodes:
+        if not node.node_scopes:
+          continue
+        node_reads: set[int] = {s.id for s in (*node.inputs, *node.resets)}
+        for arm in node.arms:
+          if isinstance(arm.cond, Stream):
+            node_reads.add(self._graph.resolve_stream(arm.cond).id)
+        for sid, _ in node.node_scopes:
+          has_nodes_by_scope.add(sid)
+          consumed_by_scope.setdefault(sid, set()).update(node_reads)
+
+      for pending in self._pending_scopes:
+        if not pending.completed:
+          continue
+        scope_has_nodes = pending.id in has_nodes_by_scope
+        scope_reads = consumed_by_scope.get(pending.id, set())
+        inputs: list[tuple[str, Stream]] = []
+        for port_name, raw_val, from_handle in pending.raw_inputs:
+          resolved = self._resolve_scope_stream(raw_val)
+          if resolved is None:
+            continue
+          if from_handle and scope_has_nodes and resolved.id not in scope_reads:
+            continue
+          inputs.append((port_name, resolved))
+
+        raw_resolved_outs: list[tuple[str, Stream, bool]] = []
+        for port_name, raw_val, is_anon in pending.raw_outputs:
+          resolved = self._resolve_scope_stream(raw_val)
+          if resolved is None:
+            continue
+          raw_resolved_outs.append((port_name, resolved, is_anon))
+
+        anon_leaf_names: list[str] = []
+        for _, resolved, is_anon in raw_resolved_outs:
+          if (
+              is_anon
+              and (exp_nm := explicit_names.get(resolved.id)) is not None
+          ):
+            anon_leaf_names.append(exp_nm.rsplit('/', 1)[-1])
+          else:
+            anon_leaf_names.append('')
+        used_names = {
+            p_name for p_name, _, is_anon in raw_resolved_outs if not is_anon
+        }
+        outputs: list[tuple[str, Stream]] = []
+        for idx, (port_name, resolved, is_anon) in enumerate(raw_resolved_outs):
+          leaf = anon_leaf_names[idx]
+          if (
+              is_anon
+              and leaf
+              and leaf not in used_names
+              and anon_leaf_names.count(leaf) == 1
+          ):
+            final_name = leaf
+            used_names.add(leaf)
+          else:
+            final_name = port_name
+          outputs.append((final_name, resolved))
+
+        resets: list[Stream] = []
+        seen_resets: set[int] = set()
+        for raw_r in pending.raw_resets:
+          resolved_r = self._resolve_scope_stream(raw_r)
+          if resolved_r is not None and resolved_r.id not in seen_resets:
+            seen_resets.add(resolved_r.id)
+            resets.append(resolved_r)
+
+        self._graph.add_node_scope(
+            NodeScope(
+                id=pending.id,
+                func_name=pending.func_name,
+                name=pending.name,
+                prefixes=pending.prefixes,
+                parent_id=pending.parent_id,
+                inputs=tuple(inputs),
+                outputs=tuple(outputs),
+                resets=tuple(resets),
+            )
+        )
+    finally:
+      self._pending_scopes.clear()
+      self._scope_by_id.clear()
+      self._resolved_thunks.clear()
 
   def finalize(
       self, resolve_fn: Callable[[Any], Stream] = resolve_stream
@@ -394,6 +707,7 @@ class GraphBuilder:
     if GraphBuilder.on_finalize is not None:
       GraphBuilder.on_finalize(self)
       self.resolve_pending_nodes(idx, resolve_fn)
+    self._finalize_node_scopes()
     self._graph.mark_finalized()
     return self._graph
 
@@ -419,9 +733,10 @@ def requires_clock_analysis(graph: Graph) -> bool:
   data inputs, and subclocked polymorphic static inputs that require
   `static_stream` instantiation. Graphs without those dependencies can run
   under `Semantics.KAHN` without static clock analysis (e.g. co-active
-  subclocks such as `. on c1 on c2` vs `. on c2 on c1`, or deliberately
-  clock-mismatched streams illustrating token drift). Under `Semantics.SYNC`,
-  static clock analysis (`check_clocks`) and `lower_resets()` are mandatory.
+  subclocks such as `clock(c1) >> clock(c2)` vs `clock(c2) >> clock(c1)`, or
+  deliberately clock-mismatched streams illustrating token drift). Under
+  `Semantics.SYNC`, static clock analysis (`check_clocks`) and `lower_resets()`
+  are mandatory.
 
   Args:
     graph: Finalized Psyre `Graph`.
@@ -553,7 +868,7 @@ def requires_clock_analysis(graph: Graph) -> bool:
 def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
   """Lowers ancestor resets and subclocked static ports onto clocks.
 
-  Every unpinned static `Stream` is clock-polymorphic (`∀ 'a. 'a`) and
+  Every unpinned static `Stream` is clock-polymorphic (`∀ ?a. ?a`) and
   instantiated independently per `(stream, target_clock)` consumer port:
 
   * Any reset stream whose scope clock (`clocks.reset_clock(node, r_idx)`) is
@@ -707,6 +1022,22 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
   static_map: dict[tuple[int, Clock], Stream] = {}
   synth_scope_cache: dict[tuple[Clock, ClockStep], ArmScope] = {}
   unmapped_synth_scopes: list[tuple[ArmScope, int, Clock]] = []
+  synth_clk: dict[int, Clock] = {}
+
+  def tag_synth(
+      prev_len: int,
+      clk: Clock,
+      *,
+      origin_stream: Stream | None = None,
+      origin: Stream | None = None,
+  ) -> None:
+    for nd in lowered.nodes[prev_len:]:
+      nd.is_lowered_synth = True
+      synth_clk.setdefault(nd.id, clk)
+    if origin_stream is not None and origin is not None:
+      prod = lowered.producer(origin_stream)
+      if prod is not None and prod.id >= start_idx:
+        prod.lowered_origin = origin
 
   def clock_arms(clk: Clock) -> tuple[ArmScope, ...]:
     scopes: list[ArmScope] = []
@@ -801,6 +1132,8 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
     for parent_clk, step in reversed(list(zip(prefixes, steps))):
       ws = step.to_when_selector()
       sel = align(step.selector, parent_clk, latch=False)
+      prev_lifted = lifted
+      prev_len = len(lowered.nodes)
       with CapturedEnv(arms=clock_arms(parent_clk)).restore():
         lifted = _mux_step(sel, ws, lifted, None)
         present = (
@@ -808,6 +1141,7 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
             if present is None
             else _mux_step(sel, ws, present, False)
         )
+      tag_synth(prev_len, parent_clk, origin_stream=lifted, origin=prev_lifted)
     assert present is not None
     result = (lifted, present)
     lifted_currents[key] = result
@@ -831,8 +1165,11 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
     for parent_clk, step in reversed(list(zip(prefixes, steps))):
       ws = step.to_when_selector()
       sel = align(step.selector, parent_clk, latch=False)
+      prev_lifted = lifted
+      prev_len = len(lowered.nodes)
       with CapturedEnv(arms=clock_arms(parent_clk)).restore():
         lifted = _mux_step(sel, ws, lifted, False)
+      tag_synth(prev_len, parent_clk, origin_stream=lifted, origin=prev_lifted)
       lowered.mark_lifted_bool_merge(lifted)
     lifted_bools[key] = lifted
     return lifted
@@ -862,7 +1199,10 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
         kwargs={'source': src},
         is_stateful=True,
         arms=clock_arms(target_clk),
+        is_lowered_synth=True,
+        lowered_origin=src,
     )
+    synth_clk[s_node.id] = target_clk
     lowered.rewire_node(s_node, inputs=(), resets=(act_stream,))
     static_map[key] = aligned_s
     return aligned_s
@@ -932,7 +1272,13 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
               'Reset stream constant must be a scalar truth value, got '
               f'{type(src.const_value).__name__}.'
           )
-        return activation_const(target_clk, bool(src.const_value))
+        const_val = bool(src.const_value)
+        act_out = activation_const(target_clk, const_val)
+        if const_val:
+          prod = lowered.producer(act_out)
+          if prod is not None and prod.id >= start_idx:
+            prod.lowered_origin = base_bool_consts[True]
+        return act_out
       curr = get_static(src, start_clk) if start_clk != BASE_CLOCK else src
       curr_clk = start_clk
     else:
@@ -952,11 +1298,18 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
             if latch and curr_clk != BASE_CLOCK
             else None
         )
+        prev_len = len(lowered.nodes)
         with CapturedEnv(arms=clock_arms(curr_clk)).restore():
           if latch:
             out = make_latch(curr, sel, step, act_rst, curr_clk)
           else:
             out = emit_when(sel, curr, step.to_when_selector())
+        tag_synth(
+            prev_len,
+            curr_clk,
+            origin_stream=out if latch else None,
+            origin=curr if latch else None,
+        )
         derived[key] = out
       curr = out
       curr_clk = next_clk
@@ -992,7 +1345,11 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
             elif b_const is not None:
               eff_b = b_port
             else:
+              prev_len = len(lowered.nodes)
               eff_b = ifthenelse(b_port, present, False)
+              tag_synth(
+                  prev_len, node_clk, origin_stream=eff_b, origin=b_port
+              )
           new_inputs = (eff_b, lifted_i, *new_inputs[2:])
           inputs_changed = True
         if orig_node.id in subclock_buffers:
@@ -1062,6 +1419,73 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
           if mapped is not None:
             scope.cond = mapped
       builder.resolve_pending_nodes(start_idx, resolve_stream)
+      for nd in lowered.nodes[start_idx:]:
+        nd.is_lowered_synth = True
+      if lowered.node_scopes and len(lowered.nodes) > start_idx:
+        scope_by_id = {sc.id: sc for sc in graph.node_scopes}
+        orig_scope_clk: dict[int, Clock] = {}
+        for sc in graph.node_scopes:
+          sc_nodes = graph.scope_nodes(sc, recursive=True)
+          clocked = [n for n in sc_nodes if n.inputs or n.resets] or list(
+              sc_nodes
+          )
+          if clocked:
+            sc_clks = [clocks.node_clock(n) for n in clocked]
+            first_var = sc_clks[0].var
+            if any(c.var != first_var for c in sc_clks[1:]):
+              orig_scope_clk[sc.id] = BASE_CLOCK
+            else:
+              common_steps = tuple(
+                  col[0]
+                  for col in itertools.takewhile(
+                      lambda c: len(set(c)) == 1,
+                      zip(*(c.steps for c in sc_clks)),
+                  )
+              )
+              orig_scope_clk[sc.id] = Clock(steps=common_steps, var=first_var)
+          else:
+            orig_scope_clk[sc.id] = BASE_CLOCK
+        arm_consumers: dict[int, list[Node]] = {}
+        for nd in lowered.nodes:
+          for arm in nd.arms:
+            if isinstance(arm.cond, Stream):
+              arm_consumers.setdefault(
+                  lowered.resolve_stream(arm.cond).id, []
+              ).append(nd)
+        for u in reversed(lowered.nodes[start_idx:]):
+          cons = list(lowered.consumers(u.output))
+          if arm_c := arm_consumers.get(u.output.id):
+            cons.extend(arm_c)
+          if not cons:
+            continue
+          u_clk = synth_clk.get(u.id, BASE_CLOCK)
+          common_sids = tuple(
+              col[0]
+              for col in itertools.takewhile(
+                  lambda c: len(set(c)) == 1,
+                  zip(*(tuple(sid for sid, _ in c.node_scopes) for c in cons)),
+              )
+          )
+          kept_list: list[int] = []
+          for sid in common_sids:
+            if not orig_scope_clk.get(sid, BASE_CLOCK).is_prefix_of(u_clk):
+              break
+            kept_list.append(sid)
+          kept_sids = tuple(kept_list)
+          u.node_scopes = tuple((sid, 0) for sid in kept_sids)
+          common_pfxs = tuple(
+              col[0]
+              for col in itertools.takewhile(
+                  lambda c: len(set(c)) == 1,
+                  zip(*(tuple(seg for seg, _ in c.prefixes) for c in cons)),
+              )
+          )
+          if len(kept_sids) < len(common_sids):
+            max_pfx = (
+                scope_by_id[kept_sids[-1]].prefixes if kept_sids else ()
+            )
+            common_pfxs = common_pfxs[: len(max_pfx)]
+          u.prefixes = tuple((seg, 0) for seg in common_pfxs)
       lowered.mark_finalized()
       lowered.mark_resets_lowered(semantics)
   finally:

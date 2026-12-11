@@ -30,10 +30,12 @@ Top-level export tiers (see `__all__`):
   `from psyre import match` never shadows `psyre.match`), plus top-level
   `reset`, `case`, `default`, `last`, `state`, `unless`, `until`.
 - **Decorators:** `psyre_comb`, `psyre_sequ`, `psyre_loop`, `psyre_node`.
-- **Build & Run:** `Graph`, `Node`, `GraphBuilder`, `build_graph`,
+- **Build & Run:** `Graph`, `Node`, `NodeScope`, `GraphBuilder`, `build_graph`,
   `lower_resets`, `Scheduler`.
 - **Analysis & Optimization:** `BASE_CLOCK`, `Clock`, `ClockStep`,
-  `ClockAnalysis`, `ClockError`, `check_clocks`, `CausalityError`,
+  `ClockAnalysis`, `ClockError`, `NodeSignature`, `PortClock`, `SubgraphInfo`,
+  `SubgraphNodeInfo`, `SubgraphStreamInfo`, `check_clocks`,
+  `format_clock_expr`, `format_clock_step_expr`, `CausalityError`,
   `check_causality`, `find_instantaneous_cycle`, `causal_node_order`,
   `optimize_graph`, `eliminate_dead_code`, `find_live_nodes`, `find_dead_nodes`.
 - **Trace Formatting:** `is_present`, `is_absent`, `is_bottom`,
@@ -66,7 +68,14 @@ from psyre.clock import (
     ClockAnalysis,
     ClockError,
     ClockStep,
+    NodeSignature,
+    PortClock,
+    SubgraphInfo,
+    SubgraphNodeInfo,
+    SubgraphStreamInfo,
     check_clocks,
+    format_clock_expr,
+    format_clock_step_expr,
 )
 from psyre.common import (
     Absent,
@@ -110,7 +119,7 @@ from psyre.common import (
     when,
     whennot,
 )
-from psyre.graph import Graph, Node
+from psyre.graph import Graph, Node, NodeScope
 from psyre.match import case, default, last
 from psyre.math import (
     axpy,
@@ -217,6 +226,7 @@ __all__ = (
     'Graph',
     'GraphBuilder',
     'Node',
+    'NodeScope',
     'Scheduler',
     'build_graph',
     'lower_resets',
@@ -227,6 +237,11 @@ __all__ = (
     'ClockAnalysis',
     'ClockError',
     'ClockStep',
+    'NodeSignature',
+    'PortClock',
+    'SubgraphInfo',
+    'SubgraphNodeInfo',
+    'SubgraphStreamInfo',
     'causal_node_order',
     'check_causality',
     'check_clocks',
@@ -234,6 +249,8 @@ __all__ = (
     'find_dead_nodes',
     'find_instantaneous_cycle',
     'find_live_nodes',
+    'format_clock_expr',
+    'format_clock_step_expr',
     'optimize_graph',
     'topological_sort',
     # Trace Formatting

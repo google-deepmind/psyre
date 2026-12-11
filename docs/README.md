@@ -41,7 +41,7 @@ Post-run traces (list[Any] / PyTree) + trace helpers     [trace.py]
   stream value, `Absent` marks inactive synchronous subclock ticks (`SYNC`
   only), and `Bottom` marks uninitialized internal slots and post-horizon EOF
   trace padding ([`psyre.common`](common.md#sentinels-absent-bottom-none-unset-and-unready)).
-- **Uniform static clock polymorphism (`∀ 'a. 'a`)**: All unpinned
+- **Uniform static clock polymorphism (`∀ ?a. ?a`)**: All unpinned
   producer-less static streams (both 1-periodic constants and multi-element
   periodic sequences backed by symbolic [`StaticWord`](static_stream.md)s)
   instantiate independently at each consumer's clock unless explicitly anchored
@@ -61,9 +61,9 @@ Post-run traces (list[Any] / PyTree) + trace helpers     [trace.py]
 
 | Lustre / Heptagon / Lucid Synchrone | Psyre (`Semantics.SYNC` & `Semantics.KAHN`) | Key Notes & Semantic Deltas |
 |---|---|---|
-| Constant `c : ∀ 'a. 'a` | `Stream(c)` or `Stream.constant(c)` | Unpinned static streams are clock-polymorphic (`∀ 'a. 'a`). Bare literals in `@psyre_comb`, `@psyre_sequ`, and `Stream` operators default to `static_literals=True` (use explicit `Stream([...])` for temporal waveforms). |
-| Periodic waveform `u · (v)^ω` | `Stream(prefix, period=p)` / `Stream.periodic(prefix, p)` | `Stream([v0, ..., vk])` stutters `vk` forever. Symbolic `O(1)` words: `StaticWord`, `repeat(v, k)`, `word_concat(*parts)`, `EMPTY_WORD`, `Stream.once(k)`. Outside `reset(...)`, unpinned static streams are `∀ 'a. 'a`. |
-| Monomorphic input stream (`.`) | `Stream()` (unbound) or `Stream.on_base(seq)` | `Stream.on_base(seq)` anchors a static waveform to `.` so `match`/`automaton` arms sample global ticks instead of pausing the cursor. |
+| Constant `c : ∀ ?a. ?a` | `Stream(c)` or `Stream.constant(c)` | Unpinned static streams are clock-polymorphic (`∀ ?a. ?a`). Bare literals in `@psyre_comb`, `@psyre_sequ`, and `Stream` operators default to `static_literals=True` (use explicit `Stream([...])` for temporal waveforms). |
+| Periodic waveform `u · (v)^ω` | `Stream(prefix, period=p)` / `Stream.periodic(prefix, p)` | `Stream([v0, ..., vk])` stutters `vk` forever. Symbolic `O(1)` words: `StaticWord`, `repeat(v, k)`, `word_concat(*parts)`, `EMPTY_WORD`, `Stream.once(k)`. Outside `reset(...)`, unpinned static streams are `∀ ?a. ?a`. |
+| Monomorphic input stream (`base`) | `Stream()` (unbound) or `Stream.on_base(seq)` | `Stream.on_base(seq)` anchors a static waveform to `base` so `match`/`automaton` arms sample global ticks instead of pausing the cursor. |
 | Initialization `x -> y` | `morph(x, y, n=1)` | Emits `x` for `n` active ticks after start/reset (skipping `y`), then `y` (skipping `x`). **Instantaneous** on both inputs (does not break cycles). |
 | Uninitialized delay `pre x` | `pre(x, n=1)` | **Cycle-breaking.** Emits Python `None` (not `nil`/`Bottom`) for the first `n` active ticks; no static init analysis (`pre(x) + 1` fails at Stage 2 tick 0). |
 | Initialized delay `v0 fby x` (`v0 -> pre x`) | `fby(init, x, n=1)` | `init` is **instantaneous** (sampled once on start/reset, repeated `n` times for `n >= 2`); `x` is **delayed / cycle-breaking**. Subclocked use requires enclosing `reset`/`match`/`automaton`. |
@@ -74,7 +74,7 @@ Post-run traces (list[Any] / PyTree) + trace helpers     [trace.py]
 | Tagged sampling `x when C(s)` | `when(s, x, values=C, negated=False)` | `bool` and `int` tags never collide (`True ≠ 1`, `False ≠ 0`). |
 | Clock merge `merge c (true -> t) (false -> f)` | `merge(c, t, f)` / `merge(s, {C1: e1}, default=...)` | Pulls **only** the selected subclocked arm; raises Stage-2 `KeyError` on unhandled tag without `default=`. |
 | Upsampling latch `current x` | `current(b, x, default=None)` | **Ternary, not unary.** `b` is a latch-enable gate with `clk(b).is_prefix_of(clk(x))`; holds `default` until first truthy `b`. |
-| Bounded N-synchronous FIFO | `buffer(i_stream, i_p_stream, o_p_stream, size=1)` | **Data first, write (`i_p_stream`) then read (`o_p_stream`) predicates second.** Strict write-before-read (**instantaneous** pass-through when non-full; steady-state 1-slot simultaneous write+read needs `size=2`). Clocks: `i_stream` on `clk(i_p_stream) on i_p_stream`, output on `clk(o_p_stream) on o_p_stream`; predicates may live on independent subclocks. |
+| Bounded N-synchronous FIFO | `buffer(i_stream, i_p_stream, o_p_stream, size=1)` | **Data first, write (`i_p_stream`) then read (`o_p_stream`) predicates second.** Strict write-before-read (**instantaneous** pass-through when non-full; steady-state 1-slot simultaneous write+read needs `size=2`). Clocks: `i_stream` on `clk(i_p_stream) >> clock(i_p_stream)`, output on `clk(o_p_stream) >> clock(o_p_stream)`; predicates may live on independent subclocks. |
 | Modular reset `reset e every r` | `with reset(r): ...` | Resets stateful nodes and freshly constructed non-1-periodic `Stream`s inside the block (`with reset(False):` preserves static polymorphism). Ancestor resets auto-latch across subclocks. |
 | `match s with \| C1 -> ... \| _ -> ...` | `with match.match(s) as m:` + top-level `case`, `default` | Lowers to `when`/`merge`; supports pre-arm default outputs on `m`; checks exhaustiveness for single `Enum` or `bool`; `int`/`str` checked at runtime; no implicit `x = last x` hold. |
 | `automaton \| S1 -> ... unless c then S2 \| ... until d continue S1` | `with automaton.automaton(...) as a:` + top-level `state`, `unless`, `until` | `reset=True` (default) = `then`; `reset=False` = `continue`. Strong `unless(...)` passes to `state(tag, ...)` header; weak `until(...)` runs inside `state(...)` body. Supports pre-arm defaults on `a` and read-only `a.state`. |
@@ -82,8 +82,8 @@ Post-run traces (list[Any] / PyTree) + trace helpers     [trace.py]
 | `not`, `and`, `or` | `~x`, `x & y`, `x \| y`, `x ^ y` | `Stream.__bool__` raises `TypeError`; `~bool` returns `not x` (never `-2`). Parenthesize comparisons: `(a == 1) & (b == 2)`. |
 | Built-in accumulators | `counter(start=0, max_val=None, tick=True, mod_val=UNSET)`<br>`prefix_sum(data, start=0)` / `scan(data, op=operator.add)` | `counter` is strict in `tick` (cannot break cycles); `prefix_sum` and `scan` are **inclusive** (`start + data[0]` at tick 0). |
 | Recursive equations `x = 0 fby (x + 1)` | `x = fby(0, lambda: x + 1)` (or `with psyre_equations():`) | Core `lambda:` thunks must return a `Stream`; `psyre.equations` auto-wraps resolved literal forward refs. |
-| `function` / `node` / hierarchy | `@psyre_comb` / `@psyre_sequ` / `@psyre_node` | `@psyre_comb` is always pure (eligible for CSE); use `@psyre_sequ` for stateful/impure ops; `@psyre_node` (or `@psyre_node('name')`) is a naming-prefix decorator only (not a stateful Lustre `node`). |
-| Clocks `base`, `'a`, `ck on c` | `.` (`BASE_CLOCK`), `'a'`, `. on c`, `. on not c`, `. on (s == C)` | Checked via `check_clocks(graph)` (mandatory under `SYNC`). |
+| `function` / `node` / hierarchy | `@psyre_comb` / `@psyre_sequ` / `@psyre_node` | `@psyre_comb` is always pure (eligible for CSE); use `@psyre_sequ` for stateful/impure ops; `@psyre_node` (or `@psyre_node('name')`) records a lexical [`NodeScope`](graph.md#nodescope) for signatures, subgraph dumps, traces, and visualization (it does not introduce state or a clock boundary). |
+| Clocks `base`, `'a`, `ck on c` | `base` (`BASE_CLOCK`), `(f)*`, `?a`, `clock(c)`, `clock(~c)`, `clock(s == C)`, `u(v)*`, `>>` | Checked via `check_clocks(graph)` (mandatory under `SYNC`), formatted uniformly by `Clock.__str__`, `format_clock_expr`, and `ClockAnalysis.format_node_signatures()`. |
 | Absence / `nil` / EOF / `None` | `Absent` (`'□'`), `Bottom` (`'⊥'`), `None` (present value) | `Absent == Absent` is `False`; use `is` or `is_present`/`is_absent`/`is_bottom`/`present_values`. |
 
 ## Top-Level `psyre` Package Exports
@@ -103,14 +103,15 @@ facade:
   submodules), `case`, `default`, `last`, `state`, `unless`, `until`,
   `psyre_comb`, `psyre_sequ`, `psyre_loop`, `psyre_node`, `is_pure_step_func`,
   `register_pytree_node`, `unregister_pytree_node`
-- **Stage-1 IR, analysis & optimization**: `Graph`, `Node`, `GraphBuilder`,
-  `build_graph`, `lower_resets`, `is_building`, `Semantics`,
+- **Stage-1 IR, analysis & optimization**: `Graph`, `Node`, `NodeScope`,
+  `GraphBuilder`, `build_graph`, `lower_resets`, `is_building`, `Semantics`,
   `register_primitives`, `require_sync_semantics`, `CausalityError`,
   `check_causality`, `find_instantaneous_cycle`, `causal_node_order`,
-  `topological_sort`,
-  `BASE_CLOCK`, `Clock`, `ClockStep`, `ClockAnalysis`, `ClockError`,
-  `check_clocks`, `optimize_graph`, `eliminate_dead_code`, `find_live_nodes`,
-  `find_dead_nodes`
+  `topological_sort`, `BASE_CLOCK`, `Clock`, `ClockStep`, `ClockAnalysis`,
+  `ClockError`, `PortClock`, `NodeSignature`, `SubgraphInfo`,
+  `SubgraphStreamInfo`, `SubgraphNodeInfo`, `format_clock_step_expr`,
+  `format_clock_expr`, `check_clocks`, `optimize_graph`, `eliminate_dead_code`,
+  `find_live_nodes`, `find_dead_nodes`
 - **Stage-2 execution & trace inspection**: `Scheduler`, `is_present`,
   `is_absent`, `is_bottom`, `present_values`, `format_cell`,
   `format_chronogram`, `print_chronogram`, `slice_trace_at`, `logger`
@@ -135,9 +136,9 @@ their respective submodules.)*
 | `psyre.trace` | [trace.md](trace.md) | Post-run `is_present`, `is_absent`, `is_bottom`, `present_values`, `format_cell`, `format_chronogram`, `print_chronogram` |
 | `psyre.sync_primitives` | [sync_primitives.md](sync_primitives.md) | Synchronous `Absent`-propagating primitive kernels (`Semantics.SYNC`) |
 | `psyre.kahn_primitives` | [kahn_primitives.md](kahn_primitives.md) | Asynchronous KPN primitive kernels (`Semantics.KAHN`) |
-| `psyre.graph` | [graph.md](graph.md) | Pure Stage-1 `Graph` and `Node` IR, alias compression, selector canonicalization, cloning |
+| `psyre.graph` | [graph.md](graph.md) | Pure Stage-1 `Graph`, `Node`, and `NodeScope` IR, alias compression, selector canonicalization, subgraph dumps, cloning |
 | `psyre.analysis` | [analysis.md](analysis.md) | Static instantaneous causality checking and topological ordering |
-| `psyre.clock` | [clock.md](clock.md) | Colaço-Pouzet constraint-based clock unification, `Clock`, `ClockStep`, `ClockAnalysis` |
+| `psyre.clock` | [clock.md](clock.md) | Colaço-Pouzet constraint-based clock unification, `Clock`, `ClockStep`, `ClockAnalysis`, `@psyre_node` signature & subgraph dumps |
 | `psyre.optimization` | [optimization.md](optimization.md) | Fixed-point algebraic/boolean/mux folding, `merge`→`switch` demotion, guard factoring, reset pruning, pure CSE, and DCE |
 | `psyre.builder` | [builder.md](builder.md) | Stage-1 `GraphBuilder`, `build_graph`, `lower_resets`, `requires_clock_analysis` |
 | `psyre.match` | [match.md](match.md) | Clocked pattern matching (`match`/`case`/`default`), `last`, arm confinement & lowering |

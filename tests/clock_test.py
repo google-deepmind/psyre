@@ -36,6 +36,8 @@ from psyre.clock import (
     ClockError,
     ClockStep,
     check_clocks,
+    format_clock_expr,
+    format_clock_step_expr,
 )
 from psyre.common import (
     Absent,
@@ -55,6 +57,7 @@ from psyre.common import (
     pre,
     prefix_sum,
     psyre_comb,
+    psyre_node,
     psyre_sequ,
     reset,
     scan,
@@ -71,6 +74,7 @@ from psyre.match import (
     match,
 )
 from psyre.scheduler import Scheduler
+from psyre.static_stream import repeat, word_concat
 from psyre.stream import Stream
 from tests import test_utils
 from psyre.trace import present_values
@@ -112,12 +116,13 @@ class ClockTest(absltest.TestCase):
     self.assertTrue(BASE_CLOCK.is_base)
     self.assertFalse(BASE_CLOCK.is_polymorphic)
     self.assertTrue(bool(BASE_CLOCK))
-    self.assertEqual(str(BASE_CLOCK), '.')
-    self.assertEqual(str(Clock.polymorphic(0)), "'a")
-    self.assertEqual(str(Clock.polymorphic(1)), "'b")
-    self.assertEqual(str(Clock.polymorphic(26)), "'a1")
-    self.assertEqual(str(Clock.polymorphic('k')), "'k")
-    self.assertEqual(str(Clock.polymorphic("'m")), "'m")
+    self.assertEqual(str(BASE_CLOCK), 'base')
+    self.assertEqual(str(Clock.polymorphic(0)), '?a')
+    self.assertEqual(str(Clock.polymorphic(1)), '?b')
+    self.assertEqual(str(Clock.polymorphic(26)), '?a1')
+    self.assertEqual(str(Clock.polymorphic('k')), '?k')
+    self.assertEqual(str(Clock.polymorphic('?m')), '?m')
+    self.assertEqual(str(Clock.polymorphic("'m")), '?m')
 
     with self.assertRaisesRegex(ValueError, 'Invalid polymorphic clock'):
       Clock(var='')
@@ -260,22 +265,22 @@ class ClockTest(absltest.TestCase):
       self.assertIsNotNone(odd_clk)
       self.assertLen(odd_clk, 1)
       self.assertNotEqual(odd_clk, even_clk)
-      self.assertEqual(str(odd_clk), '. on odd_p')
-      self.assertEqual(str(even_clk), '. on not odd_p')
+      self.assertEqual(str(odd_clk), 'clock(odd_p)')
+      self.assertEqual(str(even_clk), 'clock(~odd_p)')
       poly_sub = c_clk.on(odd_clk.steps[0])
-      self.assertEqual(str(poly_sub), f'{c_clk} on odd_p')
+      self.assertEqual(str(poly_sub), f'{c_clk} >> clock(odd_p)')
       self.assertTrue(c_clk.is_prefix_of(poly_sub))
       self.assertFalse(BASE_CLOCK.is_prefix_of(poly_sub))
       self.assertIsNotNone(buf_clk)
       self.assertEqual(buf_clk, consumed_clk)
-      self.assertEqual(str(buf_clk), '. on op')
+      self.assertEqual(str(buf_clk), 'clock(op)')
       named = {'odd': holders['odd'], 'merged': holders['merged']}
       self.assertEqual(
           clocks.stream_clocks(named), {'odd': odd_clk, 'merged': BASE_CLOCK}
       )
       self.assertEqual(
           clocks.format_clocks(named),
-          '  odd    : . on odd_p\n  merged : .',
+          '  odd    : clock(odd_p)\n  merged : base',
       )
       self.assertEqual(clocks.format_clocks({}), '')
       with self.assertRaises(TypeError):
@@ -285,7 +290,7 @@ class ClockTest(absltest.TestCase):
       g_map = build_graph(lambda: {'a': Stream([1, 2]) + 1})
       c_map = check_clocks(g_map)
       self.assertEqual(c_map.stream_clocks(), {'a': BASE_CLOCK})
-      self.assertEqual(c_map.format_clocks(), '  a : .')
+      self.assertEqual(c_map.format_clocks(), '  a : base')
       for delay_key in (
           'sub_pre',
           'sub_pre2',
@@ -304,23 +309,23 @@ class ClockTest(absltest.TestCase):
           else:
             self.assertEqual(clocks.stream_clock(in_h), buf_clk)
       self.assertEqual(
-          str(clocks.stream_clock(holders['add_arm'])), ". on (cmd == 'ADD')"
+          str(clocks.stream_clock(holders['add_arm'])), "clock(cmd == 'ADD')"
       )
       self.assertEqual(
           str(clocks.stream_clock(holders['ab_arm'])),
-          ". on (cmd in {'A', 'B'})",
+          "clock(cmd in {'A', 'B'})",
       )
       self.assertEqual(
           str(clocks.stream_clock(holders['def_arm'])),
-          ". on (cmd not in {'A', 'ADD', 'B'})",
+          "clock(cmd not in {'A', 'ADD', 'B'})",
       )
       self.assertEqual(
           str(clocks.stream_clock(holders['fast_arm'])),
-          '. on (mode == _TagMode.FAST)',
+          'clock(mode == _TagMode.FAST)',
       )
       self.assertEqual(
           str(clocks.stream_clock(holders['slow_arm'])),
-          '. on (mode != _TagMode.FAST)',
+          'clock(mode != _TagMode.FAST)',
       )
       buf_prod = graph.producer(holders['buf'])
       self.assertIsNotNone(buf_prod)
@@ -565,10 +570,11 @@ class ClockTest(absltest.TestCase):
         self.assertLen(hold_clk, 1)
         self.assertLen(bonus_true_clk, 2)
         self.assertNotEqual(run_clk, hold_clk)
-        self.assertEqual(str(run_clk), ". on (fsm_0/state_s == 'RUN')")
-        self.assertEqual(str(hold_clk), ". on (fsm_0/state_s == 'HOLD')")
+        self.assertEqual(str(run_clk), "clock(fsm_0/state_s == 'RUN')")
+        self.assertEqual(str(hold_clk), "clock(fsm_0/state_s == 'HOLD')")
         self.assertEqual(
-            str(bonus_true_clk), ". on (fsm_0/state_s == 'RUN') on tag_sel"
+            str(bonus_true_clk),
+            "clock(fsm_0/state_s == 'RUN') >> clock(tag_sel)",
         )
         self.assertEqual(
             Scheduler.run_graph(graph, horizon=5, clocks=clocks),
@@ -705,14 +711,14 @@ class ClockTest(absltest.TestCase):
       tick_0 = (counter(name='cnt') % 3) == 0
       tick_0.name = 'tick_0'
 
-      # External input clocked on subclock `. on tick_0`, buffered onto
-      # `. on tick_1` (shifted 1 tick, avoiding underflow on empty ticks):
+      # External input clocked on subclock `clock(tick_0)`, buffered onto
+      # `clock(tick_1)` (shifted 1 tick, avoiding underflow on empty ticks):
       tick_1 = (counter(name='cnt_out') % 3) == 1
       tick_1.name = 'tick_1'
       ext_sub = Stream([10, 20], name='ext_sub')
       sup_buf = buffer(ext_sub, tick_0, tick_1, size=2, name='sup_buf')
 
-      # Downsampled stream `. on tick_0` feeding combinational nodes outside
+      # Downsampled stream `clock(tick_0)` feeding combinational nodes outside
       # `match` and stateful nodes inside `match(tick_0)`:
       dense_x = Stream([1, 2, 3, 4, 5, 6], name='dense_x')
       sub_w = when(tick_0, dense_x, name='sub_w')
@@ -758,8 +764,10 @@ class ClockTest(absltest.TestCase):
     self.assertTrue(clocks.stream_clock(holders['ext_sub']).is_polymorphic)
     buf_node = graph.producer(holders['sup_buf'])
     assert buf_node is not None
-    self.assertEqual(str(clocks.input_clock(buf_node, 0)), '. on tick_0')
-    self.assertEqual(str(clocks.stream_clock(holders['sub_w'])), '. on tick_0')
+    self.assertEqual(str(clocks.input_clock(buf_node, 0)), 'clock(tick_0)')
+    self.assertEqual(
+        str(clocks.stream_clock(holders['sub_w'])), 'clock(tick_0)'
+    )
     for key in (
         'sub_comb',
         'fby_held',
@@ -768,10 +776,12 @@ class ClockTest(absltest.TestCase):
         'psum_out',
     ):
       with self.subTest(subclock_stream=key):
-        self.assertEqual(str(clocks.stream_clock(holders[key])), '. on tick_0')
+        self.assertEqual(
+            str(clocks.stream_clock(holders[key])), 'clock(tick_0)'
+        )
         prod = graph.producer(holders[key])
         self.assertIsNotNone(prod)
-        self.assertEqual(str(clocks.node_clock(prod)), '. on tick_0')
+        self.assertEqual(str(clocks.node_clock(prod)), 'clock(tick_0)')
         self.assertEqual(
             clocks.node_activity_clocks(prod),
             (BASE_CLOCK, clocks.node_clock(prod)),
@@ -784,7 +794,7 @@ class ClockTest(absltest.TestCase):
         self.assertIsNotNone(prod)
         self.assertEqual(clocks.node_clock(prod), BASE_CLOCK)
     self.assertEqual(
-        str(clocks.stream_clock(holders['sup_buf'])), '. on tick_1'
+        str(clocks.stream_clock(holders['sup_buf'])), 'clock(tick_1)'
     )
     self.assertEqual(clocks.node_clock(buf_node), BASE_CLOCK)
 
@@ -868,10 +878,10 @@ class ClockTest(absltest.TestCase):
     g = build_graph(prog, semantics=Semantics.SYNC)
     clocks = check_clocks(g)
     self.assertEqual(
-        str(clocks.stream_clock(holders['w_pos'])), ". on (sel in {'A', 'B'})"
+        str(clocks.stream_clock(holders['w_pos'])), "clock(sel in {'A', 'B'})"
     )
     self.assertEqual(
-        str(clocks.stream_clock(holders['w_neg'])), ". on (sel != 'A')"
+        str(clocks.stream_clock(holders['w_neg'])), "clock(sel != 'A')"
     )
     self.assertEqual(clocks.stream_clock(holders['sw']), BASE_CLOCK)
     # id_sw was folded to polymorphic static `sel` and stream_clock resolves
@@ -918,7 +928,8 @@ class ClockTest(absltest.TestCase):
     g = build_graph(prog, semantics=Semantics.SYNC)
     clocks = check_clocks(g)
     self.assertEqual(
-        str(clocks.stream_clock(holders['acc'])), '. on arm_c on sub_c'
+        str(clocks.stream_clock(holders['acc'])),
+        'clock(arm_c) >> clock(sub_c)',
     )
     self.assertEqual(
         Scheduler.run_graph(g, horizon=6, clocks=clocks),
@@ -948,7 +959,7 @@ class ClockTest(absltest.TestCase):
     g = build_graph(prog, semantics=Semantics.SYNC)
     clocks = check_clocks(g)
     for out in g.output:
-      self.assertEqual(str(clocks.stream_clock(out)), '. on c')
+      self.assertEqual(str(clocks.stream_clock(out)), 'clock(c)')
     expected = (
         [0, Absent, 1, 0, Absent, 1],
         [10, Absent, 20, 10, Absent, 20],
@@ -1416,7 +1427,7 @@ class ClockTest(absltest.TestCase):
       g_cur = build_graph(nested_currents_shared_ext, optimize=False)
       clks_cur = check_clocks(g_cur)
       u_s = g_cur.resolve_named_streams(('u',))['u']
-      self.assertEqual(str(clks_cur.stream_clock(u_s)), '. on outer')
+      self.assertEqual(str(clks_cur.stream_clock(u_s)), 'clock(outer)')
 
     def match_on_ext_constrained_by_outer_merge():
       outer = Stream([True, False, True, False], name='outer')
@@ -1434,11 +1445,11 @@ class ClockTest(absltest.TestCase):
     g_mu = build_graph(match_on_ext_constrained_by_outer_merge, optimize=False)
     clks_mu = check_clocks(g_mu)
     mu_map = g_mu.resolve_named_streams(('u', 'v', 'true_arm'))
-    self.assertEqual(str(clks_mu.stream_clock(mu_map['u'])), '. on outer')
-    self.assertEqual(str(clks_mu.stream_clock(mu_map['v'])), '. on outer')
+    self.assertEqual(str(clks_mu.stream_clock(mu_map['u'])), 'clock(outer)')
+    self.assertEqual(str(clks_mu.stream_clock(mu_map['v'])), 'clock(outer)')
     self.assertEqual(
         str(clks_mu.stream_clock(mu_map['true_arm'])),
-        '. on outer on (u == True)',
+        'clock(outer) >> clock(u == True)',
     )
 
     # True base-vs-subclock conflicts on an unbound `Stream()` must fail in
@@ -1577,7 +1588,7 @@ class ClockTest(absltest.TestCase):
         check_clocks(g_self)
 
   def test_static_streams_aligned_to_consumer_clock_and_scope(self):
-    # 1. Static periodic streams are uniformly clock-polymorphic (`∀ 'a. 'a`):
+    # 1. Static periodic streams are uniformly clock-polymorphic (`∀ ?a. ?a`):
     #    each distinct `(stream, clock)` port gets an independent dense copy.
     def merge_and_buffer_prog():
       c = Stream([True, False, True, False, True, False, True], name='c')
@@ -1589,7 +1600,7 @@ class ClockTest(absltest.TestCase):
       # its own dense cursor starting at index 0.
       m_shared = merge(c, t_arm, t_arm)
       b = buffer(buf_in, c, c, size=1)
-      # Consuming `t_arm` simultaneously on BASE_CLOCK (`.`) and on `. on c`
+      # Consuming `t_arm` simultaneously on `base` and on `clock(c)`
       # instantiates it independently at each clock.
       return m, m_shared, b, t_arm + 1
 
@@ -1600,11 +1611,11 @@ class ClockTest(absltest.TestCase):
       self.assertTrue(s_clks.stream_clock(named_s_map[nm]).is_polymorphic)
     m_node = s_g.producer(s_g.output[0])
     assert m_node is not None
-    self.assertEqual(str(s_clks.input_clock(m_node, 1)), '. on c')
-    self.assertEqual(str(s_clks.input_clock(m_node, 2)), '. on not c')
+    self.assertEqual(str(s_clks.input_clock(m_node, 1)), 'clock(c)')
+    self.assertEqual(str(s_clks.input_clock(m_node, 2)), 'clock(~c)')
     b_node = s_g.producer(s_g.output[2])
     assert b_node is not None
-    self.assertEqual(str(s_clks.input_clock(b_node, 0)), '. on c')
+    self.assertEqual(str(s_clks.input_clock(b_node, 0)), 'clock(c)')
     lowered = lower_resets(s_g, s_clks)
     l_clks = check_clocks(lowered)
     self.assertIs(lower_resets(lowered, l_clks), lowered)
@@ -2202,7 +2213,7 @@ class ClockTest(absltest.TestCase):
         [0, Absent, 11, 32],
     )
 
-    # True mismatch (`init` on base clock vs delayed on `. on c`) still fails.
+    # True mismatch (`init` on `base` vs delayed on `clock(c)`) still fails.
     def invalid_base_init_fby():
       c = Stream([True, False, True, False])
       w = when(c, counter(1))
@@ -2259,25 +2270,25 @@ class ClockTest(absltest.TestCase):
       self.assertEqual(clks.stream_clock(s), BASE_CLOCK, msg=key)
     by_name = {n.name: n for n in sync_g.nodes}
     self.assertEqual(
-        str(clks.input_clock(by_name['cur_same'], 1)), '.'
+        str(clks.input_clock(by_name['cur_same'], 1)), 'base'
     )
     self.assertEqual(
-        str(clks.input_clock(by_name['cur_sub'], 1)), '. on is_odd'
+        str(clks.input_clock(by_name['cur_sub'], 1)), 'clock(is_odd)'
     )
     self.assertEqual(
         str(clks.input_clock(by_name['cur_deep'], 1)),
-        '. on is_odd on gate',
+        'clock(is_odd) >> clock(gate)',
     )
     self.assertEqual(
         str(clks.input_clock(by_name['cur_tag'], 1)),
-        ". on (tag == 'A')",
+        "clock(tag == 'A')",
     )
     self.assertEqual(
         str(clks.input_clock(by_name['cur_neg'], 1)),
-        ". on (tag != 'A')",
+        "clock(tag != 'A')",
     )
     self.assertEqual(
-        str(clks.input_clock(by_name['cur_buf'], 1)), '. on is_odd'
+        str(clks.input_clock(by_name['cur_buf'], 1)), 'clock(is_odd)'
     )
     # `rate_inputs()` of `current` excludes data input port 1 (`i_stream`).
     cur_sub_node = by_name['cur_sub']
@@ -2642,7 +2653,7 @@ class ClockTest(absltest.TestCase):
 
   def test_buffer_independent_predicate_clocks(self):
     # 1. Base-clock write predicates paired with complementary subclocked read
-    #    predicates merge directly onto `. on any_pop` without dummy fill.
+    #    predicates merge directly onto `clock(any_pop)` without dummy fill.
     def dual_lane_merge():
       x = Stream.on_base([10, 20, 30, 40, 50, 60])
       lane0 = Stream.on_base(
@@ -2668,12 +2679,16 @@ class ClockTest(absltest.TestCase):
     q0_node = g_sync.producer(q0_s)
     self.assertIsNotNone(q0_node)
     self.assertEqual(clks.node_clock(q0_node), BASE_CLOCK)
-    self.assertEqual(str(clks.input_clock(q0_node, 0)), '. on lane0')
+    self.assertEqual(str(clks.input_clock(q0_node, 0)), 'clock(lane0)')
     self.assertEqual(clks.input_clock(q0_node, 1), BASE_CLOCK)
-    self.assertEqual(str(clks.input_clock(q0_node, 2)), '. on any_pop')
-    self.assertEqual(str(clks.stream_clock(q0_s)), '. on any_pop on sel')
-    self.assertEqual(str(clks.stream_clock(q1_s)), '. on any_pop on not sel')
-    self.assertEqual(str(clks.stream_clock(out_s)), '. on any_pop')
+    self.assertEqual(str(clks.input_clock(q0_node, 2)), 'clock(any_pop)')
+    self.assertEqual(
+        str(clks.stream_clock(q0_s)), 'clock(any_pop) >> clock(sel)'
+    )
+    self.assertEqual(
+        str(clks.stream_clock(q1_s)), 'clock(any_pop) >> clock(~sel)'
+    )
+    self.assertEqual(str(clks.stream_clock(out_s)), 'clock(any_pop)')
 
     g_kahn = build_graph(dual_lane_merge, semantics=Semantics.KAHN)
     for g in (g_sync, g_kahn):
@@ -2696,7 +2711,7 @@ class ClockTest(absltest.TestCase):
           clock_calculus=False,
       )
 
-    # 2. Disjoint subclocks (`i_p` on `. on c1`, `o_p` on `. on c2`) with
+    # 2. Disjoint subclocks (`i_p` on `clock(c1)`, `o_p` on `clock(c2)`) with
     #    instantaneous pass-through on simultaneous write and read (`size=1`).
     def disjoint_pred_clocks():
       c1 = Stream.on_base([True, False, True, True, False, True], name='c1')
@@ -2716,10 +2731,14 @@ class ClockTest(absltest.TestCase):
     b_disj = g_disj_s.producer(g_disj_s.output)
     self.assertIsNotNone(b_disj)
     self.assertEqual(c_disj.node_clock(b_disj), BASE_CLOCK)
-    self.assertEqual(str(c_disj.input_clock(b_disj, 0)), '. on c1 on p1')
-    self.assertEqual(str(c_disj.input_clock(b_disj, 1)), '. on c1')
-    self.assertEqual(str(c_disj.input_clock(b_disj, 2)), '. on c2')
-    self.assertEqual(str(c_disj.stream_clock(g_disj_s.output)), '. on c2 on p2')
+    self.assertEqual(
+        str(c_disj.input_clock(b_disj, 0)), 'clock(c1) >> clock(p1)'
+    )
+    self.assertEqual(str(c_disj.input_clock(b_disj, 1)), 'clock(c1)')
+    self.assertEqual(str(c_disj.input_clock(b_disj, 2)), 'clock(c2)')
+    self.assertEqual(
+        str(c_disj.stream_clock(g_disj_s.output)), 'clock(c2) >> clock(p2)'
+    )
     for g in (g_disj_s, g_disj_k):
       self._assert_lower_resets_idempotent(g)
     self.assertEqual(
@@ -2731,9 +2750,9 @@ class ClockTest(absltest.TestCase):
         [100, 200, 300],
     )
 
-    # 3. Shared subclock prefix (`i_p` on `. on c`, `o_p` on `. on c on d`):
-    #    node_clk is `. on c`, so an enclosing reset is required and coarse
-    #    base resets latch cleanly onto `. on c`.
+    # 3. Shared subclock prefix (`i_p` on `clock(c)`, `o_p` on
+    #    `clock(c) >> clock(d)`): node_clk is `clock(c)`, so an enclosing reset
+    #    is required and coarse base resets latch cleanly onto `clock(c)`.
     def _shared_prefix_inputs():
       c = Stream.on_base([True, False, True, True, False, True], name='c')
       d = when(
@@ -2766,10 +2785,11 @@ class ClockTest(absltest.TestCase):
     c_pre = check_clocks(g_pre_s)
     b_pre = g_pre_s.producer(g_pre_s.output)
     self.assertIsNotNone(b_pre)
-    self.assertEqual(str(c_pre.node_clock(b_pre)), '. on c')
-    self.assertEqual(str(c_pre.input_clock(b_pre, 2)), '. on c on d')
+    self.assertEqual(str(c_pre.node_clock(b_pre)), 'clock(c)')
+    self.assertEqual(str(c_pre.input_clock(b_pre, 2)), 'clock(c) >> clock(d)')
     self.assertEqual(
-        str(c_pre.stream_clock(g_pre_s.output)), '. on c on d on op'
+        str(c_pre.stream_clock(g_pre_s.output)),
+        'clock(c) >> clock(d) >> clock(op)',
     )
     for g in (g_pre_s, g_pre_k):
       self._assert_lower_resets_idempotent(g)
@@ -2829,6 +2849,371 @@ class ClockTest(absltest.TestCase):
 
     with self.assertRaisesRegex(ClockError, 'buffer input'):
       check_clocks(build_graph(bad_subclocked_input, optimize=False))
+
+  def test_extended_clock_expr_formatting_and_periodic_words(self):
+    # Base clock and polymorphic vars share the unified syntax.
+    self.assertEqual(str(BASE_CLOCK), 'base')
+    self.assertEqual(format_clock_expr(BASE_CLOCK), 'base')
+    v_map: dict[str, str] = {}
+    self.assertEqual(
+        format_clock_expr(Clock(var='c42'), var_map=v_map), '?a'
+    )
+    self.assertEqual(
+        format_clock_expr(Clock(var='c99'), var_map=v_map), '?b'
+    )
+    self.assertEqual(
+        format_clock_expr(Clock(var='c42'), var_map=v_map), '?a'
+    )
+
+    # Boolean, negated, tagged, set-membership, empty, and periodic words.
+    def clock_cases_prog():
+      c1 = Stream.on_base([True, False, True, False], name='c1')
+      c2 = when(c1, Stream([False, True, True, False]), name='c2')
+      mode = Stream.on_base(
+          [_TagMode.FAST, _TagMode.SLOW, _TagMode.FAST, _TagMode.SLOW],
+          name='mode',
+      )
+      tag = Stream.on_base([1, 2, 3, 1], name='tag')
+      x = counter(0, name='x')
+
+      # Anonymous periodic boolean streams formatted symbolically in O(|DAG|).
+      alt = Stream.periodic([], [True, False])
+      once4 = Stream.once(4)
+      huge = Stream.once(10**9)
+      emit = Stream.periodic(
+          word_concat(
+              repeat(False, 5),
+              repeat(word_concat(repeat(False, 4), [True]), 3),
+          ),
+          [False],
+      )
+      return {
+          'base': x,
+          'pos': when(c1, x),
+          'neg': whennot(c1, x),
+          'chain': whennot(c2, when(c1, x)),
+          'eq': when(mode, x, values=_TagMode.FAST),
+          'ne': when(mode, x, values=_TagMode.FAST, negated=True),
+          'in_set': when(tag, x, values=(1, 2)),
+          'not_in': when(tag, x, values=(1, 2), negated=True),
+          'empty': when(tag, x, values=()),
+          'alt': when(alt, x),
+          'once4': when(once4, x),
+          'huge': when(huge, x),
+          'emit': when(emit, x),
+      }
+
+    g = build_graph(clock_cases_prog, optimize=False)
+    clks = check_clocks(g)
+    out = g.output
+
+    # Direct `str()` and `format_clock()` agree on dependent clocks.
+    self.assertEqual(str(clks.stream_clock(out['pos'])), 'clock(c1)')
+    self.assertEqual(str(clks.stream_clock(out['neg'])), 'clock(~c1)')
+
+    # Unified dependent + periodic clock syntax.
+    self.assertEqual(clks.format_clock(clks.stream_clock(out['base'])), 'base')
+    self.assertEqual(
+        clks.format_clock(clks.stream_clock(out['pos'])), 'clock(c1)'
+    )
+    self.assertEqual(
+        clks.format_clock(clks.stream_clock(out['neg'])), 'clock(~c1)'
+    )
+    self.assertEqual(
+        clks.format_clock(clks.stream_clock(out['chain'])),
+        'clock(c1) >> clock(~c2)',
+    )
+    self.assertEqual(
+        clks.format_clock(clks.stream_clock(out['eq'])),
+        'clock(mode == _TagMode.FAST)',
+    )
+    self.assertEqual(
+        clks.format_clock(clks.stream_clock(out['ne'])),
+        'clock(mode != _TagMode.FAST)',
+    )
+    self.assertEqual(
+        clks.format_clock(clks.stream_clock(out['in_set'])),
+        'clock(tag in {1, 2})',
+    )
+    self.assertEqual(
+        clks.format_clock(clks.stream_clock(out['not_in'])),
+        'clock(tag not in {1, 2})',
+    )
+    self.assertEqual(
+        clks.format_clock(clks.stream_clock(out['empty'])), '(f)*'
+    )
+    self.assertEqual(
+        clks.format_clock(clks.stream_clock(out['alt'])), '(tf)*'
+    )
+    self.assertEqual(
+        clks.format_clock(clks.stream_clock(out['once4'])), 'f4t(f)*'
+    )
+    self.assertEqual(
+        clks.format_clock(clks.stream_clock(out['huge'])),
+        'f1000000000t(f)*',
+    )
+    self.assertEqual(
+        clks.format_clock(clks.stream_clock(out['emit'])), 'f5(f4t)3(f)*'
+    )
+    # Single-step formatting matches directly.
+    step = clks.stream_clock(out['pos']).steps[0]
+    self.assertEqual(format_clock_step_expr(step, graph=g), 'clock(c1)')
+
+  def test_node_signature_and_subgraph_dumps(self):
+    def sig_prog():
+      ext_bias = Stream([10, 20, 30], name='ext_bias')
+      rst_top = Stream.once(3, name='rst_top')
+      local_r_in = Stream.once(2, name='local_r')
+      x = counter(0, name='x')
+      w_en = (x % 2) == 0
+      w_en.name = 'w_en'
+      r_en = (x % 2) == 1
+      r_en.name = 'r_en'
+
+      @psyre_node('gate_only')
+      def static_gate(inp):
+        del inp
+        return Stream([1.0, 2.0], name='g_out')
+
+      @psyre_node('worker')
+      def work(data_in, w_p, r_p, *, local_r):
+        local_once = Stream.once(0, name='local_once')
+        sampled = when(w_p, data_in, name='sampled')
+        q = buffer(sampled, w_p, r_p, size=2, name='fifo')
+        with reset(local_r):
+          acc = fby(0, lambda: acc + current(r_p, q, default=0), name='acc')
+        out_live = ifthenelse(local_once, ext_bias, acc, name='out_live')
+        out_dead = data_in + 777
+        return {'live': out_live, 'dead': out_dead}
+
+      g_out = static_gate(x)
+      with reset(rst_top):
+        res = work(x, w_en, r_en, local_r=local_r_in)
+      return g_out, res['live']
+
+    g = build_graph(sig_prog, optimize=True)
+    clks = check_clocks(g)
+
+    # All signatures in order.
+    sigs = clks.node_signatures()
+    self.assertEqual([s.scope.path for s in sigs], ['gate_only', 'worker'])
+
+    # Zero-node pass-through `@psyre_node`.
+    gate_sig = clks.node_signature('gate_only')
+    self.assertEqual(gate_sig.node_count, 0)
+    self.assertEqual(
+        gate_sig.format_compact(),
+        '@psyre_node gate_only [static_gate](inp: base) -> (g_out: ?a)',
+    )
+
+    # Stateful `@psyre_node` with buffer, enclosing reset, captured stream, and
+    # DCE'd output port (`dead: <pruned>`).
+    w_sig = clks.node_signature('worker')
+    self.assertEqual(
+        [(p.name, p.clock_expr) for p in w_sig.inputs],
+        [
+            ('data_in', 'base'),
+            ('w_p', 'base'),
+            ('r_p', 'base'),
+            ('local_r', '?a'),
+        ],
+    )
+    self.assertEqual(
+        [(p.name, p.clock_expr) for p in w_sig.resets],
+        [('rst_top', '?b')],
+    )
+    self.assertEqual(
+        [(p.name, p.clock_expr) for p in w_sig.captured],
+        [('ext_bias', '?c')],
+    )
+    self.assertEqual(
+        [(p.name, p.clock_expr, p.is_live) for p in w_sig.outputs],
+        [('live', 'base', True), ('dead', '<pruned>', False)],
+    )
+
+    # Primitive op signatures via `format_node_op_signature`.
+    by_name = {n.name: n for n in g.nodes}
+    self.assertEqual(
+        clks.format_node_op_signature(by_name['worker/sampled']),
+        'when(base, base) -> clock(w_en)',
+    )
+    fifo_sig = clks.format_node_op_signature(by_name['worker/fifo'])
+    self.assertIn('buffer(clock(w_en), base, base) [reset: ', fifo_sig)
+    self.assertTrue(fifo_sig.endswith('-> clock(r_en)'))
+
+    # Subgraph dump of `worker` and full-graph dump.
+    sub = clks.scope_subgraph('worker')
+    self.assertEqual(sub.signature.scope.path, 'worker')
+    self.assertNotEmpty(sub.streams)
+    self.assertNotEmpty(sub.nodes)
+    dump_w = clks.format_node_signature('worker', include_subgraph=True)
+    self.assertIn('@psyre_node worker [work](', dump_w)
+    self.assertIn('[reset: rst_top: ?b]', dump_w)
+    self.assertIn('[captured: ext_bias: ?c]', dump_w)
+    self.assertIn('dead: <pruned>', dump_w)
+    self.assertIn(
+        'fifo = buffer(sampled : clock(w_en), w_p, r_p, size=2)', dump_w
+    )
+    self.assertIn('-> fifo : clock(r_en)  at base', dump_w)
+
+    all_dump = clks.format_node_signatures(include_subgraphs=True)
+    self.assertIn('@psyre_node gate_only [static_gate]', all_dump)
+    self.assertIn('@psyre_node worker [work]', all_dump)
+
+    full_dump = clks.format_subgraph()
+    self.assertIn('graph() -> (g_out:', full_dump)
+    self.assertIn('children (2): gate_only, worker', full_dump)
+    self.assertIn(f'nodes ({len(g.nodes)}):', full_dump)
+    self.assertIn('worker/fifo = buffer(', full_dump)
+
+  def test_node_signatures_preserved_after_lower_resets_sync_and_kahn(self):
+    # 1. SYNC lowering: subclocked polymorphic static input, outer reset across
+    #    a subclock (both outside and inside `@psyre_node`), internal reset, and
+    #    a genuine captured named static stream.
+    def sync_prog():
+      rst_outer = Stream.on_base([False, False, True, False, False], name='rst')
+      c = Stream.on_base([True, False, True, True, False], name='c')
+      x = counter(1, name='x')
+      ext_cap = Stream.periodic([], [100, 200], name='ext_cap')
+
+      @psyre_node('inner_sub')
+      def inner_sub(v):
+        # Polymorphic anonymous static on `clock(c)` lowered to `static_stream`.
+        local_seq = Stream([10, 20, 30])
+        return fby(0, v + local_seq + ext_cap, name='acc')
+
+      @psyre_node('outer_wrap')
+      def outer_wrap(cond, v):
+        local_rst = Stream.on_base(
+            [False, False, False, True, False], name='local_rst'
+        )
+        with reset(local_rst):
+          with match(cond) as m:
+            with case(True):
+              m.y = inner_sub(v)
+            with case(False):
+              m.y = 0
+        return m.y
+
+      with reset(rst_outer):
+        return outer_wrap(c, x)
+
+    g_sync = build_graph(sync_prog, semantics=Semantics.SYNC)
+    clks_before = check_clocks(g_sync)
+    lowered_sync = lower_resets(g_sync, clks_before)
+    self.assertIsNot(lowered_sync, g_sync)
+    clks_after = check_clocks(lowered_sync)
+
+    for scope_path in ('outer_wrap', 'outer_wrap/inner_sub'):
+      sig_before = clks_before.node_signature(scope_path)
+      sig_after = clks_after.node_signature(scope_path)
+      self.assertEqual(
+          [p.name for p in sig_after.resets],
+          [p.name for p in sig_before.resets],
+      )
+      self.assertEqual(
+          [p.name for p in sig_after.captured],
+          [p.name for p in sig_before.captured],
+      )
+      self.assertEqual(sig_after.base_clock_expr, sig_before.base_clock_expr)
+    self.assertEqual(
+        [p.name for p in clks_after.node_signature('outer_wrap').captured],
+        ['ext_cap'],
+    )
+    self.assertEqual(
+        [p.name for p in clks_after.node_signature('outer_wrap').resets],
+        ['rst'],
+    )
+    self.assertEqual(
+        [
+            p.name
+            for p in clks_after.node_signature('outer_wrap/inner_sub').resets
+        ],
+        ['rst', 'outer_wrap/local_rst'],
+    )
+    self.assertEqual(
+        clks_after.node_signature('outer_wrap/inner_sub').base_clock_expr,
+        'clock(c)',
+    )
+    # Lowered `static_stream` nodes belong to `inner_sub` in `scope_nodes`.
+    inner_ops = {n.op for n in lowered_sync.scope_nodes('outer_wrap/inner_sub')}
+    self.assertIn('static_stream', inner_ops)
+
+    # 2. KAHN lowering: subclocked `buffer` predicates & subclocked `current`
+    #    inside `@psyre_node` produce zero spurious `[captured: ...]` ports.
+    def kahn_prog():
+      x = counter(1, name='x')
+      p_in = Stream.on_base([True, False, True, False, True], name='p_in')
+      en = Stream.on_base([False, True, True, False, True], name='en')
+      p0 = Stream.on_base([False, True, False, False, True], name='p0')
+      ext_b = Stream.on_base([True, True, False, True, True], name='ext_b')
+
+      @psyre_node('kahn_box')
+      def kahn_box(val, pin, out_en, pop0):
+        sel = when(out_en, pop0, name='sel')
+        q = buffer(when(pin, val), pin, sel, size=2, name='q')
+        cur = current(ext_b, q, default=0, name='cur')
+        return q, cur
+
+      return kahn_box(x, p_in, en, p0)
+
+    g_kahn = build_graph(kahn_prog, semantics=Semantics.KAHN)
+    clks_k_before = check_clocks(g_kahn)
+    lowered_kahn = lower_resets(g_kahn, clks_k_before)
+    self.assertIsNot(lowered_kahn, g_kahn)
+    clks_k_after = check_clocks(lowered_kahn)
+
+    sig_k_before = clks_k_before.node_signature('kahn_box')
+    sig_k_after = clks_k_after.node_signature('kahn_box')
+    self.assertEqual(
+        [p.name for p in sig_k_after.captured],
+        [p.name for p in sig_k_before.captured],
+    )
+    self.assertEqual([p.name for p in sig_k_after.captured], ['ext_b'])
+    self.assertGreater(
+        len(lowered_kahn.scope_nodes('kahn_box')),
+        len(g_kahn.scope_nodes('kahn_box')),
+    )
+
+  def test_resettable_periodic_boolean_selector_formatting_and_soundness(self):
+    # Anonymous periodic boolean streams inside `with reset(r):` format as
+    # periodic words ("periodic up to the next reset") while `check_clocks`
+    # keeps distinct resettable selectors incompatible.
+    def reset_periodic_prog():
+      rst = Stream.on_base([False, False, True, False, False], name='rst')
+      x = counter(1, name='x')
+
+      @psyre_node('per_work')
+      def per_work(inp):
+        c = Stream.periodic([], [True, False])
+        y = when(c, inp, name='y')
+        return fby(0, y, name='acc')
+
+      with reset(rst):
+        return per_work(x)
+
+    g = build_graph(reset_periodic_prog, semantics=Semantics.SYNC)
+    clks = check_clocks(g)
+    sig = clks.node_signature('per_work')
+    self.assertEqual([p.name for p in sig.resets], ['rst'])
+    self.assertEqual(sig.outputs[0].clock_expr, '(tf)*')
+    self.assertEqual(
+        Scheduler.run_graph(g, horizon=5, clocks=clks),
+        [0, Absent, 0, Absent, 3],
+    )
+
+    # Differently-reset (or reset vs. unreset) anonymous `(tf)*` selectors
+    # still fail `check_clocks()` with `ClockError`.
+    def mismatched_reset_periodic():
+      rst = Stream.on_base([False, True, False, False], name='rst')
+      x = counter(1, name='x')
+      c_unreset = Stream.periodic([], [True, False])
+      with reset(rst):
+        c_reset = Stream.periodic([], [True, False])
+      return when(c_unreset, x) + when(c_reset, x)
+
+    with self.assertRaisesRegex(ClockError, 'incompatible input clocks'):
+      check_clocks(build_graph(mismatched_reset_periodic))
 
 
 if __name__ == '__main__':

@@ -28,8 +28,10 @@ except ImportError:  # pragma: no cover
   np = None
 
 if np is not None:
+  from psyre.clock import check_clocks
   from psyre.numpy.examples import cnn_mnist
 else:  # pragma: no cover
+  check_clocks = None
   cnn_mnist = None
 
 # pylint: enable=g-import-not-at-top,g-importing-member,g-multiple-import
@@ -218,6 +220,35 @@ class NumpyCnnMnistTest(absltest.TestCase):
     cnn.train((x, y))
     self.assertNotAlmostEqual(cnn.cce_history[0], cnn.cce_history[2], places=4)
     np.testing.assert_allclose(cnn.cce_history[:3], cnn.cce_history[3:])
+
+  def test_stage1_cnn_train_signature_and_subgraph(self):
+    x = [np.zeros((2, 8, 8, 1), dtype=np.float32)]
+    y = [np.eye(4, dtype=np.float32)[:2]]
+    cnn = cnn_mnist.Cnn(
+        num_filters=4,
+        filter_width=2,
+        pool_width=2,
+        pool_stride=2,
+        hidden_dim=16,
+        num_classes=4,
+    )
+    g = cnn.build_graph(x, y)
+    clks = check_clocks(g)
+    self.assertEqual([s.path for s in g.node_scopes], ['cnn_train'])
+    sig = clks.node_signature('cnn_train')
+    self.assertEqual(sig.scope.func_name, 'training_streams')
+    self.assertEqual(
+        [(p.name, p.clock_expr) for p in sig.inputs],
+        [('x_batch', '?a'), ('y_batch', '?b')],
+    )
+    self.assertEqual(
+        [p.clock_expr for p in sig.outputs], ['base', 'base', 'base', 'base']
+    )
+    self.assertEmpty(sig.resets)
+    self.assertEmpty(sig.captured)
+    dump = clks.format_node_signature('cnn_train', include_subgraph=True)
+    self.assertIn('@psyre_node cnn_train [training_streams]', dump)
+    self.assertIn('params = fby(', dump)
 
 
 if __name__ == '__main__':

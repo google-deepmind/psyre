@@ -13,7 +13,7 @@
 # limitations under the License.
 """Graphviz/DOT schematic layout builder for Psyre Graphs.
 
-Clusters nodes hierarchically by automaton scope and Lustre-style `on` subclock
+Clusters nodes hierarchically by automaton scope and synchronous `>>` subclock
 steps (Halbwachs et al., 1991), routing delayed feedback cycles via `dir=back`
 and delegating custom glyph SVG post-processing to `psyre.gui`.
 """
@@ -361,8 +361,11 @@ def _ancestor_prefixes(pfx: str) -> tuple[str, ...]:
   return tuple('/'.join(parts[:depth]) for depth in range(1, len(parts) + 1))
 
 
-def _format_act_clock(act_key: tuple[clock.ClockStep, ...]) -> str:
-  return f". {' '.join(str(step) for step in act_key)}" if act_key else '.'
+def _format_act_clock(
+    act_key: tuple[clock.ClockStep, ...],
+    graph: graph_lib.Graph | None = None,
+) -> str:
+  return clock.format_clock_expr(clock.Clock(steps=act_key), graph=graph)
 
 
 def _format_static_stream(stream: stream_lib.Stream) -> str:
@@ -370,12 +373,18 @@ def _format_static_stream(stream: stream_lib.Stream) -> str:
   return '' if spec is None else spec.format_compact()
 
 
+def _encode_scope_prefix(prefixes: Sequence[str]) -> str:
+  if not prefixes:
+    return ''
+  return '/'.join(
+      seg.replace('%', '%25').replace('/', '%2F') for seg in prefixes
+  )
+
+
 def _node_automaton_prefix(node: graph_lib.Node) -> str:
   if not node.prefixes:
     return ''
-  return '/'.join(
-      seg.replace('%', '%25').replace('/', '%2F') for seg, _ in node.prefixes
-  )
+  return _encode_scope_prefix([seg for seg, _ in node.prefixes])
 
 
 def _node_local_name(
@@ -435,7 +444,7 @@ def _static_tuple_projection(
 
 def _collapse_tuple_projections(
     target_graph: graph_lib.Graph,
-    clocks: clock.ClockAssignment,
+    clocks: clock.ClockAnalysis,
 ) -> dict[int, tuple[graph_lib.Node, int]]:
   """Maps collapsible static `s[i]` projection node IDs to `(producer, i)`."""
   raw_nodes = target_graph.nodes
@@ -600,7 +609,7 @@ def _setitem_port_label(info: _SetitemInfo, port_idx: int) -> str:
 
 def _analyze_setitem_nodes(
     target_graph: graph_lib.Graph,
-    clocks: clock.ClockAssignment,
+    clocks: clock.ClockAnalysis,
     cycle_ids: set[int],
 ) -> tuple[
     dict[int, _SetitemInfo],
@@ -831,6 +840,7 @@ def _node_tooltip(
     clk_str: str,
     stream_names: Mapping[int, str],
     in_cycle: bool,
+    sig_str: str = '',
     proj_indices: tuple[int, ...] = (),
     setitem_info: _SetitemInfo | None = None,
 ) -> str:
@@ -839,6 +849,8 @@ def _node_tooltip(
   if full_name != node.op:
     parts.append(f'name={full_name}')
   parts.extend((f'op={node.op}', f'id=#{node.id}', f'clock={clk_str}'))
+  if sig_str:
+    parts.append(f'sig={sig_str}')
   out_name = stream_names.get(node.output.id, '')
   if out_name and out_name not in {disp_name, full_name, node.name}:
     parts.append(f'stream={out_name}')
@@ -877,6 +889,7 @@ def _make_op_node_attrs(
     disp_name: str,
     full_name: str,
     clk_str: str,
+    sig_str: str = '',
     stream_names: Mapping[int, str],
     in_cycle: bool,
     num_left_inputs: int,
@@ -894,6 +907,7 @@ def _make_op_node_attrs(
       clk_str,
       stream_names,
       in_cycle,
+      sig_str=sig_str,
       proj_indices=proj_indices,
       setitem_info=setitem_info,
   )
@@ -1240,6 +1254,7 @@ class _GraphVizContext:
 
   def __init__(self, target_graph: graph_lib.Graph) -> None:
     target_graph.require_finalized()
+    self.graph = target_graph
     self.clocks = clock.check_clocks(target_graph)
     raw_nodes = target_graph.nodes
     proj_map = _collapse_tuple_projections(target_graph, self.clocks)
@@ -1391,9 +1406,23 @@ class _GraphVizContext:
         common_key = common_key[:lcp]
       self.base_act[pfx] = common_key
 
+    sigs_by_pfx: dict[str, list[clock.NodeSignature]] = {}
+    for sig in self.clocks.node_signatures():
+      if s_pfx := _encode_scope_prefix(sig.scope.prefixes):
+        sigs_by_pfx.setdefault(s_pfx, []).append(sig)
+    self.scope_sig_by_pfx: dict[str, str] = {
+        s_pfx: ' ; '.join(s.format_compact(include_header=True) for s in sigs)
+        for s_pfx, sigs in sigs_by_pfx.items()
+    }
+    self.scope_sig_body_by_pfx: dict[str, str] = {
+        s_pfx: ' ; '.join(s.format_compact(include_header=False) for s in sigs)
+        for s_pfx, sigs in sigs_by_pfx.items()
+    }
+
     self._lock = threading.Lock()
     self._clock_str_by_sid: dict[int, str] = {}
     self._node_clk_str_by_nid: dict[int, str] = {}
+    self._node_sig_by_nid: dict[int, tuple[str, str]] = {}
     self._downstream_bits: dict[int, int] = {}
     self._box_reach_bits: dict[str, int] = {}
     self._box_ports_cache: dict[
@@ -1418,7 +1447,7 @@ class _GraphVizContext:
     with self._lock:
       s_str = self._clock_str_by_sid.get(stream.id)
       if s_str is None:
-        s_str = str(self.clocks.stream_clock(stream))
+        s_str = self.clocks.format_clock(self.clocks.stream_clock(stream))
         self._clock_str_by_sid[stream.id] = s_str
       return s_str
 
@@ -1426,9 +1455,19 @@ class _GraphVizContext:
     with self._lock:
       n_str = self._node_clk_str_by_nid.get(node.id)
       if n_str is None:
-        n_str = str(self.clocks.node_clock(node))
+        n_str = self.clocks.format_clock(self.clocks.node_clock(node))
         self._node_clk_str_by_nid[node.id] = n_str
       return n_str
+
+  def node_sig_strs(self, node: graph_lib.Node) -> tuple[str, str]:
+    """Returns cached `(full_sig, body_sig)` extended clock signatures."""
+    with self._lock:
+      cached = self._node_sig_by_nid.get(node.id)
+      if cached is None:
+        body = self.clocks.format_node_op_signature(node, include_op=False)
+        cached = (f'{node.op}{body}', body)
+        self._node_sig_by_nid[node.id] = cached
+      return cached
 
   def downstream_mask(self, seeds: Iterable[graph_lib.Node]) -> int:
     """Returns bitmask of node IDs reachable forward from `seeds`."""
@@ -1637,6 +1676,7 @@ class _DotBuilder:
     )
     self.shape_specs: dict[str, gui.NodeShapeSpec] = {}
     self.info_by_dom_id: dict[str, str] = {}
+    self.signature_by_dom_id: dict[str, str] = {}
     self.net_by_dom_id: dict[str, str] = {}
     self.fsm_box_by_dom_id: dict[str, str] = {}
     self.fsm_cluster_by_dom_id: dict[str, str] = {}
@@ -1832,6 +1872,7 @@ class _DotBuilder:
         rankdir=self.opts.rankdir,
         shape_specs=self.shape_specs,
         info_by_dom_id=self.info_by_dom_id,
+        signature_by_dom_id=self.signature_by_dom_id,
         net_by_dom_id=self.net_by_dom_id,
         fsm_box_by_dom_id=self.fsm_box_by_dom_id,
         fsm_cluster_by_dom_id=self.fsm_cluster_by_dom_id,
@@ -1859,7 +1900,7 @@ class _DotBuilder:
     disp_pfx = ctx.decoded_pfx_by_pfx.get(fsm_pfx, '')
     if len(eff_act) > len(b_act):
       parent = self._get_container(fsm_pfx, eff_act[:-1])
-      scope_clk = _format_act_clock(eff_act)
+      scope_clk = _format_act_clock(eff_act, graph=ctx.graph)
       act_idx = self._next_act_idx
       self._next_act_idx += 1
       dom_id = f'psyre_act_cluster_{act_idx}'
@@ -1900,9 +1941,14 @@ class _DotBuilder:
           margin='12',
       )
       self.fsm_cluster_by_dom_id[dom_id] = fsm_pfx
+      sig_part = ''
+      if (scope_sig := ctx.scope_sig_by_pfx.get(fsm_pfx)) is not None:
+        self.signature_by_dom_id[dom_id] = scope_sig
+        sig_part = f' | sig={ctx.scope_sig_body_by_pfx[fsm_pfx]}'
       self.info_by_dom_id[dom_id] = (
           f'scope={disp_pfx} | nodes={len(members)} | '
-          f'clock={_format_act_clock(b_act)} | Click header or box to collapse'
+          f'clock={_format_act_clock(b_act, graph=ctx.graph)}{sig_part} | '
+          'Click header or box to collapse'
       )
     parent.add_subgraph(cluster)
     self.containers[key] = cluster
@@ -2333,9 +2379,14 @@ class _DotBuilder:
       )
       self.fsm_box_by_dom_id[box_dom] = pfx
       self.net_by_dom_id[box_dom] = box_dot
+      sig_part = ''
+      if (scope_sig := ctx.scope_sig_by_pfx.get(pfx)) is not None:
+        self.signature_by_dom_id[box_dom] = scope_sig
+        sig_part = f' | sig={ctx.scope_sig_body_by_pfx[pfx]}'
       self.info_by_dom_id[box_dom] = (
           f'scope={dec_pfx} | nodes={len(members)} | '
-          f'clock={_format_act_clock(b_act)} | Click to expand'
+          f'clock={_format_act_clock(b_act, graph=ctx.graph)}{sig_part} | '
+          'Click to expand'
       )
 
   def _add_visible_nodes(self) -> None:
@@ -2390,12 +2441,14 @@ class _DotBuilder:
           )
         elif node.is_stateful and not node.is_primitive('buffer') and vis_rst:
           port_labels = tuple([''] * len(non_sel) + ['rst'] * len(vis_rst))
+      full_sig, body_sig = ctx.node_sig_strs(node)
       node_attrs, spec, tooltip = _make_op_node_attrs(
           node,
           rankdir=self.opts.rankdir,
           disp_name=ctx.disp_name_by_nid[node.id],
           full_name=ctx.full_name_by_nid[node.id],
           clk_str=ctx.node_clock_str(node),
+          sig_str=body_sig,
           stream_names=ctx.stream_names,
           in_cycle=node.id in ctx.cycle_ids,
           num_left_inputs=num_left_in,
@@ -2407,6 +2460,7 @@ class _DotBuilder:
       dom_id = f'psyre_n_{node.id}'
       self.shape_specs[dom_id] = spec
       self.info_by_dom_id[dom_id] = tooltip
+      self.signature_by_dom_id[dom_id] = full_sig
       self.net_by_dom_id[dom_id] = f'n_{node.id}'
       container = self._get_container(
           ctx.encoded_pfx_by_nid[node.id], ctx.act_by_nid[node.id]

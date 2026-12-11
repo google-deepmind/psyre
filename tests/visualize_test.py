@@ -2137,7 +2137,8 @@ class VisualizeTest(absltest.TestCase):
       outer0, outer1 = nested_pair(x)
       chained_elem = outer0[1]
       # 5. Cross-scope indexing does not teleport across `@psyre_node` scopes.
-      cross_elem = read_raw(emit_raw(x))
+      cross_in = Stream([4, 5, 6], name='cross_in')
+      cross_elem = read_raw(emit_raw(cross_in))
       return (
           dyn_elem,
           stat_elem,
@@ -2476,6 +2477,88 @@ class VisualizeTest(absltest.TestCase):
 
     cyc_html = visualize.render_html(build_graph(cyclic_prog, optimize=False))
     self.assertIn('causality cycle', cyc_html)
+
+  def test_signature_metadata_on_nodes_boxes_and_clusters(self):
+    def sig_viz_prog():
+      w_en = Stream.on_base([True, False, True, False], name='w_en')
+      r_en = Stream.on_base([False, True, False, True], name='r_en')
+      x = counter(0, name='x')
+
+      @psyre_node('worker')
+      def work(data_in, w_p, r_p):
+        sampled = when(w_p, data_in, name='sampled')
+        q = psyre_buffer(sampled, w_p, r_p, size=2, name='fifo')
+        return current(r_p, q, default=0, name='held')
+
+      return work(x, w_en, r_en)
+
+    g = build_graph(sig_viz_prog, optimize=False)
+
+    # Collapsed `@psyre_node` box carries full `data-psyre-signature` and
+    # `sig=` inside `data-psyre-info` / `<title>`.
+    svg_col = visualize.render_svg(g, collapse_automata=True)
+    root_col = ET.fromstring(svg_col)
+    box_el = next(
+        el
+        for el in root_col.iter(f'{_SVG_NS}g')
+        if el.get('data-psyre-fsm-box') == 'worker'
+        and el.get('id', '').startswith('psyre_fsm_box_')
+    )
+    box_sig = box_el.get('data-psyre-signature', '')
+    box_info = box_el.get('data-psyre-info', '')
+    self.assertEqual(
+        box_sig,
+        '@psyre_node worker [work](data_in: base, w_p: base, r_p: base) '
+        '-> (held: base)',
+    )
+    self.assertIn('scope=worker', box_info)
+    self.assertIn(
+        'sig=(data_in: base, w_p: base, r_p: base) -> (held: base)', box_info
+    )
+    self.assertIn('Click to expand', box_info)
+    box_title = box_el.find(f'{_SVG_NS}title')
+    self.assertIsNotNone(box_title)
+    self.assertEqual(box_title.text, box_info)
+
+    # Expanded `@psyre_node` cluster and interior primitive nodes carry
+    # `data-psyre-signature` and `sig=` tooltips in extended clock syntax.
+    svg_exp = visualize.render_svg(g, collapse_automata=False)
+    root_exp = ET.fromstring(svg_exp)
+    cluster_el = next(
+        el
+        for el in root_exp.iter(f'{_SVG_NS}g')
+        if el.get('data-psyre-fsm-cluster') == 'worker'
+        and el.get('id', '').startswith('psyre_fsm_cluster_')
+    )
+    self.assertEqual(cluster_el.get('data-psyre-signature'), box_sig)
+    cluster_info = cluster_el.get('data-psyre-info', '')
+    self.assertIn('scope=worker', cluster_info)
+    self.assertIn(
+        'sig=(data_in: base, w_p: base, r_p: base) -> (held: base)',
+        cluster_info,
+    )
+    self.assertIn('Click header or box to collapse', cluster_info)
+
+    by_name = {n.name: n for n in g.nodes}
+    g_by_id = {el.get('id', ''): el for el in root_exp.iter(f'{_SVG_NS}g')}
+    fifo_el = g_by_id[f"psyre_n_{by_name['worker/fifo'].id}"]
+    self.assertEqual(
+        fifo_el.get('data-psyre-signature'),
+        'buffer(clock(w_en), base, base) -> clock(r_en)',
+    )
+    self.assertIn(
+        'sig=(clock(w_en), base, base) -> clock(r_en)',
+        fifo_el.get('data-psyre-info', ''),
+    )
+    when_el = g_by_id[f"psyre_n_{by_name['worker/sampled'].id}"]
+    self.assertEqual(
+        when_el.get('data-psyre-signature'),
+        'when(base, base) -> clock(w_en)',
+    )
+    self.assertIn(
+        'sig=(base, base) -> clock(w_en)',
+        when_el.get('data-psyre-info', ''),
+    )
 
 
 if __name__ == '__main__':

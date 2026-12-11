@@ -852,7 +852,6 @@ def _factor_switch_guard(
           and arm_h is not sel_s
           and arm_h.id not in root_ids
           and arm_h.id not in arm_cond_ids
-          and prod.prefixes == node.prefixes
           and prod.arms == node.arms
           and graph.consumers(arm_h) == (node,)
           and not _has_explicit_name(graph, arm_h)
@@ -926,6 +925,8 @@ def _factor_switch_guard(
       if collapsed is not None:
         return collapsed
       sw_node = next(_pool)
+      sw_node.prefixes = node.prefixes
+      sw_node.node_scopes = node.node_scopes
       sw_node.name = _sw_name
       sw_node.output.name = _sw_name
       _set_node_primitive(
@@ -1249,7 +1250,7 @@ def _simplify_mux(
   return None, False, False
 
 
-_CseBucketKey = tuple[str, tuple[str, ...], int | None]
+_CseBucketKey = tuple[str, int | None]
 
 
 def _cse_bucket(node: Node) -> _CseBucketKey | None:
@@ -1267,7 +1268,6 @@ def _cse_bucket(node: Node) -> _CseBucketKey | None:
   op_group = (
       'when' if node.is_primitive('when', 'whennot') else node.op
   )
-  pfx_key = tuple(p for p, _ in node.prefixes)
   if node.is_primitive('merge', 'switch'):
     sel_s = node.inputs[0]
     key_stream_id = None if sel_s.is_one_periodic else sel_s.id
@@ -1276,7 +1276,49 @@ def _cse_bucket(node: Node) -> _CseBucketKey | None:
         (h.id for h in node.inputs if not h.is_one_periodic),
         None,
     )
-  return (op_group, pfx_key, key_stream_id)
+  return (op_group, key_stream_id)
+
+
+def _common_scoped_prefix(
+    a: tuple[tuple[Any, int], ...], b: tuple[tuple[Any, int], ...]
+) -> tuple[tuple[Any, int], ...]:
+  """Returns the longest matching prefix of `(key, reset_depth)` stacks."""
+  out: list[tuple[Any, int]] = []
+  for (ka, da), (kb, db) in zip(a, b):
+    if ka != kb:
+      break
+    out.append((ka, min(da, db)))
+  return tuple(out)
+
+
+def _hoist_cse_metadata(graph: Graph, existing: Node, merged: Node) -> None:
+  """Hoists `existing` to the common prefix & scope shared with `merged`."""
+  old_scope_ids = {sid for sid, _ in existing.node_scopes} | {
+      sid for sid, _ in merged.node_scopes
+  }
+  new_scopes = _common_scoped_prefix(existing.node_scopes, merged.node_scopes)
+  kept_scope_ids = {sid for sid, _ in new_scopes}
+  existing.node_scopes = new_scopes
+  existing.cse_scope_ids = frozenset(
+      existing.cse_scope_ids
+      | merged.cse_scope_ids
+      | (old_scope_ids - kept_scope_ids)
+  )
+  new_prefixes = _common_scoped_prefix(existing.prefixes, merged.prefixes)
+  if new_prefixes != existing.prefixes:
+    old_pfx = '/'.join(seg for seg, _ in existing.prefixes)
+    new_pfx = '/'.join(seg for seg, _ in new_prefixes)
+    old_name = existing.name
+    if old_pfx and old_name.startswith(f'{old_pfx}/'):
+      leaf = old_name[len(old_pfx) + 1 :]
+      new_name = f'{new_pfx}/{leaf}' if new_pfx else leaf
+      if existing.output.name == old_name:
+        was_explicit = graph.is_explicit_stream_name(existing.output, old_name)
+        existing.output.name = new_name
+        if was_explicit:
+          graph.add_stream_name(existing.output, old_name)
+      existing.name = new_name
+    existing.prefixes = new_prefixes
 
 
 def _same_identity_operand(a: Any, b: Any) -> bool:
@@ -1490,6 +1532,7 @@ def _simplify_once(
           None,
       )
       if existing is not None:
+        _hoist_cse_metadata(graph, existing, node)
         graph.replace_stream(node.output, existing.output)
         changed = True
       else:
@@ -1508,13 +1551,13 @@ def optimize_graph(
   constant/identity/uniform `merge`/`switch`, always-active `when`/`whennot`,
   boolean identities/double negation, and boolean mux/when selector
   normalization), pure combinational CSE, and dead-code elimination to a fixed
-  point. Respects uniform clock polymorphism (`∀ 'a. 'a`) on all unpinned
+  point. Respects uniform clock polymorphism (`∀ ?a. ?a`) on all unpinned
   static `Stream`s: polymorphic statics replace `Node`s only on `BASE_CLOCK`
-  (`.`), un-sampled multi-element `merge` arms are never collapsed to a single
-  cursor, CSE merges nodes only with identical execution and output clocks, and
-  folds never drop eagerly-pulled `post`-derived streams or unhandled static
-  mux tags. Leaves graphs containing instantaneous causality cycles or static
-  clock errors untouched so diagnostics remain exact.
+  (`base`), un-sampled multi-element `merge` arms are never collapsed to a
+  single cursor, CSE merges nodes only with identical execution and output
+  clocks, and folds never drop eagerly-pulled `post`-derived streams or
+  unhandled static mux tags. Leaves graphs containing instantaneous causality
+  cycles or static clock errors untouched so diagnostics remain exact.
 
   Args:
     graph: Finalized Psyre `Graph` to optimize.

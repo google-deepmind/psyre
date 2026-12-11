@@ -509,6 +509,15 @@ def _common_prefixes(cluster: list[Node]) -> tuple[tuple[str, int], ...]:
   )
 
 
+def _common_node_scopes(cluster: list[Node]) -> tuple[tuple[int, int], ...]:
+  return tuple(
+      col[0]
+      for col in itertools.takewhile(
+          lambda c: len(set(c)) == 1, zip(*(nd.node_scopes for nd in cluster))
+      )
+  )
+
+
 def _add_wired_node(
     graph: Graph,
     *,
@@ -519,6 +528,7 @@ def _add_wired_node(
     inputs: tuple[Stream, ...],
     arms: Any,
     prefixes: tuple[tuple[str, int], ...],
+    node_scopes: tuple[tuple[int, int], ...] = (),
 ) -> None:
   """Adds a stateless node to `graph` and wires its input streams."""
   nd = graph.add_node(
@@ -530,6 +540,7 @@ def _add_wired_node(
       is_stateful=False,
       arms=arms,
       prefixes=prefixes,
+      node_scopes=node_scopes,
   )
   graph.rewire_node(nd, inputs=inputs, resets=())
 
@@ -630,6 +641,7 @@ def fuse_jit_islands(
     cluster, ext_inputs, exits, label, clk = island_specs[slot]
     arms = new_graph.remap_arms(cluster[0].arms, stream_map)
     prefixes = _common_prefixes(cluster)
+    node_scopes = _common_node_scopes(cluster)
     prefix_str = '/'.join(seg for seg, _ in prefixes)
     scoped_name = f'{prefix_str}/{label}' if prefix_str else label
     super_out = (
@@ -648,6 +660,7 @@ def fuse_jit_islands(
         inputs=tuple(stream_map.get(s.id, s) for s in ext_inputs),
         arms=arms,
         prefixes=prefixes,
+        node_scopes=node_scopes,
     )
     if len(exits) > 1:
       for out_idx, exit_s in enumerate(exits):
@@ -660,6 +673,7 @@ def fuse_jit_islands(
             inputs=(super_out,),
             arms=arms,
             prefixes=prefixes,
+            node_scopes=node_scopes,
         )
     info_by_slot[slot] = JitIslandInfo(
         name=scoped_name,
@@ -673,6 +687,7 @@ def fuse_jit_islands(
     new_graph.set_output(
         map_output_leaves(lambda s: stream_map.get(s.id, s), graph.output)
     )
+  new_graph.prune_node_scopes()
   new_graph.mark_finalized()
   check_causality(new_graph)
   return new_graph, tuple(info_by_slot[i] for i in range(len(island_specs)))

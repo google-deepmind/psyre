@@ -20,7 +20,10 @@ may change without notice. Replicates `examples/src/gmoe.py` without explicit
 `_training_streams`), while reusing shared helpers from `examples/src/gmoe.py`
 (note that `pass_gating_network` and `hierarchical_model(...,
 switch_mode=...)` delegate to `_gmoe` implementations that still use internal
-`lambda:` thunks).
+`lambda:` thunks). Stage-1 `@psyre_node` clock signatures
+(`check_clocks(g).format_node_signatures()`) match `examples/src/gmoe.py`
+across every port clock (with `rnn_perceptron_rtrl` naming its output stream
+`rtrl_state`).
 """
 
 from collections.abc import Sequence

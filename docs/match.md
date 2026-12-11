@@ -23,7 +23,7 @@ out = m.y
 ```
 
 > **Static vs. Base-Clock Waveforms Inside Arms:** An unpinned static stream
-> `s = Stream([10, 20, 30])` is clock-polymorphic (`∀ 'a. 'a`): its cursor
+> `s = Stream([10, 20, 30])` is clock-polymorphic (`∀ ?a. ?a`): its cursor
 > advances **only** on ticks when the consuming arm is active. Anchor it with
 > `Stream.on_base([10, 20, 30])` to sample global base ticks instead:
 >

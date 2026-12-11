@@ -800,6 +800,9 @@ class SchematicView:
       default_factory=dict
   )
   info_by_dom_id: Mapping[str, str] = dataclasses.field(default_factory=dict)
+  signature_by_dom_id: Mapping[str, str] = dataclasses.field(
+      default_factory=dict
+  )
   net_by_dom_id: Mapping[str, str] = dataclasses.field(default_factory=dict)
   fsm_box_by_dom_id: Mapping[str, str] = dataclasses.field(default_factory=dict)
   fsm_cluster_by_dom_id: Mapping[str, str] = dataclasses.field(
@@ -1607,6 +1610,7 @@ def _shorten_static_stream_edges(
           ('data-psyre-net', view.net_by_dom_id),
           ('data-psyre-fsm-box', view.fsm_box_by_dom_id),
           ('data-psyre-info', view.info_by_dom_id),
+          ('data-psyre-signature', view.signature_by_dom_id),
       ):
         if (val := mapping.get(c_dom)) is not None:
           node_attrs[attr] = val
@@ -1986,6 +1990,7 @@ def render_view_svg(view: SchematicView) -> str:
       ('data-psyre-fsm-box', view.fsm_box_by_dom_id),
       ('data-psyre-fsm-cluster', view.fsm_cluster_by_dom_id),
       ('data-psyre-net', view.net_by_dom_id),
+      ('data-psyre-signature', view.signature_by_dom_id),
   )
   for group in root.iter(_TAG_G):
     dom_id = group.get('id', '')

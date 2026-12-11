@@ -46,9 +46,14 @@ shares it immutably across all rendered expansion states:
   (`gui.STYLE_CYCLE`, `CAUSALITY_CYCLE=true` in hover tooltips) and are never
   elided into net-reference stubs, making causality errors inspectable directly
   in the schematic.
-- **Explicit stream aliases**: Preserves both the producer node name and any
-  distinct explicit stream alias recorded via `Graph.stream_names()`, exposing
-  both in tooltips.
+- **Explicit stream aliases & clock signatures**: Preserves both the producer
+  node name and any distinct explicit stream alias recorded via
+  `Graph.stream_names()`, exposing both in tooltips. Also attaches unified
+  clock signatures ([`psyre.clock`](clock.md#unified-dependent--periodic-clock-expression-syntax))
+  via `sig=...` in hover tooltips (`data-psyre-info` / `<title>`) and full
+  `data-psyre-signature` SVG attributes on every visible primitive node (from
+  `ClockAnalysis.format_node_op_signature`), collapsed `@psyre_node` box, and
+  expanded `@psyre_node` cluster (from `ClockAnalysis.node_signatures`).
 - **`node.prefixes`-driven hierarchy**: Automaton and `@psyre_node` hierarchy
   prefixes are read directly from `node.prefixes` (percent-escaping `%` and `/`
   inside each segment before joining with `'/'`, and decoding back to readable
@@ -59,12 +64,12 @@ shares it immutably across all rendered expansion states:
   base subclock is the longest common `ClockStep` prefix across its clocked
   member nodes (nodes with at least one input or reset), preventing source-less
   constant nodes from collapsing an entire subclocked automaton back to the
-  base clock `.`.
+  base clock `base`.
 
 ### Strict Tree-Nested Dual Clustering
 
 Graphviz requires clusters to form a strict tree. `psyre.visualize` combines
-hierarchy clusters (`@psyre_node` / `automaton` scopes) and synchronous `on`
+hierarchy clusters (`@psyre_node` / `automaton` scopes) and synchronous `>>`
 subclock boxes (`group_by_activity=True`) into one tree:
 
 - Each hierarchy cluster is placed inside its parent hierarchy at its base

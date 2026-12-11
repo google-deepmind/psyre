@@ -52,7 +52,7 @@ Three static invariants guard every rewrite:
 - **Clock compatibility (`_clock_compatible`)**: Replacing a node with a
   concrete stream requires exact clock equality (`clocks.stream_clock(repl) ==
   out_clk`). Replacing a node with an unpinned polymorphic static stream is
-  permitted **only on `BASE_CLOCK`** (`.`), because polymorphic statics carry no
+  permitted **only on `BASE_CLOCK`** (`base`), because polymorphic statics carry no
   `Absent` markers (`SYNC`) or finite-horizon subclock token bounds (`KAHN`).
 - **`post` early-EOF (`Bottom`) preservation**: Computes `eof_ids`, the forward
   transitive cone of all `post` nodes (zero overhead when no `post` exists).
@@ -151,8 +151,9 @@ where `common.is_pure_step_func(node.step_func)` is `True` (including built-in
 `Stream` ops, `psyre.math.{axpy,exp,sumprod,tanh,top2_softmax,grad_top2_softmax}`,
 `@psyre_comb`, and pure NumPy/JAX lifted ops)—are deduplicated when:
 
-1. They share the same hierarchy prefix names (`node.prefixes`), so CSE never
-   merges across distinct `@psyre_node` / `automaton` scopes.
+1. Hierarchy decorations (`@psyre_node` / `push_prefix`) are ignored so CSE
+   breaks through `@psyre_node` boundaries, hoisting the retained node to the
+   common enclosing prefix and `NodeScope`.
 2. They share the same operator identity via
    [`common.same_step_func(a.step_func, b.step_func)`](common.md#node-decorators--cache-free-structural-cse-same_step_func)
    (with `when`/`whennot` unified under `normalize_when_selector` and

@@ -47,7 +47,7 @@ traces = Scheduler.run(ema_step, horizon=3)
 
 | Dimension | Mechanism | Example |
 |---|---|---|
-| **Temporal (across ticks)** | Psyre `Stream`, clocks (`.` / `. on c`), `fby`, `when`, `merge`, `match`, `automaton`, `reset` | Sparse expert dispatch (`when(c_k, x)`), recurrent state (`fby(w0, lambda: w_next)`), mode switches |
+| **Temporal (across ticks)** | Psyre `Stream`, clocks (`base` / `clock(c)`), `fby`, `when`, `merge`, `match`, `automaton`, `reset` | Sparse expert dispatch (`when(c_k, x)`), recurrent state (`fby(w0, lambda: w_next)`), mode switches |
 | **Spatial (within one tick)** | JAX / NumPy array axes, `srjax.vmap`, `srjax.jnp.*`, `srlax.*` | Batched matrix multiply, intra-tick `srlax.scan`, `srjax.value_and_grad` over parameters |
 | **Bridge (streams ↔ batch axis)** | `stack_streams`, `unstack_stream`, `batch_streams`, `pack_stream`, `unpack_stream` | Structural lane expansion across heterogeneous stateful/clocked subgraphs |
 

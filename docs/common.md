@@ -78,9 +78,13 @@ Stage-1 constructs track lexical nesting via `ContextVar` tuples:
 - `prefix_stack`: enclosing `@psyre_node(name)` / `automaton(name=...)` segments
   stored as `(segment_name, reset_depth)` pairs so inner resets know their
   enclosing hierarchy.
+- `node_scope_stack`: enclosing `@psyre_node` invocation IDs stored as
+  `(scope_id, reset_depth)` pairs so every created `Node` records its lexical
+  [`NodeScope`](graph.md#nodescope) ancestry and entry reset depth.
 - `arm_stack`: enclosing `ArmScope` tokens (compared by object identity,
-  `eq=False`, storing `cond`, `selector`, `reset_depth`, and `prefixes`).
-- `CapturedEnv.capture()` / `.restore()` snapshots and restores all three stacks
+  `eq=False`, storing `cond`, `selector`, `reset_depth`, `prefixes`, and
+  `node_scopes`).
+- `CapturedEnv.capture()` / `.restore()` snapshots and restores all four stacks
   around deferred Stage-1 thunks and `match`/`automaton` arm outputs.
 - `active_block` + `BlockHandle(Mapping)`: collects optional block-level
   default outputs (before the first arm) and per-arm named outputs during
@@ -171,10 +175,11 @@ enforcing first-order streams and preventing double-thunk escape bugs.
 ### Stage-1 Contexts, Scopes & Control Records
 
 - `ContextVar`s: `active_builder`, `active_scheduler`, `reset_stack`,
-  `prefix_stack`, `arm_stack`, `active_block`.
+  `prefix_stack`, `node_scope_stack`, `arm_stack`, `active_block`.
 - Scope managers: `push_reset(r_stream)` (aliased as `reset`, *re-exported from
-  `psyre`*), `push_prefix(prefix)`, `push_arm(arm)`,
-  `activate_block_context(ctx)`, `require_open_arm_context(expected_kind, caller)`.
+  `psyre`*), `push_prefix(prefix)`, `push_node_scope(scope_id)`,
+  `push_arm(arm)`, `activate_block_context(ctx)`,
+  `require_open_arm_context(expected_kind, caller)`.
 - Data classes & helpers: `ArmScope`, `remap_arm_scopes`, `CapturedEnv`
   (`.capture()`, `.restore()`), `MatchArm`, `ArmRecord`, `BlockContext`,
   `BlockHandle(Mapping)`.
@@ -192,8 +197,10 @@ enforcing first-order streams and preventing double-thunk escape bugs.
   - `psyre_loop(step_func=None, *, prepare=None, stateful=False)`
   - `psyre_comb(func=None, *, prepare=None, nout=None, static_argnums=(), static_argnames=(), static_literals=True)`
   - `psyre_sequ(inst_func=None, *, prepare=None, nout=None, static_argnums=(), static_argnames=(), static_literals=True)`
-  - `psyre_node(name: str | None = None)` (also usable bare as `@psyre_node`,
-    defaulting the prefix to `fn.__name__`)
+  - `psyre_node(name: str | Callable = '')` (usable bare as `@psyre_node`,
+    defaulting the prefix to `fn.__name__`, or parameterized as
+    `@psyre_node('prefix')`; records a [`NodeScope`](graph.md#nodescope) on the
+    active `GraphBuilder` with bound formal inputs and return leaves)
 - Step-function helpers & predicates: `make_comb_step_func` (always pure),
   `make_sequ_step_func` (stateful wrapper for impure callables),
   `same_step_func`, `emit_comb_node`, `is_pure_step_func` *(re-exported)*,

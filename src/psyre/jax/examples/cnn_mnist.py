@@ -18,6 +18,15 @@ Dense+ReLU -> Dense+Softmax`) using `jax.lax`, `psyre.jax.value_and_grad`, a
 single `fby` parameter feedback stream carrying `CnnParams`, and
 `Stream.periodic` mini-batch cycling. See `cnn_mnist_eager.py` and
 `cnn_mnist_jit.py` for the eager and XLA JIT-compiled specializations.
+
+Stage-1 `@psyre_node` clock signature (via
+`check_clocks(g).format_node_signatures()` on `Cnn.build_graph(...)`):
+
+```text
+@psyre_node cnn_train [training_streams](x_batch: ?a, y_batch: ?b) -> (
+  params: base, out[1]: base, out[2]: base,
+)
+```
 """
 
 from __future__ import annotations
@@ -41,15 +50,15 @@ except ImportError as err:  # pragma: no cover
       'pip install "psyre[jax]"'
   ) from err
 
-# pylint: disable=g-importing-member
+# pylint: disable=g-importing-member,g-multiple-import
 from psyre import jax as srjax
 from psyre.builder import build_graph
-from psyre.common import fby
+from psyre.common import fby, psyre_node
 from psyre.graph import Graph
 from psyre.scheduler import Scheduler
 from psyre.stream import Stream
 
-# pylint: enable=g-import-not-at-top,g-importing-member
+# pylint: enable=g-import-not-at-top,g-importing-member,g-multiple-import
 
 
 class CnnParams(NamedTuple):
@@ -179,6 +188,7 @@ class Cnn:
     """Evaluates `(cce, ce)` (implemented by eager/JIT subclasses)."""
     raise NotImplementedError
 
+  @psyre_node('cnn_train')
   def training_streams(
       self, x_batch: Stream, y_batch: Stream
   ) -> tuple[Stream, Stream, Stream]:

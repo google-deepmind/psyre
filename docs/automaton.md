@@ -28,7 +28,7 @@ active_state, result = a.state, a.out
 ```
 
 > **Static vs. Base-Clock Waveforms Inside States:** An unpinned static stream
-> `s = Stream([10, 20, 30])` is clock-polymorphic (`∀ 'a. 'a`): its cursor
+> `s = Stream([10, 20, 30])` is clock-polymorphic (`∀ ?a. ?a`): its cursor
 > advances **only** on ticks when the consuming state is active. Anchor it with
 > `Stream.on_base([10, 20, 30])` to sample global base ticks instead:
 >

@@ -40,6 +40,7 @@ else:  # pragma: no cover
   cnn_mnist_eager = None
   cnn_mnist_jit = None
 
+from psyre.clock import check_clocks
 from psyre.scheduler import Scheduler
 from psyre.stream import Stream
 
@@ -168,6 +169,39 @@ class JaxCnnMnistTest(absltest.TestCase):
           cnn.cce_history[0], cnn.cce_history[2], places=4
       )
       np.testing.assert_allclose(cnn.cce_history[:3], cnn.cce_history[3:])
+
+  def test_stage1_cnn_train_signature_preserved_across_jit_fusion(self):
+    x = [jnp.zeros((2, 8, 8, 1), dtype=jnp.float32)]
+    y = [jnp.eye(4, dtype=jnp.float32)[:2]]
+    eager = cnn_mnist_eager.Cnn(**_small_kwargs())
+    jitted = cnn_mnist_jit.Cnn(**_small_kwargs())
+    g_eager = eager.build_graph(x, y)
+    g_jit = jitted.build_graph(x, y)
+
+    for label, g, expected_jit in (
+        ('eager', g_eager, False),
+        ('jit', g_jit, True),
+    ):
+      with self.subTest(variant=label):
+        clks = check_clocks(g)
+        self.assertEqual([s.path for s in g.node_scopes], ['cnn_train'])
+        sig = clks.node_signature('cnn_train')
+        self.assertEqual(sig.scope.func_name, 'training_streams')
+        self.assertEqual(
+            [(p.name, p.clock_expr) for p in sig.inputs],
+            [('x_batch', '?a'), ('y_batch', '?b')],
+        )
+        self.assertEqual(
+            [p.clock_expr for p in sig.outputs], ['base', 'base', 'base']
+        )
+        self.assertEmpty(sig.resets)
+        self.assertEmpty(sig.captured)
+        sub = clks.scope_subgraph('cnn_train')
+        has_jit_node = any(n.op.startswith('jit_island_') for n in sub.nodes)
+        self.assertEqual(has_jit_node, expected_jit)
+        dump = clks.format_node_signature('cnn_train', include_subgraph=True)
+        self.assertIn('@psyre_node cnn_train [training_streams]', dump)
+        self.assertIn('params = fby(', dump)
 
 
 if __name__ == '__main__':

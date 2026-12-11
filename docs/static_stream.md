@@ -182,5 +182,5 @@ Re-exported from top-level `psyre`.
 ## See Also
 
 - [`psyre.stream`](stream.md) — `Stream` wrapper, `Stream.periodic`, `Stream.once`, `Stream.constant`
-- [`psyre.clock`](clock.md) — Uniform clock polymorphism (`∀ 'a. 'a`) of static streams
+- [`psyre.clock`](clock.md) — Uniform clock polymorphism (`∀ ?a. ?a`) of static streams
 - [`psyre.builder`](builder.md) — `lower_resets` lowering of subclocked static ports

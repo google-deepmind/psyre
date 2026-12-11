@@ -24,6 +24,15 @@ in pure functional form, implementing a fixed `float32` 4-layer CNN
   non-overlapping `(n_rows, n_cols)` window groups.
 * A single `fby` feedback stream carries `CnnParams` across ticks, and
   `Stream.periodic` cycles mini-batches across epochs.
+
+Stage-1 `@psyre_node` clock signature (via
+`check_clocks(g).format_node_signatures()` on `Cnn.build_graph(...)`):
+
+```text
+@psyre_node cnn_train [training_streams](x_batch: ?a, y_batch: ?b) -> (
+  params: base, out[1]: base, out[2]: base, out[3]: base,
+)
+```
 """
 
 from __future__ import annotations
@@ -47,7 +56,7 @@ except ImportError as err:  # pragma: no cover
 # pylint: disable=g-importing-member,g-multiple-import
 from psyre import numpy as srnp
 from psyre.builder import build_graph
-from psyre.common import fby
+from psyre.common import fby, psyre_node
 from psyre.graph import Graph
 from psyre.scheduler import Scheduler
 from psyre.stream import Stream
@@ -413,6 +422,7 @@ class Cnn:
     lr = np.float32(self.learning_rate)
     return CnnParams(*(p - lr * g for p, g in zip(params, grads, strict=True)))
 
+  @psyre_node('cnn_train')
   def training_streams(
       self, x_batch: Stream, y_batch: Stream
   ) -> tuple[Stream, Stream, Stream, Stream]:

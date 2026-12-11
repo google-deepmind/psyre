@@ -27,11 +27,12 @@ pass:
 2. **Semantic DOM attributes & direction restoration**: Maps each `<g>` node and
    edge to `data-psyre-key`, `data-psyre-src`, `data-psyre-dst`,
    `data-psyre-dst-port`, `data-psyre-kind`, `data-psyre-info` (also updating
-   `<title>` for native tooltips), `data-psyre-net`, `data-psyre-fsm-box`, and
-   `data-psyre-fsm-cluster`. For edge IDs in `view.reversed_edge_ids` (emitted
-   with `dir="back"` by [`psyre.visualize`](visualize.md) to keep feedback edges
-   constrained), `src` and `dst` are swapped back to true producer-to-consumer
-   direction.
+   `<title>` for native tooltips), `data-psyre-signature` (extended clock
+   signature on primitive nodes and `@psyre_node` boxes/clusters),
+   `data-psyre-net`, `data-psyre-fsm-box`, and `data-psyre-fsm-cluster`. For
+   edge IDs in `view.reversed_edge_ids` (emitted with `dir="back"` by
+   [`psyre.visualize`](visualize.md) to keep feedback edges constrained), `src`
+   and `dst` are swapped back to true producer-to-consumer direction.
 3. **Custom schematic glyphs**: Replaces generic Graphviz boxes with domain
    symbols keyed by `NodeShapeSpec.kind`:
    - `fby` / `post`: Centered square with a downward `∨` chevron on the top wall
@@ -201,6 +202,7 @@ class SchematicView:
     rankdir: RankDir = 'LR'
     shape_specs: Mapping[str, NodeShapeSpec] = ...
     info_by_dom_id: Mapping[str, str] = ...
+    signature_by_dom_id: Mapping[str, str] = ...
     net_by_dom_id: Mapping[str, str] = ...
     fsm_box_by_dom_id: Mapping[str, str] = ...
     fsm_cluster_by_dom_id: Mapping[str, str] = ...

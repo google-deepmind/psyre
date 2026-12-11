@@ -18,7 +18,8 @@ decoupled layers written entirely in Psyre and synchronized solely through
 static synchronous clocks:
 
 - **Hardware (`systolic_pe`, `systolic_array`)**: operates strictly on scalar
-  wires on the fast hardware base clock (`.`). Each PE holds 4 `fby` registers
+  wires on the fast hardware base clock (`base`). Each PE holds 4 `fby`
+  registers
   (`row_reg`, `col_reg`, merged stationary weight/accumulator `acc_reg`, and
   countdown `phase_reg` where `0` = idle, `1` = WS active, and `3 -> 2 -> 1` =
   remaining OS accumulation steps). The array accepts pre-skewed West/North
@@ -29,7 +30,7 @@ static synchronous clocks:
   `software_feed`, `software_drain`)**: controls the systolic array on slow
   subclocks (`software_controller`), serializes and diagonally skews rows and
   OS-only columns via `fby(..., n=k)` (`software_feed`), deskews South outputs
-  onto `. on output_valid` and collects 4 consecutive rows into a 4x4 matrix
+  onto `clock(output_valid)` and collects 4 consecutive rows into a 4x4 matrix
   (`actual_matrix`) with `matrix_ready` (`software_drain`), automatically
   reuses loaded WS weights when consecutive WS jobs share `rhs`, and
   drains/reloads otherwise (including whenever returning from OS mode, which
@@ -37,16 +38,54 @@ static synchronous clocks:
 - **Host boilerplate (`host_job_source`, `host_verify`)** and top-level
   **`systolic_system`**: keeps workload construction and golden-reference
   checking outside the systolic array's own software control:
-  - `. on fetch_job`: `host_job_source` emits the next `MatmulJob | None` (at
+  - `clock(fetch_job)`: `host_job_source` emits the next `MatmulJob | None` (at
     startup and on the final feed cycle of each active job, enabling
     zero-bubble pipelining).
-  - `. on job_launch`: `host_job_source` emits the host-precomputed
+  - `clock(job_launch)`: `host_job_source` emits the host-precomputed
     `reference_matmul(lhs, rhs)` once per launched job.
-  - `. on output_valid`: `software_drain` collects 4 consecutive deskewed
+  - `clock(output_valid)`: `software_drain` collects 4 consecutive deskewed
     hardware output rows into a 4x4 matrix via a 3-register shift line and
     raises `matrix_ready`.
-  - `. on matrix_ready`: `host_verify` pops the matching expected matrix from a
-    bounded `buffer` FIFO and checks exact equality inside Psyre.
+  - `clock(matrix_ready)`: `host_verify` pops the matching expected matrix from
+    a bounded `buffer` FIFO and checks exact equality inside Psyre.
+
+Stage-1 `@psyre_node` clock signatures (via
+`check_clocks(g).format_node_signatures()` on `systolic_system(...)`):
+
+```text
+@psyre_node host_job_source(fetch_job: base) -> (
+  fetched_job: clock(software_controller/fetch_job),
+  job_launch: base,
+  expected_matrix: clock(host_job_source/job_launch),
+)
+@psyre_node software_feed(
+  fetched_job: clock(software_controller/fetch_job),
+  fetch_job: base, mode: base, load_weights: base, input_valid: base,
+) -> (
+  row_inputs[0..3]: base, col_inputs[0..3]: base,
+  fetched_mode: base, same_rhs: base,
+)
+@psyre_node software_controller(fetched_mode: base, same_rhs: base) -> (
+  control.mode: base, control.load_weights: base,
+  input_valid: base, fetch_job: base,
+)
+@psyre_node systolic_array(
+  row_inputs[0..3]: base, col_inputs[0..3]: base,
+  mode: base, load_weights: base, valid_inputs: base,
+) -> (col_valid[0..3]: base, output_valid: base, col_outputs[0..3]: base)
+  # Contains 16 nested `@psyre_node systolic_array/pe_r_c [systolic_pe]`
+  # scopes (East/South unused `row_out`/`col_out` ports show `<pruned>`).
+@psyre_node software_drain(col_outputs[0..3]: base, output_valid: base) -> (
+  matrix_ready: base,
+  actual_matrix: clock(software_drain/matrix_ready),
+)
+@psyre_node host_verify(
+  actual_matrix: clock(software_drain/matrix_ready),
+  matrix_ready: base,
+  expected_on_launch: clock(host_job_source/job_launch),
+  job_launch: base,
+) -> (verified: clock(software_drain/matrix_ready))
+```
 """
 
 from collections.abc import Callable, Sequence
@@ -443,7 +482,7 @@ def deskew(
     valid: Stream | None = None,
     prefix: str = 'deskew',
 ) -> StreamRow:
-  """Deskews 4 column streams by `3, 2, 1, 0` local ticks onto `. on valid`."""
+  """Deskews 4 column streams by `3, 2, 1, 0` local ticks onto `clock(valid)`."""
   valid_s = Stream(True) if valid is None else valid
   return tuple(
       when(
@@ -473,9 +512,9 @@ def host_job_source(
 
   Symmetric to `host_verify`: normalizes `jobs` and precomputes
   `reference_matmul(lhs, rhs)` in Python, stepping `fetched_job` and
-  `fetched_expected` together on `. on fetch_job` (so enclosing
+  `fetched_expected` together on `clock(fetch_job)` (so enclosing
   `with reset(...)` rewinds both cleanly) and gating `expected_matrix` onto
-  `. on job_launch` outside the systolic array's own `software_controller`.
+  `clock(job_launch)` outside the systolic array's own `software_controller`.
   """
   raw_jobs = [
       (j.mode, _normalize_matrix(j.lhs), _normalize_matrix(j.rhs))
@@ -673,7 +712,7 @@ def software_drain(
     col_outputs: Sequence[Stream],
     output_valid: Stream,
 ) -> DrainOutputs:
-  """Deskews South outputs onto `. on output_valid` and packs 4x4 matrices."""
+  """Deskews South outputs onto `clock(output_valid)` and packs 4x4 matrices."""
   deskewed = deskew(col_outputs, valid=output_valid, prefix='deskew_out')
   cur_row = pack_stream(tuple(to_float(c) for c in deskewed), name='pack_row')
   sub_rst = when(output_valid, Stream(False), name='drain_sub_rst')

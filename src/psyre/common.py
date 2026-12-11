@@ -850,11 +850,14 @@ reset_stack: contextvars.ContextVar[tuple[Any, ...]] = contextvars.ContextVar(
 prefix_stack: contextvars.ContextVar[tuple[tuple[str, int], ...]] = (
     contextvars.ContextVar('psyre_prefix_stack', default=())
 )
+node_scope_stack: contextvars.ContextVar[tuple[tuple[int, int], ...]] = (
+    contextvars.ContextVar('psyre_node_scope_stack', default=())
+)
 
 
 @dataclasses.dataclass(eq=False)
 class ArmScope:
-  """Stage-1 arm condition, tag selector, and reset/prefix stacks."""
+  """Stage-1 arm condition, tag selector, and reset/prefix/scope stacks."""
 
   cond: Any = None
   selector: WhenSelector | None = None
@@ -863,6 +866,9 @@ class ArmScope:
   )
   prefixes: tuple[tuple[str, int], ...] = dataclasses.field(
       default_factory=prefix_stack.get
+  )
+  node_scopes: tuple[tuple[int, int], ...] = dataclasses.field(
+      default_factory=node_scope_stack.get
   )
 
 
@@ -897,30 +903,34 @@ def remap_arm_scopes(
 
 @dataclasses.dataclass(frozen=True)
 class CapturedEnv:
-  """Captured Stage-1 arm, prefix, and reset stacks for match/automaton."""
+  """Captured Stage-1 arm, prefix, reset, and `@psyre_node` scope stacks."""
 
   arms: tuple[ArmScope, ...] = ()
   prefixes: tuple[tuple[str, int], ...] = ()
   resets: tuple[Any, ...] = ()
+  node_scopes: tuple[tuple[int, int], ...] = ()
 
   @classmethod
   def capture(cls) -> 'CapturedEnv':
-    """Captures the active Stage-1 arm, prefix, and reset stacks."""
+    """Captures the active Stage-1 arm, prefix, reset, and scope stacks."""
     return cls(
         arms=arm_stack.get(),
         prefixes=prefix_stack.get(),
         resets=reset_stack.get(),
+        node_scopes=node_scope_stack.get(),
     )
 
   @contextlib.contextmanager
   def restore(self) -> Generator[None, None, None]:
-    """Temporarily restores the captured arm, prefix, and reset stacks."""
+    """Temporarily restores the captured Stage-1 context stacks."""
     arm_token = arm_stack.set(self.arms)
     pfx_token = prefix_stack.set(self.prefixes)
     rst_token = reset_stack.set(self.resets)
+    scp_token = node_scope_stack.set(self.node_scopes)
     try:
       yield
     finally:
+      node_scope_stack.reset(scp_token)
       reset_stack.reset(rst_token)
       prefix_stack.reset(pfx_token)
       arm_stack.reset(arm_token)
@@ -946,6 +956,11 @@ def push_reset(r_stream: Any) -> contextlib.AbstractContextManager[None]:
 def push_prefix(prefix: str) -> contextlib.AbstractContextManager[None]:
   """Pushes a hierarchical node name prefix segment onto the active stack."""
   return _push_stack(prefix_stack, (prefix, len(reset_stack.get())))
+
+
+def push_node_scope(scope_id: int) -> contextlib.AbstractContextManager[None]:
+  """Pushes an active `@psyre_node` scope ID onto the Stage-1 scope stack."""
+  return _push_stack(node_scope_stack, (scope_id, len(reset_stack.get())))
 
 
 def push_arm(arm: ArmScope) -> contextlib.AbstractContextManager[None]:
@@ -1798,14 +1813,52 @@ def psyre_node(
     raise TypeError('psyre_node(name) requires a non-empty str argument.')
 
   def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+    try:
+      fn_sig: inspect.Signature | None = inspect.signature(fn)
+    except (TypeError, ValueError):
+      fn_sig = None
+    fn_name = callable_name(fn, name)
+
     @functools.wraps(fn)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
-      require_builder()
+      builder = require_builder()
       scope_name = kwargs.pop('name', name)
       if not isinstance(scope_name, str) or not scope_name:
         raise TypeError('psyre_node name must be a non-empty str.')
-      with push_prefix(scope_name):
-        return fn(*args, **kwargs)
+      bound_inputs: list[tuple[str, Any]] = []
+      if fn_sig is not None:
+        try:
+          bound = fn_sig.bind(*args, **kwargs)
+        except TypeError:
+          bound = None
+        if bound is not None:
+          for param_name, val in bound.arguments.items():
+            param = fn_sig.parameters[param_name]
+            if param.kind == inspect.Parameter.VAR_KEYWORD and isinstance(
+                val, Mapping
+            ):
+              for kw_k, kw_v in val.items():
+                bound_inputs.append((str(kw_k), kw_v))
+            else:
+              bound_inputs.append((param_name, val))
+      if not bound_inputs and (args or kwargs):
+        for idx, arg in enumerate(args):
+          bound_inputs.append((f'arg{idx}', arg))
+        for kw_k, kw_v in kwargs.items():
+          bound_inputs.append((str(kw_k), kw_v))
+      scope_id = builder.begin_node_scope(
+          func_name=fn_name,
+          name=scope_name,
+          bound_inputs=tuple(bound_inputs),
+      )
+      try:
+        with push_prefix(scope_name), push_node_scope(scope_id):
+          result = fn(*args, **kwargs)
+      except BaseException:
+        builder.abort_node_scope(scope_id)
+        raise
+      builder.end_node_scope(scope_id, result)
+      return result
 
     return wrapper
 

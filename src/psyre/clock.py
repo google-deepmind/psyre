@@ -15,12 +15,15 @@
 
 Every stream in a finalized Psyre `Graph` is assigned a synchronous clock:
 
-* **Base clock (`.` / `BASE_CLOCK`)**: ticks once on every global activation.
-* **Subclock (`<root> on <pred>`)**: ticks strictly on the subset of parent
-  ticks where the selector stream satisfies `<pred>` (boolean `on c` /
-  `on not c`, or tagged `on (s == v)` / `on (s in {...})` / negated forms).
-* **Polymorphic clock (`'a`, `'b`, ...)**: a universally quantified clock
-  variable (`∀ 'a. 'a`) attached to **all** unpinned static `Stream`s — both
+* **Base clock (`base` / `BASE_CLOCK`)**: ticks once on every global
+  activation.
+* **Subclock (`clock(<pred>)` / `<ck1> >> <ck2>`)**: ticks strictly on the
+  subset of parent ticks where the selector stream satisfies `<pred>` (boolean
+  `clock(c)` / `clock(~c)`, tagged `clock(s == v)` / `clock(s in {...})` /
+  negated forms, or anonymous periodic boolean words `u(v)*`), chained with
+  `>>` with leading `base >>` omitted.
+* **Polymorphic clock (`?a`, `?b`, ...)**: a universally quantified clock
+  variable (`∀ ?a. ?a`) attached to **all** unpinned static `Stream`s — both
   1-periodic constants such as `Stream(5)` and finite/periodic sequences such
   as `Stream([10, 20, 30])` or `Stream.periodic(prefix, period)`.
 
@@ -30,7 +33,7 @@ around it). Instead, every consumer port (and every `with reset(r):` scope)
 instantiates the static stream independently on its own local clock:
 
 * A single static stream `s = Stream([10, 20, 30])` may be consumed both on
-  the base clock `.` (e.g. `s + 1`) and on subclocks (e.g. inside `match(c)`
+  the base clock `base` (e.g. `s + 1`) and on subclocks (e.g. inside `match(c)`
   or `merge(c, s, s)`). Each distinct `(stream, target_clock)` instantiation
   consumes `s`'s dense values `s[0], s[1], s[2], ...` starting from index `0`
   on *its own* active ticks.
@@ -73,7 +76,7 @@ References:
 """
 
 import collections
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 import dataclasses
 
 # pylint: disable=g-importing-member,g-multiple-import
@@ -92,6 +95,15 @@ from psyre.common import (
 from psyre.graph import (
     Graph,
     Node,
+    NodeScope,
+    iter_output_leaves,
+)
+from psyre.static_stream import (
+    ConcatWord,
+    LiteralWord,
+    RepeatWord,
+    StaticSequence,
+    StaticWord,
 )
 from psyre.stream import Stream
 
@@ -100,7 +112,7 @@ from psyre.stream import Stream
 
 @dataclasses.dataclass(frozen=True)
 class ClockStep:
-  """Single subclock sampling refinement in synchronous `on` notation."""
+  """Single subclock sampling refinement (`clock(<pred>)`)."""
 
   selector: Stream = dataclasses.field(compare=False)
   values: frozenset[TagKey]
@@ -118,19 +130,21 @@ class ClockStep:
         object.__setattr__(self, 'negated', False)
 
   def __str__(self) -> str:
+    if not self.is_boolean and not self.values:
+      return 'base' if self.negated else '(f)*'
     sel = self.selector_label or f'S_{self.selector.id}'
     if self.is_boolean and not self.negated and len(self.values) == 1:
       ((_, truth),) = tuple(self.values)
-      return f'on {sel}' if truth else f'on not {sel}'
+      return f'clock({sel})' if truth else f'clock(~{sel})'
     formatted = [
         format_tag(val) for _, val in sorted(self.values, key=tag_sort_key)
     ]
     if len(formatted) == 1:
       op = '!=' if self.negated else '=='
-      return f'on ({sel} {op} {formatted[0]})'
+      return f'clock({sel} {op} {formatted[0]})'
     vals = ', '.join(formatted)
     op = 'not in' if self.negated else 'in'
-    return f'on ({sel} {op} {{{vals}}})'
+    return f'clock({sel} {op} {{{vals}}})'
 
   def to_when_selector(self) -> WhenSelector:
     """Converts this `ClockStep` into the equivalent `WhenSelector`."""
@@ -148,12 +162,13 @@ class ClockStep:
 
 @dataclasses.dataclass(frozen=True)
 class Clock:
-  """Synchronous stream or node clock (`.`, `'a`, or `<root> on ...`).
+  """Synchronous stream or node clock (`base`, `?a`, or `<step1> >> ...`).
 
   A `Clock` is either:
-  * Concrete (`var is None`): rooted at the global base clock `.`
-    (`BASE_CLOCK`) followed by zero or more `ClockStep` sampling refinements.
-  * Polymorphic (`var is not None`, e.g. `'a`, `'b`): the universally
+  * Concrete (`var is None`): rooted at the global base clock `base`
+    (`BASE_CLOCK`) followed by zero or more `ClockStep` sampling refinements
+    joined by `>>` (omitting leading `base >>` when refined).
+  * Polymorphic (`var is not None`, e.g. `?a`, `?b`): the universally
     quantified clock assigned to unpinned static `Stream`s. Each consumer port
     instantiates a polymorphic static stream at the port's own concrete clock.
   """
@@ -163,32 +178,34 @@ class Clock:
 
   def __post_init__(self) -> None:
     if self.var is not None:
-      if not self.var or self.var == "'":
+      raw = self.var.lstrip("?'")
+      if not raw:
         raise ValueError(f'Invalid polymorphic clock variable {self.var!r}.')
-      if not self.var.startswith("'"):
-        object.__setattr__(self, 'var', f"'{self.var}")
+      norm = f'?{raw}'
+      if self.var != norm:
+        object.__setattr__(self, 'var', norm)
 
   @classmethod
   def polymorphic(cls, var: int | str = 0) -> 'Clock':
-    """Creates a polymorphic clock variable (e.g. `'a`, `'b`)."""
+    """Creates a polymorphic clock variable (e.g. `?a`, `?b`)."""
     if isinstance(var, int):
       if var < 0:
         raise ValueError(f'Clock variable index must be >= 0, got {var}.')
       letter = chr(ord('a') + (var % 26))
       cycle = var // 26
-      name = f"'{letter}" if cycle == 0 else f"'{letter}{cycle}"
+      name = f'?{letter}' if cycle == 0 else f'?{letter}{cycle}'
     else:
       name = var
     return cls(steps=(), var=name)
 
   @property
   def is_base(self) -> bool:
-    """True when this clock is the root base clock `.`."""
+    """True when this clock is the root base clock `base`."""
     return self.var is None and not self.steps
 
   @property
   def is_polymorphic(self) -> bool:
-    """True when rooted at a polymorphic clock variable such as `'a`."""
+    """True when rooted at a polymorphic clock variable such as `?a`."""
     return self.var is not None
 
   def on(self, step: ClockStep) -> 'Clock':
@@ -214,13 +231,379 @@ class Clock:
     return True
 
   def __str__(self) -> str:
-    root = '.' if self.var is None else self.var
-    if not self.steps:
-      return root
-    return f"{root} {' '.join(str(step) for step in self.steps)}"
+    parts: list[str] = []
+    if self.var is not None:
+      parts.append(self.var)
+    for step in self.steps:
+      step_str = str(step)
+      if step_str == '(f)*':
+        return '(f)*'
+      if step_str == 'base':
+        continue
+      parts.append(step_str)
+    if not parts:
+      return 'base'
+    return ' >> '.join(parts)
 
 
 BASE_CLOCK = Clock()
+
+
+def _next_poly_var_name(index: int) -> str:
+  """Formats zero-based polymorphic clock variable index as `?a`, `?b`, ..."""
+  letter = chr(ord('a') + (index % 26))
+  cycle = index // 26
+  return f'?{letter}' if cycle == 0 else f'?{letter}{cycle}'
+
+
+def _collect_bool_word_tokens(
+    word: StaticWord,
+    *,
+    negated: bool,
+    out: list[tuple[str, int]],
+) -> None:
+  """Appends run-length-compressed `(token, count)` entries for a bool word."""
+
+  def emit(tok: str, count: int) -> None:
+    if count <= 0:
+      return
+    if out and out[-1][0] == tok:
+      out[-1] = (tok, out[-1][1] + count)
+    else:
+      out.append((tok, count))
+
+  if isinstance(word, LiteralWord):
+    for item in word.items:
+      emit('t' if (bool(item) != negated) else 'f', 1)
+  elif isinstance(word, RepeatWord):
+    inner_tokens: list[tuple[str, int]] = []
+    _collect_bool_word_tokens(word.inner, negated=negated, out=inner_tokens)
+    if len(inner_tokens) == 1:
+      tok, cnt = inner_tokens[0]
+      emit(tok, cnt * word.count_n)
+    else:
+      inner_str = _render_bool_tokens(inner_tokens)
+      emit(f'({inner_str})', word.count_n)
+  elif isinstance(word, ConcatWord):
+    for part in word.parts:
+      _collect_bool_word_tokens(part, negated=negated, out=out)
+
+
+def _render_bool_tokens(tokens: Sequence[tuple[str, int]]) -> str:
+  """Renders `(token, count)` entries in compact periodic word notation."""
+  parts: list[str] = []
+  for tok, count in tokens:
+    parts.append(tok if count == 1 else f'{tok}{count}')
+  return ''.join(parts)
+
+
+def _format_bool_static_sequence(
+    seq: StaticSequence, *, negated: bool = False
+) -> str:
+  """Formats a boolean `StaticSequence` as `base`, `(f)*`, or `u(v)*`."""
+  if seq.is_one_periodic:
+    return 'base' if (bool(seq.const_value) != negated) else '(f)*'
+  u_ok, u_val = seq.period.uniform_value()
+  if u_ok:
+    per_str = 't' if (bool(u_val) != negated) else 'f'
+  else:
+    per_tokens: list[tuple[str, int]] = []
+    _collect_bool_word_tokens(seq.period, negated=negated, out=per_tokens)
+    per_str = _render_bool_tokens(per_tokens)
+  if seq.prefix.length == 0:
+    return f'({per_str})*'
+  pfx_tokens: list[tuple[str, int]] = []
+  _collect_bool_word_tokens(seq.prefix, negated=negated, out=pfx_tokens)
+  pfx_str = _render_bool_tokens(pfx_tokens)
+  return f'{pfx_str}({per_str})*'
+
+
+def _has_explicit_selector_name(graph: Graph, stream: Stream) -> bool:
+  """Returns True if `stream` carries an explicit user-assigned name."""
+  resolved = graph.resolve_stream(stream)
+  return any(
+      graph.is_explicit_stream_name(resolved, nm)
+      for nm in graph.stream_names(resolved)
+  )
+
+
+def _selector_expr_label(
+    step: ClockStep, graph: Graph | None = None
+) -> str:
+  """Returns a deterministic selector label for extended clock formatting."""
+  raw_label = step.selector_label
+  fallback_id_label = f'S_{step.selector.id}'
+  if raw_label and raw_label != fallback_id_label:
+    return raw_label
+  if graph is not None:
+    resolved = graph.resolve_stream(step.selector)
+    explicit = graph.explicit_stream_names()
+    if (exp_nm := explicit.get(resolved.id)) is not None:
+      return exp_nm
+    prod = graph.producer(resolved)
+    if prod is not None:
+      return f'{prod.name or prod.op}#{prod.id}'
+  return raw_label or fallback_id_label
+
+
+def format_clock_step_expr(
+    step: ClockStep, *, graph: Graph | None = None
+) -> str:
+  """Formats a `ClockStep` in dependent/n-synchronous clock syntax.
+
+  Examples:
+    * Positive boolean stream `c`: `'clock(c)'`
+    * Negated boolean stream `c`: `'clock(~c)'`
+    * Tagged selector `s == Mode.WS`: `'clock(s == Mode.WS)'`
+    * Anonymous periodic boolean static stream: `'f5(f4t)3(f)*'`, `'(tf)*'`,
+      `'(f)*'`, `'base'`
+
+  Args:
+    step: `ClockStep` refinement to format.
+    graph: Optional finalized `Graph` used to recognize anonymous boolean
+      `StaticSequence` selectors as periodic words and to resolve deterministic
+      producer labels. Resettable `static_stream` selectors also format as
+      periodic words, understood as "periodic up to the next reset" (clock
+      checking still compares distinct selector stream IDs so differently-reset
+      sequences never unify).
+
+  Returns:
+    Formatted clock step string.
+  """
+  if not step.is_boolean and not step.values:
+    return 'base' if step.negated else '(f)*'
+  if step.is_boolean and not step.negated and len(step.values) == 1:
+    ((_, truth),) = tuple(step.values)
+    raw_lbl = step.selector_label
+    if raw_lbl.startswith(('False (S_', 'True (S_')):
+      return '(f)*'
+    if graph is not None:
+      resolved = graph.resolve_stream(step.selector)
+      static_src = graph.static_source(resolved)
+      if (
+          static_src is not None
+          and static_src.static_sequence is not None
+          and static_src.static_sequence.is_bool()
+          and not _has_explicit_selector_name(graph, resolved)
+      ):
+        return _format_bool_static_sequence(
+            static_src.static_sequence, negated=not truth
+        )
+    sel = _selector_expr_label(step, graph=graph)
+    return f'clock({sel})' if truth else f'clock(~{sel})'
+  sel = _selector_expr_label(step, graph=graph)
+  formatted = [
+      format_tag(val) for _, val in sorted(step.values, key=tag_sort_key)
+  ]
+  if len(formatted) == 1:
+    op = '!=' if step.negated else '=='
+    return f'clock({sel} {op} {formatted[0]})'
+  vals = ', '.join(formatted)
+  op = 'not in' if step.negated else 'in'
+  return f'clock({sel} {op} {{{vals}}})'
+
+
+def format_clock_expr(
+    clk: Clock,
+    *,
+    graph: Graph | None = None,
+    var_map: dict[str, str] | None = None,
+) -> str:
+  """Formats `clk` in dependent & polymorphic n-synchronous clock syntax.
+
+  Follows the associative right-chaining spine notation:
+    * Base clock `BASE_CLOCK` -> `'base'`
+    * Empty / never-active clock -> `'(f)*'`
+    * Polymorphic clock variable `?a` -> `'?a'` (locally renumbered via
+      `var_map` when provided)
+    * Chained refinements -> `'clock(c1)'`, `'clock(~c1)'`,
+      `'clock(s == Mode.WS) >> clock(c1)'`, `'f5(f4t)3(f)*'`,
+      `'?a >> clock(c1)'`
+
+  Args:
+    clk: `Clock` to format.
+    graph: Optional finalized `Graph` for periodic boolean word formatting and
+      deterministic unnamed selector labels.
+    var_map: Optional mutable dict mapping source polymorphic variable names
+      (e.g. `'?g'`) to normalized local names (`'?a'`, `'?b'`, ...).
+
+  Returns:
+    Clock expression string.
+  """
+  parts: list[str] = []
+  if clk.var is not None:
+    if var_map is not None:
+      mapped = var_map.get(clk.var)
+      if mapped is None:
+        mapped = _next_poly_var_name(len(var_map))
+        var_map[clk.var] = mapped
+      parts.append(mapped)
+    else:
+      parts.append(clk.var)
+  for step in clk.steps:
+    step_str = format_clock_step_expr(step, graph=graph)
+    if step_str == '(f)*':
+      return '(f)*'
+    if step_str == 'base':
+      continue
+    parts.append(step_str)
+  if not parts:
+    return 'base'
+  return ' >> '.join(parts)
+
+
+@dataclasses.dataclass(frozen=True)
+class PortClock:
+  """Clocked boundary port of a `@psyre_node` signature.
+
+  Attributes:
+    name: Port parameter, field, or stream label.
+    stream: Resolved `Stream` bound to this port.
+    clock: Inferred `Clock` of `stream`, or `None` when pruned/absent from the
+      finalized `Graph`.
+    clock_expr: Clock expression string (e.g. `'base'`, `'clock(c1)'`, `'?a'`,
+      or `'<pruned>'`).
+    is_live: `True` when `stream` is live in the analyzed `Graph`.
+    static_repr: Compact static sequence/constant representation when `stream`
+      is static, else `''`.
+  """
+
+  name: str
+  stream: Stream
+  clock: Clock | None
+  clock_expr: str
+  is_live: bool = True
+  static_repr: str = ''
+
+
+@dataclasses.dataclass(frozen=True)
+class SubgraphStreamInfo:
+  """Stream entry in a `@psyre_node` or `Graph` subgraph dump.
+
+  Attributes:
+    label: Deterministic display label for the stream relative to the scope.
+    stream: Resolved `Stream` instance.
+    role: Role within the subgraph (`'input'`, `'reset'`, `'captured'`,
+      `'internal'`, or `'output'`).
+    clock: Inferred `Clock` of `stream`, or `None` if unavailable.
+    clock_expr: Extended clock expression string.
+    producer_id: `Node.id` of the producing node, or `None` for external/static
+      streams.
+    static_repr: Compact static value/periodic-word summary for static streams.
+  """
+
+  label: str
+  stream: Stream
+  role: str
+  clock: Clock | None
+  clock_expr: str
+  producer_id: int | None = None
+  static_repr: str = ''
+
+
+@dataclasses.dataclass(frozen=True)
+class SubgraphNodeInfo:
+  """Primitive `Node` entry in a `@psyre_node` or `Graph` subgraph dump.
+
+  Attributes:
+    node: Stage-1 `Node` instance.
+    label: Node name stripped of the enclosing scope prefix.
+    op: Primitive or operator name.
+    clock: Execution `Clock` of `node`.
+    clock_expr: Extended execution clock expression of `node`.
+    input_labels: Deterministic labels for `node.inputs`.
+    input_clocks: Extended clock expressions for `node.inputs` (per-port
+      expected clocks).
+    output_label: Deterministic label for `node.output`.
+    output_clock_expr: Extended clock expression of `node.output`.
+    reset_labels: Deterministic labels for `node.resets`.
+    reset_clocks: Extended clock expressions for `node.resets`.
+    is_stateful: `True` for stateful nodes.
+    detail: Optional concise op parameter annotation (e.g. `'size=4'`,
+      `'n=2'`).
+  """
+
+  node: Node
+  label: str
+  op: str
+  clock: Clock
+  clock_expr: str
+  input_labels: tuple[str, ...]
+  input_clocks: tuple[str, ...]
+  output_label: str
+  output_clock_expr: str
+  reset_labels: tuple[str, ...] = ()
+  reset_clocks: tuple[str, ...] = ()
+  is_stateful: bool = False
+  detail: str = ''
+
+
+@dataclasses.dataclass(frozen=True)
+class NodeSignature:
+  """Clocked I/O signature of a `@psyre_node` invocation in a `Graph`.
+
+  Attributes:
+    scope: Underlying Stage-1 `NodeScope`.
+    inputs: Ordered formal stream input `PortClock`s.
+    outputs: Ordered formal stream output `PortClock`s.
+    resets: External enclosing reset `PortClock`s active on this scope.
+    captured: External streams read inside the scope not passed as formal args.
+    base_clock: Longest common execution `Clock` across member nodes, or `None`
+      for node-less scopes.
+    base_clock_expr: Clock expression for `base_clock` (default `'base'`).
+    node_count: Total live primitive nodes inside `scope` (recursively).
+    direct_node_count: Live primitive nodes owned directly by `scope`.
+    child_scopes: Paths of direct child `@psyre_node` scopes nested in `scope`.
+  """
+
+  scope: NodeScope
+  inputs: tuple[PortClock, ...]
+  outputs: tuple[PortClock, ...]
+  resets: tuple[PortClock, ...] = ()
+  captured: tuple[PortClock, ...] = ()
+  base_clock: Clock | None = None
+  base_clock_expr: str = 'base'
+  node_count: int = 0
+  direct_node_count: int = 0
+  child_scopes: tuple[str, ...] = ()
+
+  def format_compact(self, *, include_header: bool = True) -> str:
+    """Formats this signature on a single line in extended clock syntax."""
+    in_str = ', '.join(f'{p.name}: {p.clock_expr}' for p in self.inputs)
+    out_str = ', '.join(f'{p.name}: {p.clock_expr}' for p in self.outputs)
+    clauses: list[str] = []
+    if self.resets:
+      rst_str = ', '.join(f'{p.name}: {p.clock_expr}' for p in self.resets)
+      clauses.append(f'[reset: {rst_str}]')
+    if self.captured:
+      cap_str = ', '.join(f'{p.name}: {p.clock_expr}' for p in self.captured)
+      clauses.append(f'[captured: {cap_str}]')
+    extra = f" {' '.join(clauses)}" if clauses else ''
+    body = f'({in_str}){extra} -> ({out_str})'
+    if not include_header:
+      return body
+    fn_tag = (
+        f' [{self.scope.func_name}]'
+        if self.scope.func_name != self.scope.name
+        else ''
+    )
+    return f'@psyre_node {self.scope.path}{fn_tag}{body}'
+
+
+@dataclasses.dataclass(frozen=True)
+class SubgraphInfo:
+  """Complete clocked signature, streams, and nodes for a `@psyre_node` scope.
+
+  Attributes:
+    signature: Clocked `NodeSignature` for the scope.
+    streams: Ordered `SubgraphStreamInfo` entries for boundary and internal
+      streams.
+    nodes: Ordered `SubgraphNodeInfo` entries for primitive nodes in the scope.
+  """
+
+  signature: NodeSignature
+  streams: tuple[SubgraphStreamInfo, ...]
+  nodes: tuple[SubgraphNodeInfo, ...]
 
 
 class ClockError(RuntimeError):  # pylint: disable=g-bad-exception-name
@@ -239,7 +622,7 @@ class ClockAnalysis:
   """Inferred node, stream, port, and reset clocks for a finalized `Graph`.
 
   Unpinned static `Stream`s appear as distinct polymorphic clock variables
-  (`'a`, `'b`, ...) in `stream_clock(stream)`. Concrete instantiation clocks
+  (`?a`, `?b`, ...) in `stream_clock(stream)`. Concrete instantiation clocks
   for each consumer port and reset scope are available via `input_clock` and
   `reset_clock`.
   """
@@ -285,9 +668,9 @@ class ClockAnalysis:
   def stream_clock(self, stream: Stream) -> Clock:
     """Returns the inferred `Clock` of `stream`.
 
-    Unpinned static streams return polymorphic clocks (`'a`, `'b`, ...).
+    Unpinned static streams return polymorphic clocks (`?a`, `?b`, ...).
     Dynamic streams and base-clock-pinned synthetic anchors return concrete
-    clocks rooted at `BASE_CLOCK` (`.`).
+    clocks rooted at `BASE_CLOCK` (`base`).
 
     Args:
       stream: `Stream` belonging to `self.graph` (aliases are resolved).
@@ -418,8 +801,628 @@ class ClockAnalysis:
       return ''
     width = max(len(name) for name in resolved)
     return '\n'.join(
-        f'{indent}{name:<{width}} : {clk}' for name, clk in resolved.items()
+        f'{indent}{name:<{width}} : {self.format_clock(clk)}'
+        for name, clk in resolved.items()
     )
+
+  def format_clock(self, clk: Clock) -> str:
+    """Formats `clk` in extended dependent/n-synchronous clock syntax."""
+    return format_clock_expr(clk, graph=self._graph)
+
+  def _static_repr(self, stream: Stream) -> str:
+    """Returns compact static sequence/word representation, or `''`."""
+    src = self._graph.static_source(stream)
+    if src is None or src.static_sequence is None:
+      return ''
+    seq = src.static_sequence
+    if seq.is_bool() and not seq.is_one_periodic:
+      return _format_bool_static_sequence(seq)
+    return seq.format_compact()
+
+  def _deterministic_stream_label(
+      self,
+      stream: Stream,
+      *,
+      scope_prefix: str = '',
+      explicit_names: Mapping[int, str] | None = None,
+      input_indices: Mapping[int, int] | None = None,
+  ) -> str:
+    """Returns a deterministic, human-readable stream label within `graph`."""
+    s = self._graph.resolve_stream(stream)
+    exp = (
+        self._graph.explicit_stream_names()
+        if explicit_names is None
+        else explicit_names
+    )
+    if (nm := exp.get(s.id)) is not None:
+      if scope_prefix and nm.startswith(f'{scope_prefix}/'):
+        return nm[len(scope_prefix) + 1 :]
+      return nm
+    prod = self._graph.producer(s)
+    if prod is not None:
+      local = prod.name or prod.op
+      if scope_prefix and local.startswith(f'{scope_prefix}/'):
+        local = local[len(scope_prefix) + 1 :]
+      return f'{local}#{prod.id}'
+    if s.static:
+      return self._static_repr(s) or f'S_{s.id}'
+    idx_map = (
+        {inp.id: i for i, inp in enumerate(self._graph.input_streams())}
+        if input_indices is None
+        else input_indices
+    )
+    if s.id in idx_map:
+      return f'in#{idx_map[s.id]}'
+    return f'S_{s.id}'
+
+  def _node_detail(self, node: Node) -> str:
+    """Returns concise op-specific metadata for subgraph node listings."""
+    parts: list[str] = []
+    if node.is_primitive('buffer') and 'size' in node.kwargs:
+      parts.append(f"size={node.kwargs['size']}")
+    if node.is_primitive('fby', 'pre', 'post', 'morph'):
+      n_val = node.kwargs.get('n', 1)
+      if isinstance(n_val, int) and not isinstance(n_val, bool) and n_val > 1:
+        parts.append(f'n={n_val}')
+    if node.is_primitive('when'):
+      sel = node.kwargs.get('selector')
+      if isinstance(sel, WhenSelector) and not sel.is_boolean:
+        tags = [
+            format_tag(v) for _, v in sorted(sel.values, key=tag_sort_key)
+        ]
+        if not tags:
+          parts.append('match=*' if sel.negated else 'match=∅')
+        elif len(tags) == 1:
+          parts.append(f"match={'!=' if sel.negated else '=='}{tags[0]}")
+        else:
+          op = 'not in' if sel.negated else 'in'
+          parts.append(f"match {op} {{{', '.join(tags)}}}")
+    if node.is_static_stream():
+      src = node.kwargs.get('source')
+      if isinstance(src, Stream):
+        if s_repr := self._static_repr(src):
+          parts.append(f'values={s_repr}')
+    return ', '.join(parts)
+
+  def _common_clock(self, nodes: Sequence[Node]) -> Clock | None:
+    """Returns longest common concrete prefix `Clock` across `nodes`."""
+    if not nodes:
+      return None
+    clocked = [n for n in nodes if n.inputs or n.resets] or list(nodes)
+    first = self._node_clocks[clocked[0].id]
+    steps = first.steps
+    var = first.var
+    for member in clocked[1:]:
+      m_clk = self._node_clocks[member.id]
+      if m_clk.var != var:
+        return BASE_CLOCK
+      lim = min(len(steps), len(m_clk.steps))
+      lcp = next((i for i in range(lim) if steps[i] != m_clk.steps[i]), lim)
+      steps = steps[:lcp]
+    return Clock(steps=steps, var=var)
+
+  def format_node_op_signature(
+      self,
+      node: Node,
+      *,
+      include_op: bool = True,
+      include_const_false_resets: bool = False,
+  ) -> str:
+    """Formats a primitive `Node`'s port-to-output extended clock signature."""
+    self._graph.validate_node(node)
+    in_clks = [
+        format_clock_expr(self.input_clock(node, idx), graph=self._graph)
+        for idx in range(len(node.inputs))
+    ]
+    out_clk = format_clock_expr(
+        self.stream_clock(node.output), graph=self._graph
+    )
+    rst_clks: list[str] = []
+    if node.is_stateful and node.resets:
+      for r_idx, r_s in enumerate(node.resets):
+        if (
+            not include_const_false_resets
+            and self._graph.is_const_false_reset(r_s)
+        ):
+          continue
+        rst_clks.append(
+            format_clock_expr(self.reset_clock(node, r_idx), graph=self._graph)
+        )
+    rst_part = f" [reset: {', '.join(rst_clks)}]" if rst_clks else ''
+    prefix = node.op if include_op else ''
+    return f"{prefix}({', '.join(in_clks)}){rst_part} -> {out_clk}"
+
+  def _make_port_clock(
+      self,
+      name: str,
+      raw_stream: Stream,
+      var_map: dict[str, str],
+  ) -> PortClock:
+    """Builds a `PortClock` entry for `raw_stream`, handling pruned ports."""
+    resolved = self._graph.resolve_stream(raw_stream)
+    is_live = self._graph.has_stream(resolved) and (
+        resolved.id in self._stream_clocks
+    )
+    if is_live:
+      clk = self._stream_clocks[resolved.id]
+      clk_expr = format_clock_expr(clk, graph=self._graph, var_map=var_map)
+    else:
+      clk = None
+      clk_expr = '<pruned>'
+    return PortClock(
+        name=name,
+        stream=resolved,
+        clock=clk,
+        clock_expr=clk_expr,
+        is_live=is_live,
+        static_repr=self._static_repr(resolved) if resolved.static else '',
+    )
+
+  def node_signature(
+      self,
+      scope: NodeScope | str,
+      *,
+      var_map: dict[str, str] | None = None,
+  ) -> NodeSignature:
+    """Computes the clocked I/O `NodeSignature` of a `@psyre_node` scope.
+
+    Args:
+      scope: `NodeScope` instance or unique `@psyre_node` scope path/name.
+      var_map: Optional shared polymorphic clock-variable renumbering map.
+
+    Returns:
+      A frozen `NodeSignature` describing formal inputs, resets, captured
+      inputs, outputs, base clock, and nested scope summary.
+    """
+    target = self._graph.resolve_node_scope(scope)
+    local_vars: dict[str, str] = {} if var_map is None else var_map
+    explicit = self._graph.explicit_stream_names()
+    input_idx = {s.id: i for i, s in enumerate(self._graph.input_streams())}
+
+    inputs = tuple(
+        self._make_port_clock(p_name, s, local_vars)
+        for p_name, s in target.inputs
+    )
+    resets = tuple(
+        self._make_port_clock(
+            self._deterministic_stream_label(
+                r, explicit_names=explicit, input_indices=input_idx
+            ),
+            r,
+            local_vars,
+        )
+        for r in self._graph.scope_resets(target, include_const_false=False)
+    )
+    captured = tuple(
+        self._make_port_clock(
+            self._deterministic_stream_label(
+                c, explicit_names=explicit, input_indices=input_idx
+            ),
+            c,
+            local_vars,
+        )
+        for c in self._graph.scope_captured_inputs(target)
+    )
+    outputs = tuple(
+        self._make_port_clock(p_name, s, local_vars)
+        for p_name, s in target.outputs
+    )
+    all_nodes = self._graph.scope_nodes(target, recursive=True)
+    direct_nodes = self._graph.scope_nodes(target, recursive=False)
+    base_clk = self._common_clock(all_nodes)
+    base_expr = (
+        format_clock_expr(base_clk, graph=self._graph, var_map=local_vars)
+        if base_clk is not None
+        else 'base'
+    )
+    children = tuple(
+        s.path for s in self._graph.node_scopes if s.parent_id == target.id
+    )
+    return NodeSignature(
+        scope=target,
+        inputs=inputs,
+        outputs=outputs,
+        resets=resets,
+        captured=captured,
+        base_clock=base_clk,
+        base_clock_expr=base_expr,
+        node_count=len(all_nodes),
+        direct_node_count=len(direct_nodes),
+        child_scopes=children,
+    )
+
+  def node_signatures(
+      self,
+      scopes: Iterable[NodeScope | str] | None = None,
+  ) -> tuple[NodeSignature, ...]:
+    """Returns clocked `NodeSignature`s for all (or selected) `@psyre_node`s."""
+    self._graph.require_finalized()
+    targets = self._graph.node_scopes if scopes is None else tuple(scopes)
+    return tuple(self.node_signature(sc) for sc in targets)
+
+  def _build_subgraph_entries(
+      self,
+      *,
+      nodes: Sequence[Node],
+      streams: Sequence[Stream],
+      scope_prefix: str,
+      input_ids: Mapping[int, str],
+      reset_ids: frozenset[int],
+      captured_ids: frozenset[int],
+      output_ids: Mapping[int, str],
+      var_map: dict[str, str],
+  ) -> tuple[tuple[SubgraphStreamInfo, ...], tuple[SubgraphNodeInfo, ...]]:
+    """Builds `SubgraphStreamInfo` and `SubgraphNodeInfo` tuples."""
+    explicit = self._graph.explicit_stream_names()
+    in_idx = {s.id: i for i, s in enumerate(self._graph.input_streams())}
+
+    def label_for(stream: Stream) -> str:
+      s = self._graph.resolve_stream(stream)
+      if s.id in input_ids:
+        return input_ids[s.id]
+      if s.id in output_ids:
+        return output_ids[s.id]
+      return self._deterministic_stream_label(
+          s,
+          scope_prefix=scope_prefix,
+          explicit_names=explicit,
+          input_indices=in_idx,
+      )
+
+    stream_infos: list[SubgraphStreamInfo] = []
+    for raw_s in streams:
+      s = self._graph.resolve_stream(raw_s)
+      if s.id in output_ids:
+        role = 'output'
+      elif s.id in input_ids:
+        role = 'input'
+      elif s.id in reset_ids:
+        role = 'reset'
+      elif s.id in captured_ids:
+        role = 'captured'
+      else:
+        role = 'internal'
+      clk = self._stream_clocks.get(s.id)
+      clk_expr = (
+          format_clock_expr(clk, graph=self._graph, var_map=var_map)
+          if clk is not None
+          else '<pruned>'
+      )
+      prod = self._graph.producer(s)
+      stream_infos.append(
+          SubgraphStreamInfo(
+              label=label_for(s),
+              stream=s,
+              role=role,
+              clock=clk,
+              clock_expr=clk_expr,
+              producer_id=prod.id if prod is not None else None,
+              static_repr=self._static_repr(s) if s.static else '',
+          )
+      )
+
+    node_infos: list[SubgraphNodeInfo] = []
+    for node in nodes:
+      n_clk = self._node_clocks[node.id]
+      n_clk_expr = format_clock_expr(
+          n_clk, graph=self._graph, var_map=var_map
+      )
+      n_lbl = node.name or node.op
+      if scope_prefix and n_lbl.startswith(f'{scope_prefix}/'):
+        n_lbl = n_lbl[len(scope_prefix) + 1 :]
+      in_lbls = tuple(label_for(s) for s in node.inputs)
+      in_clks = tuple(
+          format_clock_expr(
+              self.input_clock(node, idx), graph=self._graph, var_map=var_map
+          )
+          for idx in range(len(node.inputs))
+      )
+      out_lbl = label_for(node.output)
+      out_clk_expr = format_clock_expr(
+          self.stream_clock(node.output), graph=self._graph, var_map=var_map
+      )
+      rst_lbls = tuple(label_for(r) for r in node.resets)
+      rst_clks = tuple(
+          format_clock_expr(
+              self.reset_clock(node, r_idx), graph=self._graph, var_map=var_map
+          )
+          for r_idx in range(len(node.resets))
+      )
+      node_infos.append(
+          SubgraphNodeInfo(
+              node=node,
+              label=n_lbl,
+              op=node.op,
+              clock=n_clk,
+              clock_expr=n_clk_expr,
+              input_labels=in_lbls,
+              input_clocks=in_clks,
+              output_label=out_lbl,
+              output_clock_expr=out_clk_expr,
+              reset_labels=rst_lbls,
+              reset_clocks=rst_clks,
+              is_stateful=node.is_stateful,
+              detail=self._node_detail(node),
+          )
+      )
+    return tuple(stream_infos), tuple(node_infos)
+
+  def scope_subgraph(
+      self,
+      scope: NodeScope | str,
+      *,
+      recursive: bool = True,
+  ) -> SubgraphInfo:
+    """Returns full clocked signature, streams, and nodes for `scope`."""
+    target = self._graph.resolve_node_scope(scope)
+    var_map: dict[str, str] = {}
+    sig = self.node_signature(target, var_map=var_map)
+    nodes = self._graph.scope_nodes(target, recursive=recursive)
+    streams = self._graph.scope_streams(target, recursive=recursive)
+    input_ids = {p.stream.id: p.name for p in sig.inputs if p.is_live}
+    reset_ids = frozenset(p.stream.id for p in sig.resets if p.is_live)
+    captured_ids = frozenset(p.stream.id for p in sig.captured if p.is_live)
+    output_ids = {p.stream.id: p.name for p in sig.outputs if p.is_live}
+    stream_infos, node_infos = self._build_subgraph_entries(
+        nodes=nodes,
+        streams=streams,
+        scope_prefix=target.path,
+        input_ids=input_ids,
+        reset_ids=reset_ids,
+        captured_ids=captured_ids,
+        output_ids=output_ids,
+        var_map=var_map,
+    )
+    return SubgraphInfo(
+        signature=sig,
+        streams=stream_infos,
+        nodes=node_infos,
+    )
+
+  def _format_subgraph_body(
+      self,
+      stream_infos: Sequence[SubgraphStreamInfo],
+      node_infos: Sequence[SubgraphNodeInfo],
+      *,
+      child_scopes: Sequence[str] = (),
+      indent: str = '',
+  ) -> list[str]:
+    """Formats aligned `children:`, `streams:`, and `nodes:` sections."""
+    lines: list[str] = []
+    if child_scopes:
+      lines.append(
+          f"{indent}  children ({len(child_scopes)}): "
+          f"{', '.join(child_scopes)}"
+      )
+    lines.append(f'{indent}  streams ({len(stream_infos)}):')
+    if stream_infos:
+      role_w = max(len(s.role) + 2 for s in stream_infos)
+      lbl_w = max(len(s.label) for s in stream_infos)
+      for s_info in stream_infos:
+        role_tag = f'[{s_info.role}]'
+        suffix_parts: list[str] = []
+        if s_info.static_repr and s_info.static_repr != s_info.label:
+          suffix_parts.append(f'={s_info.static_repr}')
+        if s_info.producer_id is not None:
+          suffix_parts.append(f'producer=#{s_info.producer_id}')
+        suffix = f"  ({', '.join(suffix_parts)})" if suffix_parts else ''
+        lines.append(
+            f'{indent}    {role_tag:<{role_w}} {s_info.label:<{lbl_w}} : '
+            f'{s_info.clock_expr}{suffix}'
+        )
+    lines.append(f'{indent}  nodes ({len(node_infos)}):')
+    if node_infos:
+      id_w = max(len(f'#{n.node.id}') for n in node_infos)
+      for n_info in node_infos:
+        id_tag = f'#{n_info.node.id}'
+        kind = '[stateful]' if n_info.is_stateful else '[comb]    '
+        args: list[str] = []
+        for in_lbl, in_clk in zip(n_info.input_labels, n_info.input_clocks):
+          if in_clk != n_info.clock_expr:
+            args.append(f'{in_lbl} : {in_clk}')
+          else:
+            args.append(in_lbl)
+        if n_info.detail:
+          args.append(n_info.detail)
+        rst_str = ''
+        if n_info.reset_labels:
+          rst_items = [
+              f'{r_lbl} : {r_clk}'
+              for r_lbl, r_clk in zip(
+                  n_info.reset_labels, n_info.reset_clocks
+              )
+          ]
+          rst_str = f" resets=[{', '.join(rst_items)}]"
+        out_str = f'{n_info.output_label} : {n_info.output_clock_expr}'
+        lines.append(
+            f'{indent}    {id_tag:<{id_w}} {kind} {n_info.label} = '
+            f"{n_info.op}({', '.join(args)}){rst_str} -> {out_str}  "
+            f'at {n_info.clock_expr}'
+        )
+    return lines
+
+  def format_node_signature(
+      self,
+      scope: NodeScope | str,
+      *,
+      include_subgraph: bool = False,
+      recursive: bool = True,
+      compact: bool = False,
+      indent: str = '',
+  ) -> str:
+    """Formats the clocked signature (and optional subgraph) of a `@psyre_node`.
+
+    Args:
+      scope: `NodeScope` instance or unique `@psyre_node` scope path/name.
+      include_subgraph: When `True`, appends aligned `streams:` and `nodes:`
+        sections describing the subgraph inside `scope`.
+      recursive: When `include_subgraph=True`, whether to include streams and
+        nodes from nested child `@psyre_node` calls (`True` by default).
+      compact: When `True`, forces a single-line signature header regardless of
+        line length.
+      indent: Leading indentation string prepended to every output line.
+
+    Returns:
+      Formatted signature (and optional subgraph) string.
+    """
+    if include_subgraph:
+      sub = self.scope_subgraph(scope, recursive=recursive)
+      sig = sub.signature
+    else:
+      sub = None
+      sig = self.node_signature(scope)
+    one_line = f'{indent}{sig.format_compact(include_header=True)}'
+    if compact or len(one_line) <= 88:
+      header_lines = [one_line]
+    else:
+      fn_tag = (
+          f' [{sig.scope.func_name}]'
+          if sig.scope.func_name != sig.scope.name
+          else ''
+      )
+      header_lines = [f'{indent}@psyre_node {sig.scope.path}{fn_tag}(']
+      for port in sig.inputs:
+        header_lines.append(f'{indent}  {port.name}: {port.clock_expr},')
+      clauses: list[str] = []
+      if sig.resets:
+        rst_s = ', '.join(f'{p.name}: {p.clock_expr}' for p in sig.resets)
+        clauses.append(f'[reset: {rst_s}]')
+      if sig.captured:
+        cap_s = ', '.join(f'{p.name}: {p.clock_expr}' for p in sig.captured)
+        clauses.append(f'[captured: {cap_s}]')
+      extra = f" {' '.join(clauses)}" if clauses else ''
+      if not sig.outputs:
+        header_lines.append(f'{indent}){extra} -> ()')
+      elif len(sig.outputs) == 1:
+        only = sig.outputs[0]
+        header_lines.append(
+            f'{indent}){extra} -> ({only.name}: {only.clock_expr})'
+        )
+      else:
+        header_lines.append(f'{indent}){extra} -> (')
+        for port in sig.outputs:
+          header_lines.append(f'{indent}  {port.name}: {port.clock_expr},')
+        header_lines.append(f'{indent})')
+    if sub is None:
+      return '\n'.join(header_lines)
+    body_lines = self._format_subgraph_body(
+        sub.streams,
+        sub.nodes,
+        child_scopes=sig.child_scopes if not recursive else (),
+        indent=indent,
+    )
+    return '\n'.join((*header_lines, *body_lines))
+
+  def format_node_signatures(
+      self,
+      scopes: Iterable[NodeScope | str] | None = None,
+      *,
+      include_subgraphs: bool = False,
+      recursive: bool = False,
+      compact: bool = False,
+      indent: str = '',
+  ) -> str:
+    """Formats signatures for all (or selected) `@psyre_node` scopes in Graph.
+
+    Args:
+      scopes: Optional iterable of `NodeScope`s or scope names/paths. Defaults
+        to every `@psyre_node` scope in `self.graph.node_scopes`.
+      include_subgraphs: When `True`, appends each scope's streams and nodes.
+      recursive: When `include_subgraphs=True`, whether parent scopes repeat
+        nodes owned by nested child `@psyre_node` scopes (`False` by default so
+        each node appears once under its innermost `@psyre_node` scope).
+      compact: When `True`, formats every signature header on a single line.
+      indent: Leading indentation string prepended to every output line.
+
+    Returns:
+      Formatted multi-scope report (empty string when no scopes are present).
+    """
+    self._graph.require_finalized()
+    targets = self._graph.node_scopes if scopes is None else tuple(scopes)
+    if not targets:
+      return ''
+    blocks = [
+        self.format_node_signature(
+            sc,
+            include_subgraph=include_subgraphs,
+            recursive=recursive,
+            compact=compact,
+            indent=indent,
+        )
+        for sc in targets
+    ]
+    sep = '\n\n' if include_subgraphs else '\n'
+    return sep.join(blocks)
+
+  def format_subgraph(
+      self,
+      scope: NodeScope | str | None = None,
+      *,
+      recursive: bool = True,
+      indent: str = '',
+  ) -> str:
+    """Formats a clocked subgraph dump for `scope`, or the full `Graph`."""
+    if scope is not None:
+      return self.format_node_signature(
+          scope,
+          include_subgraph=True,
+          recursive=recursive,
+          indent=indent,
+      )
+    self._graph.require_finalized()
+    var_map: dict[str, str] = {}
+    explicit = self._graph.explicit_stream_names()
+    in_streams = self._graph.input_streams()
+    in_idx = {s.id: i for i, s in enumerate(in_streams)}
+    input_ids = {
+        s.id: self._deterministic_stream_label(
+            s, explicit_names=explicit, input_indices=in_idx
+        )
+        for s in in_streams
+    }
+    out_streams = tuple(iter_output_leaves(self._graph.output))
+    output_ids = {
+        self._graph.resolve_stream(s).id: self._deterministic_stream_label(
+            s, explicit_names=explicit, input_indices=in_idx
+        )
+        for s in out_streams
+    }
+    live_streams = tuple(
+        s
+        for s in self._graph.streams
+        if self._graph.resolve_stream(s) is s
+    )
+    stream_infos, node_infos = self._build_subgraph_entries(
+        nodes=self._graph.nodes,
+        streams=live_streams,
+        scope_prefix='',
+        input_ids=input_ids,
+        reset_ids=frozenset(),
+        captured_ids=frozenset(),
+        output_ids=output_ids,
+        var_map=var_map,
+    )
+    in_hdr = ', '.join(
+        f'{input_ids[s.id]}: '
+        f'{format_clock_expr(self.stream_clock(s), graph=self._graph, var_map=var_map)}'
+        for s in in_streams
+    )
+    out_hdr = ', '.join(
+        f'{output_ids[self._graph.resolve_stream(s).id]}: '
+        f'{format_clock_expr(self.stream_clock(s), graph=self._graph, var_map=var_map)}'
+        for s in out_streams
+    )
+    header = f'{indent}graph({in_hdr}) -> ({out_hdr})'
+    top_scopes = tuple(
+        s.path for s in self._graph.node_scopes if s.parent_id is None
+    )
+    body = self._format_subgraph_body(
+        stream_infos,
+        node_infos,
+        child_scopes=top_scopes,
+        indent=indent,
+    )
+    return '\n'.join((header, *body))
 
 
 class _ClockVar:
@@ -432,7 +1435,7 @@ class _ClockVar:
 
 
 class _BaseTerm:
-  """Singleton representing the global base clock (`.`)."""
+  """Singleton representing the global base clock (`base`)."""
 
   __slots__ = ()
 
@@ -442,7 +1445,7 @@ _TRUE_SELECTOR = WhenSelector(is_boolean=True, negated=False)
 
 
 class _OnTerm:
-  """Lazy subclock refinement `base on (cond, selector)`."""
+  """Lazy subclock refinement `base >> clock(cond, selector)`."""
 
   __slots__ = ('base', 'cond', 'selector', 'owner_id')
 
@@ -727,7 +1730,7 @@ class _ClockAnalyzer:
         return None
       key = id(root)
       if key not in var_names:
-        var_names[key] = Clock.polymorphic(len(var_names)).var or "'a"
+        var_names[key] = Clock.polymorphic(len(var_names)).var or '?a'
       return var_names[key]
 
     c1 = Clock(steps=s1, var=_root_var(r1))
@@ -776,7 +1779,7 @@ class _ClockAnalyzer:
     root, target = (r1, p2[n]) if m == 0 else (r2, p1[m])
     if r1 is r2:
       if is_output or node.is_primitive('fby', 'pre'):
-        c_root = Clock(var="'a") if isinstance(r1, _ClockVar) else BASE_CLOCK
+        c_root = Clock(var='?a') if isinstance(r1, _ClockVar) else BASE_CLOCK
         c_sub = Clock(steps=s2 if m == 0 else s1, var=c_root.var)
         raise ClockError(
             f'cyclic clock dependency did not converge '
@@ -1255,7 +2258,7 @@ def check_clocks(graph: Graph) -> ClockAnalysis:
   """Infers and validates synchronous clocks across graph.
 
   Static `Stream`s without a producer (and not base-clock-pinned) receive
-  polymorphic clocks (`'a`, `'b`, ...), regardless of whether they are
+  polymorphic clocks (`?a`, `?b`, ...), regardless of whether they are
   1-periodic constants or multi-element periodic sequences. Each consumer port
   instantiates them at the port's own inferred clock (`input_clock` /
   `reset_clock`).

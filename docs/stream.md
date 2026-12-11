@@ -30,7 +30,7 @@ objects created only at execution time.
 - **Static stream (`Stream(val)`, `Stream.periodic(...)`, `Stream.once(k)`,
   `Stream.constant(val)`)**: Backed by an immutable
   [`StaticSequence`](static_stream.md#staticsequence). Unpinned static streams
-  are **uniformly clock-polymorphic (`∀ 'a. 'a`)**—both 1-periodic constants and
+  are **uniformly clock-polymorphic (`∀ ?a. ?a`)**—both 1-periodic constants and
   multi-element periodic sequences instantiate at each consumer's clock.
 - **No variadic `Stream(a, b)`**: `Stream` accepts `(value=UNSET, *, name='',
   period=UNSET)`. Multi-element sequences must be passed explicitly as a `list`,
@@ -159,7 +159,7 @@ class Stream:
     impulse stream (`True` at active tick `k >= 0`, `False` elsewhere; becomes a
     resettable `static_stream` node inside `with reset(...)`).
   - `Stream.on_base(value: Any, *, name: str = '') -> Stream`: Anchors a static
-    sequence or literal onto `BASE_CLOCK` (`.`) via `when(Stream(True), ...)`
+    sequence or literal onto `BASE_CLOCK` (`base`) via `when(Stream(True), ...)`
     so `match` and `automaton` arms sample global base ticks instead of pausing
     the static cursor on inactive ticks.
   - `Stream.random(**kwargs: Any) -> Stream`: Delegates to

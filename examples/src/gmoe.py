@@ -37,6 +37,36 @@ Pagano & Pouzet, EMSOFT '05):
      `h_2`, and applies the SGD step.
 3. A hierarchical mode automaton (`Mode.INFERENCE` <-> `Mode.TRAINING`) sharing
    a single chained GMoE core across both modes.
+
+Stage-1 `@psyre_node` clock signatures (via
+`check_clocks(g).format_node_signatures()`):
+
+```text
+# 1. Fixed-gate demo (`mixture_of_experts_demo`):
+@psyre_node gating_network [fixed_gating_network](x: ?a) -> (
+  g1: ?b, g2: ?c, g3: ?d,
+)
+@psyre_node expert1 [demo_expert1](x_sub: clock(c1)) -> (o1: clock(c1))
+@psyre_node expert2 [demo_expert2](x_sub: clock(c2)) -> (o2: clock(c2))
+@psyre_node expert3 [demo_expert3](x_sub: clock(c3)) -> (o3: clock(c3))
+
+# 2. Hierarchical mode-switching (`hierarchical_model(..., switch_mode=...)`):
+@psyre_node gmoe_core [_shared_gmoe_step](
+  top.run: base, top.x: base, top.y: base, cur_params: base,
+) -> (loss: base, updated: base)
+@psyre_node gmoe_core/pass_gating_network(
+  x: base, params: base, rst: clock(top/run), valid_fwd: clock(top/run),
+) [reset: gmoe_core/when#...: clock(top/run)] -> (gates: clock(top/run))
+@psyre_node gmoe_core/expert{k}/rnn_perceptron_rtrl(
+  x: clock(top/run) >> clock(c{k}), params: clock(top/run) >> clock(c{k}),
+) [reset: gmoe_core/when#...: clock(top/run),
+   gmoe_core/rst_e{k}: clock(top/run) >> clock(c{k})]
+  -> (out: clock(top/run) >> clock(c{k}))
+@psyre_node gmoe_core/grad_pass_gating_network(
+  x_delayed: clock(top/run), gates: clock(top/run),
+  dg: clock(top/run), rst: clock(top/run),
+) [reset: gmoe_core/when#...: clock(top/run)] -> (out: clock(top/run))
+```
 """
 
 from collections.abc import Callable, Sequence
@@ -811,19 +841,19 @@ def fixed_gating_network(x: Stream) -> tuple[Stream, Stream, Stream]:
 
 @psyre_node('expert1')
 def demo_expert1(x_sub: Stream) -> Stream:
-  """Fixed affine expert 1 (`2x + 1`) on subclock `. on c1`."""
+  """Fixed affine expert 1 (`2x + 1`) on subclock `clock(c1)`."""
   return 2.0 * x_sub + 1.0
 
 
 @psyre_node('expert2')
 def demo_expert2(x_sub: Stream) -> Stream:
-  """Fixed affine expert 2 (`-x + 5`) on subclock `. on c2`."""
+  """Fixed affine expert 2 (`-x + 5`) on subclock `clock(c2)`."""
   return -1.0 * x_sub + 5.0
 
 
 @psyre_node('expert3')
 def demo_expert3(x_sub: Stream) -> Stream:
-  """Fixed quadratic expert 3 (`0.5 x^2`) on subclock `. on c3`."""
+  """Fixed quadratic expert 3 (`0.5 x^2`) on subclock `clock(c3)`."""
   return 0.5 * x_sub * x_sub
 
 
@@ -1060,7 +1090,7 @@ def _dispatch_chained(
     c_k = conds[k]
     x_k = sample_stream(c_k, x_1, name=f'x_e{k + 1}')
     rst_k = sample_stream(c_k, rst, name=f'rst_e{k + 1}')
-    # Always downsample `params` so 1-periodic/1-D params stay on `. on c_k`.
+    # Always downsample `params` so 1-periodic/1-D params stay on `clock(c_k)`.
     p_k = when(c_k, _field(experts_p, k, f'expert{k + 1}_params'))
     with push_prefix(f'expert{k + 1}'):
       with reset(rst_k):

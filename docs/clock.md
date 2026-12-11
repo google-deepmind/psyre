@@ -6,10 +6,10 @@ whole-graph clock validation.
 
 ## Overview & Role
 
-`psyre.clock` infers and validates hierarchical synchronous subclocks (`BASE_CLOCK`
-`.` refined by `on <predicate>` steps) across every node, stream, subclocked
-input port, reset port, and `match`/`automaton` arm prefix in a finalized
-[`Graph`](graph.md).
+`psyre.clock` infers and validates hierarchical synchronous subclocks
+(`BASE_CLOCK` `base`, refined by `clock(<predicate>)` steps chained with `>>`)
+across every node, stream, subclocked input port, reset port, and
+`match`/`automaton` arm prefix in a finalized [`Graph`](graph.md).
 
 Static clock analysis is **mandatory under `Semantics.SYNC`** (enforced by
 [`Scheduler`](scheduler.md)) and also drives [`optimize_graph`](optimization.md)
@@ -20,7 +20,7 @@ and [`psyre.jax.jit`](jax_jit.md) (same-clock island fusion).
 
 ## Design & Key Invariants
 
-### Uniform Static Clock Polymorphism (`∀ 'a. 'a`)
+### Uniform Static Clock Polymorphism (`∀ ?a. ?a`)
 
 Every unpinned, producer-less static [`Stream`](stream.md)—whether a 1-periodic
 constant (`Stream(0)`) or a multi-element periodic sequence
@@ -31,9 +31,9 @@ constant (`Stream(0)`) or a multi-element periodic sequence
   its own concrete clock (`ClockAnalysis.input_clock` / `reset_clock`) without
   forcing sibling consumers onto the same clock.
 - In the resulting `ClockAnalysis`, each polymorphic static stream is displayed
-  with a fresh polymorphic clock variable (`'a`, `'b`, …, `'z`, `'a1`, …).
+  with a fresh polymorphic clock variable (`?a`, `?b`, …, `?z`, `?a1`, …).
 - By contrast, streams pinned via `Graph.pin_base_clock()` are anchored to
-  `BASE_CLOCK` (`.`), and each unbound external dynamic `Stream()` receives a
+  `BASE_CLOCK` (`base`), and each unbound external dynamic `Stream()` receives a
   single shared **monomorphic** clock variable so all its consumers must agree
   on its clock.
 - To anchor a static waveform explicitly to the base clock (so inactive subclock
@@ -48,7 +48,7 @@ dependencies. `psyre.clock` implements Colaço-Pouzet constraint-based
 unification:
 
 - **Internal term algebra**:
-  - `_BaseTerm` (`BASE_CLOCK`, `.`),
+  - `_BaseTerm` (`BASE_CLOCK`, `base`),
   - `_ClockVar` (mutable union-find variable with path compression), and
   - `_OnTerm(base, cond, selector, owner_id)` (lazy subclock refinement).
 - **Lazy selector canonicalization**: `_OnTerm` defers selector normalization
@@ -64,7 +64,7 @@ unification:
 - **Right-to-left unification & occurs check**: Unifying two clock terms strips
   matching `ClockStep`s from right to left (raising `ClockError` on step
   mismatch), binds a remaining `_ClockVar` root to the opposing prefix, and
-  catches cyclic clock dependencies (`α = α on ...`, such as instantaneous
+  catches cyclic clock dependencies (`α = α >> ...`, such as instantaneous
   self-sampling `x = when(lambda: x, 0)`) directly via an **occurs check**
   (`ClockError`).
 
@@ -85,16 +85,16 @@ unification:
      stateful reset scopes (`node.is_stateful` with dynamic `node.resets`) so
      they anchor to their scope clocks rather than premature `BASE_CLOCK`.
    - Emits output `_OnTerm` constraints for `when`, `whennot`, and `buffer`
-     (`clk(o_p_stream) on o_p_stream`), and subclock port constraints for
-     `merge` arms (`1 + idx`) and `buffer` input port `0`
-     (`clk(i_p_stream) on i_p_stream`).
+     (`clk(o_p_stream) >> clock(o_p_stream)`), and subclock port constraints
+     for `merge` arms (`1 + idx`) and `buffer` input port `0`
+     (`clk(i_p_stream) >> clock(i_p_stream)`).
 3. **Phase 2 (Grounding)**: Grounds any remaining free `_ClockVar`s in priority
    order: enclosing scope defaults (`arms` / stateful `resets`),
    deepest `current` consumers (for unbound `i_stream`), and finally
    `BASE_CLOCK`; then anchors dual-predicate `buffer` nodes to the longest
    common prefix of `clk(i_p_stream)` and `clk(o_p_stream)`.
 4. **Phase 3 (Materialization & Validation)**:
-   - Assigns polymorphic names (`'a`, `'b`, …) to polymorphic static streams and
+   - Assigns polymorphic names (`?a`, `?b`, …) to polymorphic static streams and
      materializes all concrete `Clock`s.
    - Verifies all `rate_inputs()` match `node_clk` (for `buffer`, verifies
      `node_clk.is_prefix_of(clk(pred))` on ports `1`/`2`), and verifies all
@@ -109,6 +109,28 @@ unification:
      subclocked stateful node (`node_clk != BASE_CLOCK`) with no reset carrier
      (`ClockError`).
 
+### Unified Dependent & Periodic Clock Expression Syntax
+
+`Clock.__str__()`, `ClockStep.__str__()`, `format_clock_expr()`,
+`format_clock_step_expr()`, `@psyre_node` signature dumps, subgraph dumps, and
+visualization metadata all share one unified clock expression syntax:
+
+| Construct | Clock Syntax | Example |
+|---|---|---|
+| Base clock (`BASE_CLOCK`) | `base` | `base` (identity of `>>`, omitted when refined) |
+| Empty / never-active clock | `(f)*` | `(f)*` (absorbing zero of `>>`) |
+| Polymorphic clock variable | `?a`, `?b`, … | `?a` (renumbered locally per signature) |
+| Boolean dependent step | `clock(c)` / `clock(~c)` | `clock(c1)`, `clock(~valid)` |
+| Tagged / enum step | `clock(s == C)` / `clock(s != C)` / `clock(s in {…})` / `clock(s not in {…})` | `clock(train/pns == 'GRAD_DESCENT')` |
+| Anonymous boolean periodic word | Symbolic `u(v)*` in `O(\|DAG\|)` time | `(tf)*`, `f4t(f)*`, `f5(f4t)3(f)*` |
+| Nested subclock chaining | `>>` (associative right-chaining) | `clock(train/pns == 'GRAD_DESCENT') >> clock(c1)` |
+| DCE-pruned output port | `<pruned>` | `row_out: <pruned>` |
+
+Anonymous boolean periodic streams created inside `with reset(r):` (`static_stream`
+nodes) still format as periodic words (`(tf)*`, `f4t(f)*`)—understood as
+"periodic up to the next reset"—while clock unification continues to key on
+distinct selector stream IDs so differently-reset sequences never unify.
+
 ## Public API Reference
 
 All symbols below are re-exported from top-level `psyre`.
@@ -119,7 +141,7 @@ All symbols below are re-exported from top-level `psyre`.
 BASE_CLOCK: Clock = Clock()
 ```
 
-Concrete root base clock (formatted as `'.'`). Note that `bool(Clock)` is
+Concrete root base clock (formatted as `'base'`). Note that `bool(Clock)` is
 always `True` even though `len(BASE_CLOCK) == 0`.
 
 ### `ClockStep`
@@ -135,14 +157,14 @@ class ClockStep:
     selector_id: int            # init=False, repr=False (used for eq/hash)
 ```
 
-Represents one `on <predicate>` clock refinement step. Equality and hashing key
-on `(selector_id, values, negated, is_boolean)` because `Stream.__hash__` is
+Represents one `clock(<predicate>)` clock refinement step. Equality and hashing
+key on `(selector_id, values, negated, is_boolean)` because `Stream.__hash__` is
 disabled.
 
 - `to_when_selector() -> WhenSelector`: Converts the step back into an
   executable [`WhenSelector`](common.md#thunks-tags--validation) for `lower_resets`.
-- `__str__() -> str`: Formats as `on c`, `on not c`, `on (s == v)`,
-  `on (s != v)`, `on (s in {...})`, or `on (s not in {...})`.
+- `__str__() -> str`: Formats as `clock(c)`, `clock(~c)`, `clock(s == v)`,
+  `clock(s != v)`, `clock(s in {...})`, or `clock(s not in {...})`.
 
 ### `Clock`
 
@@ -153,10 +175,10 @@ class Clock:
     var: str | None = None
 ```
 
-Immutable synchronous clock (`.`, `'a`, or `<root> on <step1> on ...`).
+Immutable synchronous clock (`base`, `?a`, or `<step1> >> <step2> >> ...`).
 
 - `Clock.polymorphic(var: int | str = 0) -> Clock`: Builds a polymorphic clock
-  variable (`'a`..`'z`, `'a1`, …; auto-prefixes `'` on strings; rejects
+  variable (`?a`..`?z`, `?a1`, …; auto-prefixes `?` on strings; rejects
   negative ints or empty names with `ValueError`).
 - Properties: `is_base -> bool`, `is_polymorphic -> bool`.
 - Methods: `on(step: ClockStep) -> Clock`, `is_prefix_of(target: Clock) -> bool`,
@@ -200,6 +222,51 @@ Immutable query table returned by `check_clocks(graph)`:
 - `format_clocks(streams=None, *, indent: str = '  ') -> str`: Formats aligned
   `name : clock` lines for `streams: Mapping[str, Stream] | None` (defaulting
   to `graph.output`).
+- `format_clock(clk: Clock) -> str`: Formats `clk` in extended dependent /
+  periodic clock syntax using `self.graph` context.
+- `format_node_op_signature(node, ...) -> str`: Formats a single primitive
+  `Node`'s port-to-output clock signature (accepting `include_op=True` and
+  `include_const_false_resets=False`, e.g.,
+  `buffer(clock(w_en), base, base) -> clock(r_en)`).
+- `node_signature(scope, *, var_map=None) -> NodeSignature`: Computes the
+  clocked I/O `NodeSignature` for a `@psyre_node` scope (formal `inputs`,
+  enclosing `resets`, free `captured` streams, formal `outputs`, `base_clock`,
+  node counts, and direct `child_scopes`).
+- `node_signatures(scopes=None) -> tuple[NodeSignature, ...]`: Computes
+  `NodeSignature`s for all (or selected) `@psyre_node` scopes in `self.graph`.
+- `scope_subgraph(scope, *, recursive=True) -> SubgraphInfo`: Returns the
+  `NodeSignature` together with all clocked `SubgraphStreamInfo` and
+  `SubgraphNodeInfo` records inside `scope`.
+- `format_node_signature(scope, *, include_subgraph=False, ...) -> str`:
+  Formats a `@psyre_node` signature (accepting `recursive=True`,
+  `compact=False`, `indent=''`) and optionally its aligned `streams:` and
+  `nodes:` subgraph listing.
+- `format_node_signatures(scopes=None, *, include_subgraphs=False, ...) -> str`:
+  Formats all (or selected) `@psyre_node` signatures in `self.graph` (accepting
+  `recursive=False`, `compact=False`, `indent=''`).
+- `format_subgraph(scope=None, *, recursive=True, indent='') -> str`: Formats a
+  single `@psyre_node` scope subgraph or (when `scope is None`) the entire
+  finalized `Graph` with extended clock annotations.
+
+### Signature & Subgraph Formatting Helpers & Dataclasses
+
+- `format_clock_step_expr(step, *, graph=None) -> str`: Formats one `ClockStep`
+  in unified syntax (`clock(c)`, `clock(~c)`, `clock(s == C)`, or a symbolic
+  periodic boolean word `u(v)*`).
+- `format_clock_expr(clk, *, graph=None, var_map=None) -> str`: Formats a full
+  `Clock` in unified syntax (`base`, `(f)*`, `?a`, or `>>`-chained steps).
+- `PortClock`: Frozen dataclass describing one port on a `@psyre_node` boundary
+  (`name`, `stream`, `clock`, `clock_expr`, `is_live=True`, `static_repr=''`).
+- `SubgraphStreamInfo`: Frozen dataclass describing one stream in a subgraph
+  dump (`label`, `stream`, `role`, `clock`, `clock_expr`, `producer_id=None`,
+  `static_repr=''`).
+- `SubgraphNodeInfo`: Frozen dataclass describing one primitive `Node` in a
+  subgraph dump (including input/output/reset labels and extended clock
+  expressions).
+- `NodeSignature`: Frozen dataclass returned by `ClockAnalysis.node_signature`
+  with `.format_compact(include_header: bool = True) -> str`.
+- `SubgraphInfo`: Frozen dataclass `(signature, streams, nodes)` returned by
+  `ClockAnalysis.scope_subgraph`.
 
 ### `check_clocks`
 

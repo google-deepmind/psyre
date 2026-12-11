@@ -17,7 +17,9 @@ Builds on the shared model and stream loop in `cnn_mnist.py`:
 
 * `build_graph` fuses the per-tick combinational step (`value_and_grad` +
   projections + SGD) into one `jax.jit` super-node bounded by the `fby`
-  parameter feedback stream.
+  parameter feedback stream, preserving the enclosing
+  `@psyre_node cnn_train [training_streams](x_batch: ?a, y_batch: ?b) ->
+  (params: base, out[1]: base, out[2]: base)` scope.
 * `predict` and `evaluate` run through `psyre.jax.jit`.
 * See `cnn_mnist_eager.py` for the uncompiled eager per-tick counterpart.
 """

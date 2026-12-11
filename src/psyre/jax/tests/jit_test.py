@@ -48,6 +48,7 @@ from psyre.common import (
     pack_stream,
     post,
     psyre_comb,
+    psyre_node,
     push_prefix,
     unpack_stream,
     when,
@@ -340,6 +341,44 @@ class PsyreJaxJitTest(absltest.TestCase):
     self.assertLen(islands_same, 1)
     self.assertEqual(fg_same.nodes[0].prefixes, (('block', 0),))
     self.assertEqual(fg_same.nodes[0].name, 'block/jit_island_0')
+
+  def test_fuse_jit_islands_prunes_absorbed_psyre_node_ghost_scopes(self):
+    def nested_and_sibling_prog():
+      x = Stream([jnp.array([1.0, 2.0])], name='x')
+
+      @psyre_node('inner')
+      def inner(v):
+        return pjax.jnp.sin(v)
+
+      @psyre_node('outer')
+      def outer(v):
+        return pjax.jnp.cos(inner(v))
+
+      @psyre_node('left')
+      def left(v):
+        return pjax.jnp.add(v, jnp.array([1.0, 1.0]))
+
+      @psyre_node('right')
+      def right(v):
+        return pjax.jnp.multiply(v, jnp.array([2.0, 2.0]))
+
+      return outer(x), right(left(x))
+
+    g = build_graph(nested_and_sibling_prog)
+    fg, islands = pjax.fuse_jit_islands(g)
+    self.assertNotEmpty(islands)
+    scope_paths = [s.path for s in fg.node_scopes]
+    # `outer/inner` and `left` are fully absorbed into fused islands with no
+    # surviving outputs, so no empty ghost scopes remain; `outer` and `right`
+    # keep their live island-exit outputs.
+    self.assertNotIn('outer/inner', scope_paths)
+    self.assertNotIn('left', scope_paths)
+    self.assertIn('outer', scope_paths)
+    self.assertIn('right', scope_paths)
+    clks = check_clocks(fg)
+    for sig in clks.node_signatures():
+      self.assertNotEmpty(sig.outputs)
+      self.assertTrue(any(p.is_live for p in sig.outputs))
 
   def test_fuse_jit_islands_preserves_post_eof_feedback_and_scalar_selectors(
       self,

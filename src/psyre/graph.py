@@ -28,6 +28,7 @@ from collections.abc import (
     Sequence,
     Set as AbstractSet,
 )
+import dataclasses
 import functools
 from typing import Any
 
@@ -194,6 +195,41 @@ def iter_output_leaves(
     active.discard(obj_id)
 
 
+@dataclasses.dataclass(frozen=True)
+class NodeScope:
+  """Metadata recorded for a single `@psyre_node` invocation in a `Graph`.
+
+  Attributes:
+    id: Zero-based instantiation index unique within the owning `Graph`.
+    func_name: Name of the decorated Python callable (e.g. `'systolic_pe'`).
+    name: Scope label segment passed to `@psyre_node` or overridden via
+      `name=...` (e.g. `'pe_0_0'`).
+    prefixes: Full hierarchical prefix path enclosing this scope, ending with
+      `name` (e.g. `('systolic_array', 'pe_0_0')`).
+    parent_id: Enclosing `@psyre_node` scope `id`, or `None` for top-level
+      calls.
+    inputs: Ordered `(port_name, Stream)` pairs for stream inputs passed to the
+      call (flattened across PyTree arguments).
+    outputs: Ordered `(port_name, Stream)` pairs for stream outputs returned by
+      the call (flattened across PyTree return values).
+    resets: Enclosing `with reset(r):` `Stream`s active when the call began.
+  """
+
+  id: int
+  func_name: str
+  name: str
+  prefixes: tuple[str, ...]
+  parent_id: int | None = None
+  inputs: tuple[tuple[str, Stream], ...] = ()
+  outputs: tuple[tuple[str, Stream], ...] = ()
+  resets: tuple[Stream, ...] = ()
+
+  @property
+  def path(self) -> str:
+    """Slash-joined hierarchical prefix path for this `@psyre_node` scope."""
+    return '/'.join(self.prefixes)
+
+
 class Node:
   """Single primitive operator instance in a Psyre dataflow Graph.
 
@@ -214,9 +250,17 @@ class Node:
       each scope's `reset_depth` records `len(reset_stack)` at entry so reset
       port `r_idx` sees scopes with `reset_depth <= r_idx`.
     prefixes: Enclosing hierarchy stack of `(segment_name, reset_depth)` pairs.
+    node_scopes: Enclosing `@psyre_node` stack of `(scope_id, reset_depth)`
+      pairs.
     merge_arms: Transient per-arm `ArmScope` stack attached to `merge` nodes by
       `match.merge_arm_outputs` during Stage 1 and cleared to `None` once
       `match._lower_arms` finishes.
+    is_lowered_synth: True for synthetic helper nodes inserted by
+      `lower_resets()`.
+    lowered_origin: Underlying user `Stream` wrapped by a `lower_resets()`
+      synthetic node (or `None` for pure clock/activation helpers).
+    cse_scope_ids: `@psyre_node` scope IDs from which this node was hoisted
+      during cross-scope pure combinational CSE.
   """
 
   id: int
@@ -230,7 +274,11 @@ class Node:
   is_stateful: bool
   arms: tuple[ArmScope, ...]
   prefixes: tuple[tuple[str, int], ...]
+  node_scopes: tuple[tuple[int, int], ...]
   merge_arms: tuple[tuple[ArmScope, ...], ...] | None
+  is_lowered_synth: bool
+  lowered_origin: Stream | None
+  cse_scope_ids: frozenset[int]
 
   def __init__(
       self,
@@ -244,6 +292,10 @@ class Node:
       is_stateful: bool = False,
       arms: tuple[ArmScope, ...] = (),
       prefixes: tuple[tuple[str, int], ...] = (),
+      node_scopes: tuple[tuple[int, int], ...] = (),
+      is_lowered_synth: bool = False,
+      lowered_origin: Stream | None = None,
+      cse_scope_ids: frozenset[int] = frozenset(),
   ):
     """Initializes an unresolved primitive Node."""
     self.id = node_id
@@ -257,7 +309,11 @@ class Node:
     self.resets = ()
     self.arms = arms
     self.prefixes = prefixes
+    self.node_scopes = node_scopes
     self.merge_arms = None
+    self.is_lowered_synth = is_lowered_synth
+    self.lowered_origin = lowered_origin
+    self.cse_scope_ids = cse_scope_ids
     self._resolved = False
 
   @property
@@ -354,6 +410,10 @@ class Node:
     """Returns `self.prefixes` entries active at `resets[reset_index]`."""
     return tuple(p for p in self.prefixes if p[1] <= reset_index)
 
+  def scopes_at_reset(self, reset_index: int) -> tuple[tuple[int, int], ...]:
+    """Returns `self.node_scopes` entries active at `resets[reset_index]`."""
+    return tuple(s for s in self.node_scopes if s[1] <= reset_index)
+
   def value_forward_args(
       self, args: Sequence[Any] | None = None
   ) -> Sequence[Any] | None:
@@ -445,7 +505,9 @@ class Graph:
     self.semantics = semantics
     self._output: Any = None
     self._nodes: list[Node] = []
+    self._node_scopes: list[NodeScope] = []
     self._streams: dict[int, Stream] = {}
+    self._stream_node_scopes: dict[int, tuple[int, ...]] = {}
     self._extra_names: dict[int, list[str]] = {}
     self._producer: dict[int, Node] = {}
     self._consumers: dict[int, list[Node]] = {}
@@ -465,6 +527,436 @@ class Graph:
   def nodes(self) -> tuple[Node, ...]:
     """All primitive nodes in instantiation order."""
     return tuple(self._nodes)
+
+  @property
+  def node_scopes(self) -> tuple[NodeScope, ...]:
+    """All recorded `@psyre_node` scopes in instantiation order."""
+    return tuple(self._node_scopes)
+
+  def add_node_scope(self, scope: NodeScope) -> NodeScope:
+    """Records a `@psyre_node` scope on this Graph before finalization."""
+    if self._finalized:
+      raise RuntimeError(
+          'Cannot add node scopes to an already finalized Graph.'
+      )
+    if not isinstance(scope, NodeScope):
+      raise TypeError(f'Expected NodeScope, got {type(scope).__name__}.')
+    self._node_scopes.append(scope)
+    return scope
+
+  def find_node_scopes(
+      self, name: str | None = None
+  ) -> tuple[NodeScope, ...]:
+    """Returns `@psyre_node` scopes matching `path`, `name`, or `func_name`.
+
+    When `name` is `None`, returns all recorded `@psyre_node` scopes in
+    instantiation order. Otherwise exact hierarchical `path` matches take
+    precedence over leaf `name` or `func_name` matches.
+
+    Args:
+      name: Optional scope path, leaf name, or function name to filter by.
+
+    Returns:
+      Matching `NodeScope` records in instantiation order.
+    """
+    self.require_finalized()
+    if name is None:
+      return tuple(self._node_scopes)
+    if not isinstance(name, str) or not name:
+      raise ValueError(f'Scope name must be a non-empty str, got {name!r}.')
+    by_path = tuple(s for s in self._node_scopes if s.path == name)
+    if by_path:
+      return by_path
+    return tuple(
+        s for s in self._node_scopes if s.name == name or s.func_name == name
+    )
+
+  def resolve_node_scope(self, scope: NodeScope | str) -> NodeScope:
+    """Validates a `NodeScope` or resolves a unique `@psyre_node` scope name."""
+    self.require_finalized()
+    if isinstance(scope, NodeScope):
+      if any(existing is scope for existing in self._node_scopes):
+        return scope
+      raise ValueError(f'NodeScope {scope.path!r} does not belong to Graph.')
+    if not isinstance(scope, str) or not scope:
+      raise TypeError(
+          'scope must be a NodeScope or non-empty str, got '
+          f'{type(scope).__name__}.'
+      )
+    matches = self.find_node_scopes(scope)
+    if not matches:
+      raise KeyError(f'Unknown @psyre_node scope {scope!r} in Graph.')
+    if len(matches) > 1:
+      paths = ', '.join(m.path for m in matches)
+      raise ValueError(
+          f'Ambiguous @psyre_node scope {scope!r} matches {len(matches)} '
+          f'scopes ({paths}); pass a full path or NodeScope instance.'
+      )
+    return matches[0]
+
+  def scope_nodes(
+      self,
+      scope: NodeScope | str,
+      *,
+      recursive: bool = True,
+  ) -> tuple[Node, ...]:
+    """Returns live `Node`s belonging to `scope` in instantiation order."""
+    target = self.resolve_node_scope(scope)
+    if recursive:
+      return tuple(
+          n
+          for n in self._nodes
+          if any(sid == target.id for sid, _ in n.node_scopes)
+      )
+    return tuple(
+        n
+        for n in self._nodes
+        if n.node_scopes and n.node_scopes[-1][0] == target.id
+    )
+
+  def scope_inputs(
+      self,
+      scope: NodeScope | str,
+      *,
+      live_only: bool = True,
+  ) -> tuple[tuple[str, Stream], ...]:
+    """Returns resolved formal `(port_name, Stream)` inputs of `scope`."""
+    target = self.resolve_node_scope(scope)
+    out: list[tuple[str, Stream]] = []
+    for port_name, raw_s in target.inputs:
+      resolved = self.resolve_stream(raw_s)
+      if live_only and not self.has_stream(resolved):
+        continue
+      out.append((port_name, resolved))
+    return tuple(out)
+
+  def scope_outputs(
+      self,
+      scope: NodeScope | str,
+      *,
+      live_only: bool = True,
+  ) -> tuple[tuple[str, Stream], ...]:
+    """Returns resolved formal `(port_name, Stream)` outputs of `scope`."""
+    target = self.resolve_node_scope(scope)
+    out: list[tuple[str, Stream]] = []
+    for port_name, raw_s in target.outputs:
+      resolved = self.resolve_stream(raw_s)
+      if live_only and not self.has_stream(resolved):
+        continue
+      out.append((port_name, resolved))
+    return tuple(out)
+
+  def set_stream_node_scopes(
+      self, stream: Stream, scope_ids: tuple[int, ...]
+  ) -> None:
+    """Records enclosing `@psyre_node` scope IDs where `stream` was created."""
+    if scope_ids and stream.id not in self._stream_node_scopes:
+      self._stream_node_scopes[stream.id] = scope_ids
+
+  def is_const_false_reset(self, stream: Stream) -> bool:
+    """Returns True for constant `False` or `when(..., False)` cadence anchors."""
+    s = self.resolve_stream(stream)
+    seen: set[int] = set()
+    while s.id not in seen:
+      seen.add(s.id)
+      cb = self.const_bool(s)
+      if cb is not None and not cb:
+        return True
+      prod = self._producer.get(s.id)
+      if (
+          prod is not None
+          and prod.is_primitive('when', 'whennot')
+          and len(prod.inputs) >= 2
+      ):
+        s = self.resolve_stream(prod.inputs[1])
+      else:
+        return False
+    return False
+
+  def _scope_entry_reset_depth(self, node: Node, scope_id: int) -> int | None:
+    for sid, r_depth in node.node_scopes:
+      if sid == scope_id:
+        return r_depth
+    return None
+
+  def _unwrap_lowered_origin(
+      self, stream: Stream
+  ) -> tuple[Stream | None, bool]:
+    """Unwraps `lower_resets()` synthetic nodes back to their origin stream."""
+    curr = self.resolve_stream(stream)
+    seen: set[int] = set()
+    unwrapped = False
+    while curr.id not in seen:
+      seen.add(curr.id)
+      prod = self._producer.get(curr.id)
+      if prod is None or not prod.is_lowered_synth:
+        return curr, unwrapped
+      unwrapped = True
+      if prod.lowered_origin is None:
+        return None, True
+      curr = self.resolve_stream(prod.lowered_origin)
+    return curr, unwrapped
+
+  def scope_resets(
+      self,
+      scope: NodeScope | str,
+      *,
+      include_const_false: bool = False,
+  ) -> tuple[Stream, ...]:
+    """Returns unique live enclosing reset `Stream`s active on entry to `scope`."""
+    target = self.resolve_node_scope(scope)
+    members = self.scope_nodes(target, recursive=True)
+    member_ids = {n.id for n in members}
+    seen: set[int] = set()
+    resets: list[Stream] = []
+
+    def add_reset(raw_r: Stream) -> None:
+      r = self.resolve_stream(raw_r)
+      if r.id in seen or not self.has_stream(r):
+        return
+      if not include_const_false and self.is_const_false_reset(r):
+        return
+      prod = self._producer.get(r.id)
+      if prod is not None and prod.id in member_ids:
+        return
+      seen.add(r.id)
+      resets.append(r)
+
+    for node in members:
+      if node.is_lowered_synth or not node.is_stateful or not node.resets:
+        continue
+      entry_depth = self._scope_entry_reset_depth(node, target.id)
+      if entry_depth is None or entry_depth <= 0:
+        continue
+      for r_idx in range(min(entry_depth, len(node.resets))):
+        raw_r = node.resets[r_idx]
+        orig_r, was_synth = self._unwrap_lowered_origin(raw_r)
+        if was_synth:
+          if orig_r is not None:
+            add_reset(orig_r)
+        else:
+          add_reset(raw_r)
+    return tuple(resets)
+
+  def _is_arm_projection_of(
+      self,
+      stream: Stream,
+      arm_cond_ids: AbstractSet[int],
+      known_ids: AbstractSet[int],
+      member_ids: AbstractSet[int],
+  ) -> bool:
+    """Returns True if `stream` is a `match`-inserted arm projection of `known_ids`."""
+    if not arm_cond_ids:
+      return False
+    curr = self.resolve_stream(stream)
+    seen: set[int] = set()
+    unwrapped = False
+    while curr.id not in seen:
+      seen.add(curr.id)
+      prod = self._producer.get(curr.id)
+      if (
+          prod is None
+          or prod.id in member_ids
+          or not prod.is_primitive('when', 'whennot')
+          or len(prod.inputs) < 2
+      ):
+        break
+      sel_id = self.resolve_stream(prod.inputs[0]).id
+      if sel_id not in arm_cond_ids:
+        break
+      curr = self.resolve_stream(prod.inputs[1])
+      unwrapped = True
+      if curr.id in known_ids:
+        return True
+    return unwrapped and curr.id in known_ids
+
+  def scope_captured_inputs(
+      self,
+      scope: NodeScope | str,
+  ) -> tuple[Stream, ...]:
+    """Returns live external streams read inside `scope` not passed as args."""
+    target = self.resolve_node_scope(scope)
+    members = self.scope_nodes(target, recursive=True)
+    if not members:
+      return ()
+    member_ids = {n.id for n in members}
+    known_ids = {s.id for _, s in self.scope_inputs(target, live_only=True)}
+    known_ids.update(
+        r.id for r in self.scope_resets(target, include_const_false=True)
+    )
+    explicit_names = self.explicit_stream_names()
+    captured: list[Stream] = []
+    seen: set[int] = set()
+    def check_stream(
+        raw_s: Stream,
+        arm_cond_ids: AbstractSet[int],
+        visited_cse: set[int],
+    ) -> None:
+      s, was_synth = self._unwrap_lowered_origin(raw_s)
+      if was_synth and s is None:
+        return
+      assert s is not None
+      if s.id in known_ids or s.id in seen or not self.has_stream(s):
+        return
+      prod = self._producer.get(s.id)
+      if prod is not None and prod.id in member_ids:
+        return
+      if self._is_arm_projection_of(s, arm_cond_ids, known_ids, member_ids):
+        return
+      if (
+          prod is not None
+          and target.id in prod.cse_scope_ids
+          and prod.id not in visited_cse
+      ):
+        visited_cse.add(prod.id)
+        for inp in prod.inputs:
+          check_stream(inp, arm_cond_ids, visited_cse)
+        return
+      if prod is None and s.static and (
+          s.id not in explicit_names
+          or target.id in self._stream_node_scopes.get(s.id, ())
+      ):
+        return
+      seen.add(s.id)
+      captured.append(s)
+
+    for node in members:
+      if node.is_lowered_synth:
+        continue
+      arm_cond_ids = {
+          self.resolve_stream(arm.cond).id
+          for arm in node.arms
+          if isinstance(arm.cond, Stream)
+      }
+      ext_streams: list[Stream] = list(node.inputs)
+      if node.is_stateful and node.resets:
+        entry_depth = self._scope_entry_reset_depth(node, target.id) or 0
+        for r in node.resets[entry_depth:]:
+          if not self.is_const_false_reset(r):
+            ext_streams.append(r)
+      visited_cse: set[int] = set()
+      for raw_s in ext_streams:
+        check_stream(raw_s, arm_cond_ids, visited_cse)
+    return tuple(captured)
+
+  def scope_streams(
+      self,
+      scope: NodeScope | str,
+      *,
+      recursive: bool = True,
+  ) -> tuple[Stream, ...]:
+    """Returns unique live `Stream`s touched by `scope` in discovery order."""
+    target = self.resolve_node_scope(scope)
+    ordered: list[Stream] = []
+    seen: set[int] = set()
+
+    def record(raw_s: Stream) -> None:
+      s = self.resolve_stream(raw_s)
+      if s.id not in seen and self.has_stream(s):
+        seen.add(s.id)
+        ordered.append(s)
+
+    for _, s in target.inputs:
+      record(s)
+    for r in self.scope_resets(target, include_const_false=False):
+      record(r)
+    for node in self.scope_nodes(target, recursive=recursive):
+      for s in node.inputs:
+        record(s)
+      for r in node.resets:
+        record(r)
+      record(node.output)
+    for _, s in target.outputs:
+      record(s)
+    return tuple(ordered)
+
+  def format_subgraph(
+      self,
+      scope: NodeScope | str | None = None,
+      *,
+      recursive: bool = True,
+      indent: str = '',
+  ) -> str:
+    """Formats a clock-free structural summary of a `@psyre_node` or Graph."""
+    self.require_finalized()
+    explicit = self.explicit_stream_names()
+    input_idx = {s.id: i for i, s in enumerate(self.input_streams())}
+
+    def stream_label(s: Stream, scope_prefix: str = '') -> str:
+      s = self.resolve_stream(s)
+      if (nm := explicit.get(s.id)) is not None:
+        if scope_prefix and nm.startswith(f'{scope_prefix}/'):
+          return nm[len(scope_prefix) + 1 :]
+        return nm
+      prod = self._producer.get(s.id)
+      if prod is not None:
+        local = prod.name or prod.op
+        if scope_prefix and local.startswith(f'{scope_prefix}/'):
+          local = local[len(scope_prefix) + 1 :]
+        return f'{local}#{prod.id}'
+      if s.static and s.static_sequence is not None:
+        return s.static_sequence.format_compact()
+      if s.id in input_idx:
+        return f'in#{input_idx[s.id]}'
+      return f'S_{s.id}'
+
+    if scope is None:
+      header = f'{indent}graph ({len(self._nodes)} nodes)'
+      scope_pfx = ''
+      nodes = self._nodes
+      streams = tuple(
+          s
+          for s in self._streams.values()
+          if s.id not in self._stream_aliases
+      )
+    else:
+      target = self.resolve_node_scope(scope)
+      scope_pfx = target.path
+      fn_tag = (
+          f' [{target.func_name}]' if target.func_name != target.name else ''
+      )
+      in_parts = ', '.join(
+          p_name for p_name, _ in self.scope_inputs(target, live_only=False)
+      )
+      out_parts = ', '.join(
+          p_name for p_name, _ in self.scope_outputs(target, live_only=False)
+      )
+      header = (
+          f'{indent}@psyre_node {target.path}{fn_tag}'
+          f'({in_parts}) -> ({out_parts})'
+      )
+      nodes = self.scope_nodes(target, recursive=recursive)
+      streams = self.scope_streams(target, recursive=recursive)
+
+    lines = [header]
+    lines.append(f'{indent}  streams ({len(streams)}):')
+    for s in streams:
+      lbl = stream_label(s, scope_pfx)
+      prod = self._producer.get(s.id)
+      meta = (
+          f'producer=#{prod.id}'
+          if prod is not None
+          else ('static' if s.static else 'input')
+      )
+      lines.append(f'{indent}    {lbl} ({meta})')
+    lines.append(f'{indent}  nodes ({len(nodes)}):')
+    for node in nodes:
+      kind = 'stateful' if node.is_stateful else 'comb'
+      n_lbl = node.name or node.op
+      if scope_pfx and n_lbl.startswith(f'{scope_pfx}/'):
+        n_lbl = n_lbl[len(scope_pfx) + 1 :]
+      ins = ', '.join(stream_label(s, scope_pfx) for s in node.inputs)
+      out_lbl = stream_label(node.output, scope_pfx)
+      if node.resets:
+        rst_items = ', '.join(stream_label(r, scope_pfx) for r in node.resets)
+        rst_str = f' resets=[{rst_items}]'
+      else:
+        rst_str = ''
+      lines.append(
+          f'{indent}    #{node.id} [{kind}] {n_lbl} = '
+          f'{node.op}({ins}){rst_str} -> {out_lbl}'
+      )
+    return '\n'.join(lines)
 
   @property
   def streams(self) -> tuple[Stream, ...]:
@@ -506,7 +998,7 @@ class Graph:
     return semantics in self._lowered_semantics
 
   def is_polymorphic_static(self, stream: Stream) -> bool:
-    """Returns True for unpinned producer-less static streams (`∀ 'a. 'a`)."""
+    """Returns True for unpinned producer-less static streams (`∀ ?a. ?a`)."""
     return (
         stream.static
         and stream.id not in self._producer
@@ -799,6 +1291,7 @@ class Graph:
       cloned.add_stream(stream)
     for sid, aliases in self._extra_names.items():
       cloned._extra_names[sid] = list(aliases)  # pylint: disable=protected-access
+    cloned._stream_node_scopes.update(self._stream_node_scopes)  # pylint: disable=protected-access
     for node in self._nodes:
       node_copy = cloned.add_node(
           op=node.op,
@@ -809,12 +1302,18 @@ class Graph:
           is_stateful=node.is_stateful,
           arms=node.arms,
           prefixes=node.prefixes,
+          node_scopes=node.node_scopes,
+          is_lowered_synth=node.is_lowered_synth,
+          lowered_origin=node.lowered_origin,
+          cse_scope_ids=node.cse_scope_ids,
       )
       cloned.rewire_node(
           node_copy,
           inputs=node.inputs,
           resets=node.resets,
       )
+    for scope in self._node_scopes:
+      cloned.add_node_scope(scope)
     cloned._stream_aliases.update(self._stream_aliases)  # pylint: disable=protected-access
     cloned._base_clock_streams.update(self._base_clock_streams)  # pylint: disable=protected-access
     cloned._lifted_bool_merge_streams.update(self._lifted_bool_merge_streams)  # pylint: disable=protected-access
@@ -859,11 +1358,52 @@ class Graph:
         new_graph.pin_base_clock(stream_map[stream.id])
       if self.is_lifted_bool_merge(stream):
         new_graph.mark_lifted_bool_merge(stream_map[stream.id])
+      if s_scopes := self._stream_node_scopes.get(stream.id):
+        new_graph.set_stream_node_scopes(stream_map[stream.id], s_scopes)
     for old_id, target in self._stream_aliases.items():
       resolved = self.resolve_stream(target)
       mapped = stream_map.get(resolved.id)
       if mapped is not None:
         stream_map[old_id] = mapped
+    for scope in self._node_scopes:
+      remapped_inputs = tuple(
+          (
+              p_name,
+              stream_map.get(
+                  (res := self.resolve_stream(raw_s)).id,
+                  res,
+              ),
+          )
+          for p_name, raw_s in scope.inputs
+      )
+      remapped_outputs = tuple(
+          (
+              p_name,
+              stream_map.get(
+                  (res := self.resolve_stream(raw_s)).id,
+                  res,
+              ),
+          )
+          for p_name, raw_s in scope.outputs
+      )
+      remapped_resets = tuple(
+          mapped
+          for raw_r in scope.resets
+          if (mapped := stream_map.get(self.resolve_stream(raw_r).id))
+          is not None
+      )
+      new_graph.add_node_scope(
+          NodeScope(
+              id=scope.id,
+              func_name=scope.func_name,
+              name=scope.name,
+              prefixes=scope.prefixes,
+              parent_id=scope.parent_id,
+              inputs=remapped_inputs,
+              outputs=remapped_outputs,
+              resets=remapped_resets,
+          )
+      )
     return new_graph, stream_map
 
   def collect_root_streams(
@@ -926,6 +1466,11 @@ class Graph:
   ) -> Node:
     """Appends a remapped copy of `node` into `self` using `stream_map`."""
     remapped_arms = self.remap_arms(node.arms, stream_map)
+    remapped_origin = (
+        stream_map.get(node.lowered_origin.id, node.lowered_origin)
+        if node.lowered_origin is not None
+        else None
+    )
     copy_nd = self.add_node(
         op=node.op,
         name=node.name,
@@ -935,6 +1480,10 @@ class Graph:
         is_stateful=node.is_stateful,
         arms=remapped_arms,
         prefixes=node.prefixes,
+        node_scopes=node.node_scopes,
+        is_lowered_synth=node.is_lowered_synth,
+        lowered_origin=remapped_origin,
+        cse_scope_ids=node.cse_scope_ids,
     )
     self.rewire_node(
         copy_nd,
@@ -1016,6 +1565,10 @@ class Graph:
       is_stateful: bool = False,
       arms: tuple[ArmScope, ...] = (),
       prefixes: tuple[tuple[str, int], ...] = (),
+      node_scopes: tuple[tuple[int, int], ...] = (),
+      is_lowered_synth: bool = False,
+      lowered_origin: Stream | None = None,
+      cse_scope_ids: frozenset[int] = frozenset(),
   ) -> Node:
     """Appends a new primitive Node and registers its output stream."""
     if self._finalized:
@@ -1043,6 +1596,10 @@ class Graph:
         is_stateful=is_stateful,
         arms=arms,
         prefixes=prefixes,
+        node_scopes=node_scopes,
+        is_lowered_synth=is_lowered_synth,
+        lowered_origin=lowered_origin,
+        cse_scope_ids=cse_scope_ids,
     )
     self._nodes.append(node)
     self._producer[output.id] = node
@@ -1333,6 +1890,7 @@ class Graph:
       self._producer.pop(out_id, None)
       self._consumers.pop(out_id, None)
       self._streams.pop(out_id, None)
+      self._stream_node_scopes.pop(out_id, None)
       self._extra_names.pop(out_id, None)
       self._base_clock_streams.discard(out_id)
     stale = [
@@ -1347,8 +1905,29 @@ class Graph:
     for new_id, node in enumerate(retained):
       node.id = new_id
     self._nodes = retained
+    self.prune_node_scopes()
     self._lowered_semantics.clear()
     return removed_count
+
+  def prune_node_scopes(self) -> None:
+    """Drops `@psyre_node` scopes with no surviving nodes, outputs, or kids."""
+    if not self._node_scopes:
+      return
+    live_scope_ids: set[int] = set()
+    for node in self._nodes:
+      for sid, _ in node.node_scopes:
+        live_scope_ids.add(sid)
+    for scope in reversed(self._node_scopes):
+      has_live_out = any(
+          self.has_stream(self.resolve_stream(s)) for _, s in scope.outputs
+      )
+      if scope.id in live_scope_ids or has_live_out:
+        live_scope_ids.add(scope.id)
+        if scope.parent_id is not None:
+          live_scope_ids.add(scope.parent_id)
+    self._node_scopes = [
+        scope for scope in self._node_scopes if scope.id in live_scope_ids
+    ]
 
   def producer(self, stream: Stream) -> Node | None:
     """Returns the Node producing stream, or None for static/input streams."""

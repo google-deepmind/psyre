@@ -18,7 +18,7 @@ A `Stream` is either:
 * **Dynamic** (`Stream()`): an empty single-assignment channel populated at
   Stage-2 runtime by a single producer `Node` (pushing `Absent` on inactive
   ticks under `Semantics.SYNC`). Dynamic streams carry a concrete monomorphic
-  synchronous clock (`.` or `. on ...`).
+  synchronous clock (`base` or `clock(...)`).
 * **Static** (`Stream(v)`, `Stream([v0, ...])`, `Stream(word)`,
   `Stream(prefix, period=p)`, or `Stream.periodic(prefix, period)`): an
   eventually periodic infinite sequence consisting of a finite `prefix` followed
@@ -28,7 +28,7 @@ A `Stream` is either:
 
 All static streams — both 1-periodic constants (`Stream(v)`) and general
 multi-element sequences (`Stream([v0, v1, ...])` / `Stream.periodic(...)`) —
-are **uniformly clock-polymorphic** (`∀ 'a. 'a`): they belong to no single
+are **uniformly clock-polymorphic** (`∀ ?a. ?a`): they belong to no single
 fixed clock and are *never* implicitly downsampled by `match`/`automaton`.
 See `psyre.clock` for full details on polymorphic clock instantiation.
 """
@@ -187,7 +187,7 @@ class Stream:
   Static streams (`static == True`) represent infinite, eventually periodic
   sequences of present values (`prefix + period*ω`) with no `Absent` or
   `Bottom` sentinels. In `psyre.clock`, every unpinned static stream is
-  **clock-polymorphic** (`'a`, `'b`, ...): it is instantiated independently at
+  **clock-polymorphic** (`?a`, `?b`, ...): it is instantiated independently at
   each consumer port's clock (`input_clock`) and each `with reset(r):` scope's
   enclosing arm clock (`reset_clock`), always starting from index `0` of its
   dense sequence `prefix + period*ω`:
@@ -271,7 +271,7 @@ class Stream:
     Neither `prefix` nor `period` may contain `Absent` or `Bottom`. Static
     streams created outside an active `with reset(r):` scope (and all
     1-periodic constants, which are reset-invariant) are uniformly
-    **clock-polymorphic** (`∀ 'a. 'a`): interpreted at each consumer's clock
+    **clock-polymorphic** (`∀ ?a. ?a`): interpreted at each consumer's clock
     and activation scope, advancing from index `0` only on active ticks of that
     clock (inserting `Absent` on inactive ticks under `Semantics.SYNC`). A
     non-1-periodic static stream instantiated *inside* an active
@@ -351,7 +351,7 @@ class Stream:
       self.static_sequence = None
       builder.add_static_stream_node(self, source, name=self.name)
     else:
-      builder.add_stream(self)
+      builder.add_stream(self, created_here=True)
 
   @classmethod
   def _new_detached(cls, *, name: str = '') -> 'Stream':
@@ -676,7 +676,7 @@ class Stream:
     """Anchors a static waveform or literal onto the global base clock `.`.
 
     Shorthand for `when(Stream(True), value, name=name)`. Unlike unpinned
-    `Stream([...])` (which is clock-polymorphic `∀ 'a. 'a` and advances only on
+    `Stream([...])` (which is clock-polymorphic `∀ ?a. ?a` and advances only on
     each consumer arm's active ticks), `Stream.on_base([...])` advances once per
     global base-clock tick.
 
