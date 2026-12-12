@@ -1425,6 +1425,7 @@ class _GraphVizContext:
     self._node_sig_by_nid: dict[int, tuple[str, str]] = {}
     self._downstream_bits: dict[int, int] = {}
     self._box_reach_bits: dict[str, int] = {}
+    self._box_node_bits: dict[str, int] = {}
     self._box_ports_cache: dict[
         tuple[str, bool],
         list[tuple[bool, stream_lib.Stream, tuple[graph_lib.Node, ...]]],
@@ -1588,6 +1589,31 @@ class _GraphVizContext:
       self._box_back_cache[cache_key] = res
     return res
 
+  def boxes_mutually_reachable(self, src_pfx: str, dst_pfx: str) -> bool:
+    """Returns True when collapsed boxes `src_pfx` and `dst_pfx` reach each other."""
+    if src_pfx == dst_pfx:
+      return False
+
+    def _box_bits(pfx: str) -> tuple[int, int]:
+      with self._lock:
+        reach = self._box_reach_bits.get(pfx)
+        nodes = self._box_node_bits.get(pfx)
+      if reach is None:
+        reach = self.downstream_mask(self.descendant_nodes[pfx])
+        with self._lock:
+          self._box_reach_bits[pfx] = reach
+      if nodes is None:
+        nodes = 0
+        for member in self.descendant_nodes[pfx]:
+          nodes |= self.nid_to_bit[member.id]
+        with self._lock:
+          self._box_node_bits[pfx] = nodes
+      return reach, nodes
+
+    src_reach, src_nodes = _box_bits(src_pfx)
+    dst_reach, dst_nodes = _box_bits(dst_pfx)
+    return bool((src_reach & dst_nodes) and (dst_reach & src_nodes))
+
 
 def _validate_expanded_automata(
     expanded: Iterable[str], available: Iterable[str]
@@ -1661,6 +1687,7 @@ class _DotBuilder:
 
     graph_attrs = {
         'rankdir': opts.rankdir,
+        'newrank': 'true',
         'splines': _DOT_SPLINE_MODES[opts.splines],
         'outputorder': 'edgesfirst',
         'nodesep': '0.38',
@@ -1692,6 +1719,7 @@ class _DotBuilder:
     self.box_port_groups: dict[
         str, list[tuple[bool, bool, list[stream_lib.Stream]]]
     ] = {}
+    self.box_left_inputs: dict[str, int] = {}
     self.node_containers: dict[int, Any] = {}
     self.visible_inputs_by_id: dict[
         int, list[tuple[int, stream_lib.Stream]]
@@ -1706,11 +1734,15 @@ class _DotBuilder:
     self.grid_candidates: dict[
         tuple[int, bool, str], list[tuple[int, int, str]]
     ] = {}
+    self.scope_grid_candidates: dict[
+        tuple[int, str], list[tuple[int, int, str]]
+    ] = {}
     self.grid_containers: dict[int, Any] = {}
     self.valid_grids: list[
         tuple[int, dict[tuple[int, int], str], list[int], list[int]]
     ] = []
     self.grid_coords: dict[str, tuple[int, bool, str, int, int]] = {}
+    self.grid_scope_coords: dict[str, tuple[int, str, int, int]] = {}
     self.fby_primary_consumer: dict[int, int] = {}
     self.ext_sources: set[int] = set()
     self.direct_out_producers: set[str] = set()
@@ -1848,9 +1880,10 @@ class _DotBuilder:
     """Populates and returns the schematic DOT graph."""
     self._init_clusters()
     self._add_visible_nodes()
+    self._prepare_collapsed_boxes()
+    self._identify_2d_grids()
     self._add_collapsed_boxes()
     self._add_same_name_chains()
-    self._identify_2d_grids()
     self._compute_fby_primary_consumers()
     self._prepopulate_constrained_adj()
     self._emit_2d_grid_constraints()
@@ -2294,6 +2327,83 @@ class _DotBuilder:
         (cont_id, is_box, m.group('stem')), []
     ).append((int(m.group('row')), int(m.group('col')), dot_key))
 
+  def _record_scope_grid_candidate(
+      self, container: Any, local_name: str, pfx: str
+  ) -> None:
+    if (m := _GRID_NAME_RE.fullmatch(local_name)) is None:
+      return
+    self.scope_grid_candidates.setdefault(
+        (id(container), m.group('stem')), []
+    ).append((int(m.group('row')), int(m.group('col')), pfx))
+
+  def _grid_scope_edge_relation(
+      self, src_pfx: str, dst_pfx: str
+  ) -> tuple[bool, bool | None, bool] | None:
+    """Returns `(same_rank, override_is_back, touches_expanded)` across cells.
+
+    Applies when `src_pfx` and `dst_pfx` belong to distinct cells of the same
+    2D scope grid (whether each cell is currently collapsed or expanded),
+    selecting the innermost shared grid when 2D grids are nested. Returns
+    `None` when the edge does not cross distinct cells of one grid.
+
+    Args:
+      src_pfx: Encoded scope prefix of the edge source.
+      dst_pfx: Encoded scope prefix of the edge destination.
+    """
+    if not self.grid_scope_coords or src_pfx == dst_pfx:
+      return None
+    dst_by_grid: dict[tuple[int, str], tuple[str, int, int]] = {}
+    for cand in reversed(self.ctx.ancestors_by_pfx.get(dst_pfx, ())):
+      if (coords := self.grid_scope_coords.get(cand)) is not None:
+        cont_id, stem, row, col = coords
+        dst_by_grid[(cont_id, stem)] = (cand, row, col)
+    if not dst_by_grid:
+      return None
+    match = None
+    for cand in reversed(self.ctx.ancestors_by_pfx.get(src_pfx, ())):
+      if (coords := self.grid_scope_coords.get(cand)) is None:
+        continue
+      cont_id, stem, src_r, src_c = coords
+      if (dst_hit := dst_by_grid.get((cont_id, stem))) is None:
+        continue
+      dst_cell, dst_r, dst_c = dst_hit
+      if cand == dst_cell:
+        return None
+      match = (cand, src_r, src_c, dst_cell, dst_r, dst_c)
+      break
+    if match is None:
+      return None
+    src_cell, src_r, src_c, dst_cell, dst_r, dst_c = match
+    touches_expanded = (
+        src_cell in self.expanded_set or dst_cell in self.expanded_set
+    )
+    is_lr = self.opts.rankdir == 'LR'
+    src_rank, dst_rank = (src_c, dst_c) if is_lr else (src_r, dst_r)
+    src_lane, dst_lane = (src_r, dst_r) if is_lr else (src_c, dst_c)
+    mutual = self.ctx.boxes_mutually_reachable(src_cell, dst_cell)
+    if src_rank == dst_rank:
+      return (True, (src_lane > dst_lane) if mutual else None, touches_expanded)
+    if mutual:
+      return (False, src_rank > dst_rank, touches_expanded)
+    return (False, None, touches_expanded)
+
+  def _is_box_port_back(
+      self,
+      pfx: str,
+      prod: graph_lib.Node | None,
+      members: Sequence[graph_lib.Node],
+      stream: stream_lib.Stream,
+  ) -> bool:
+    """Classifies whether `prod -> pfx` is a feedback edge for box layout."""
+    ctx = self.ctx
+    if prod is None:
+      return False
+    default = ctx.is_box_back_edge(pfx, prod, members, stream)
+    rel = self._grid_scope_edge_relation(ctx.encoded_pfx_by_nid[prod.id], pfx)
+    if rel is not None and rel[1] is not None:
+      return rel[1]
+    return default
+
   def _group_box_ports(
       self, pfx: str
   ) -> list[tuple[bool, bool, list[stream_lib.Stream]]]:
@@ -2305,7 +2415,7 @@ class _DotBuilder:
       prod = ctx.producer_by_sid.get(stream.id)
       is_inline = ctx.is_inline_static_source(stream, prod)
       use_ref = self._use_box_net_ref(pfx, stream, prod)
-      is_back = (not is_reset) and ctx.is_box_back_edge(
+      is_back = (not is_reset) and self._is_box_port_back(
           pfx, prod, members, stream
       )
       if is_inline or use_ref or prod is None:
@@ -2320,21 +2430,61 @@ class _DotBuilder:
         groups.append((is_reset, is_back, [stream]))
     return groups
 
-  def _add_collapsed_boxes(self) -> None:
-    """Emits aggregate double-bordered box nodes for collapsed scopes."""
+  def _prepare_collapsed_boxes(self) -> None:
+    """Indexes collapsed boxes, ports, fanout, and 2D-grid candidates."""
     ctx = self.ctx
-    rankdir = self.opts.rankdir
     box_fanout: dict[int, int] = {}
     for pfx in self.active_collapsed:
-      self.box_dot_by_prefix[pfx] = f'fsm_box_{ctx.fsm_prefix_index[pfx]}'
-      self.box_container_by_prefix[pfx] = self._get_container(
+      box_dot = f'fsm_box_{ctx.fsm_prefix_index[pfx]}'
+      box_container = self._get_container(
           _parent_prefix(pfx), ctx.base_act[pfx]
       )
+      self.box_dot_by_prefix[pfx] = box_dot
+      self.box_container_by_prefix[pfx] = box_container
+      local_label = _decode_prefix_label(pfx.rsplit('/', 1)[-1])
+      self._record_grid_candidate(box_container, True, local_label, box_dot)
+      self._record_scope_grid_candidate(box_container, local_label, pfx)
       ports = ctx.box_ports(pfx, self.opts.show_reset_edges)
       self.box_ports_by_prefix[pfx] = ports
       for _, stream, _ in ports:
         box_fanout[stream.id] = box_fanout.get(stream.id, 0) + 1
+    for pfx in ctx.fsm_prefixes:
+      if pfx in self.expanded_set and all(
+          anc in self.expanded_set for anc in ctx.ancestors_by_pfx[pfx]
+      ):
+        parent_cont = self._get_container(
+            _parent_prefix(pfx), ctx.base_act[pfx]
+        )
+        local_label = _decode_prefix_label(pfx.rsplit('/', 1)[-1])
+        self._record_scope_grid_candidate(parent_cont, local_label, pfx)
     self.box_stream_fanout = box_fanout
+
+  def _box_group_uses_left_port(
+      self, pfx: str, is_reset: bool, is_back: bool, stream: stream_lib.Stream
+  ) -> bool:
+    """Returns True when a collapsed-box port group binds to a `:in<k>:w` row."""
+    ctx = self.ctx
+    prod = ctx.producer_by_sid.get(stream.id)
+    is_inline = ctx.is_inline_static_source(stream, prod)
+    use_ref = self._use_box_net_ref(pfx, stream, prod)
+    if is_inline or use_ref:
+      return True
+    if is_reset or is_back:
+      return False
+    if prod is not None:
+      _, prod_box_dot = self._collapsed_box_for_prod(prod)
+      src_key = prod_box_dot or f'n_{prod.id}'
+      if (
+          self._same_rank_grid_endpoints(src_key, self.box_dot_by_prefix[pfx])
+          is not None
+      ):
+        return False
+    return True
+
+  def _add_collapsed_boxes(self) -> None:
+    """Emits aggregate double-bordered box nodes for collapsed scopes."""
+    ctx = self.ctx
+    rankdir = self.opts.rankdir
     for pfx in self.active_collapsed:
       box_dot = self.box_dot_by_prefix[pfx]
       box_dom = f'psyre_{box_dot}'
@@ -2343,7 +2493,12 @@ class _DotBuilder:
       box_container = self.box_container_by_prefix[pfx]
       groups = self._group_box_ports(pfx)
       self.box_port_groups[pfx] = groups
-      box_left_in = len(groups)
+      box_left_in = sum(
+          1
+          for is_reset, is_back, streams in groups
+          if self._box_group_uses_left_port(pfx, is_reset, is_back, streams[0])
+      )
+      self.box_left_inputs[pfx] = box_left_in
       use_box_table = rankdir == 'LR' and box_left_in >= 2
       dec_pfx = ctx.decoded_pfx_by_pfx[pfx]
       box_node = self._node(
@@ -2371,12 +2526,6 @@ class _DotBuilder:
           margin=_quote_dot('0,0' if use_box_table else '0.16,0.10'),
       )
       box_container.add_node(box_node)
-      self._record_grid_candidate(
-          box_container,
-          True,
-          _decode_prefix_label(pfx.rsplit('/', 1)[-1]),
-          box_dot,
-      )
       self.fsm_box_by_dom_id[box_dom] = pfx
       self.net_by_dom_id[box_dom] = box_dot
       sig_part = ''
@@ -2510,6 +2659,20 @@ class _DotBuilder:
         row, col = (l_k, r_k) if is_lr else (r_k, l_k)
         self.grid_coords[dot_key] = (cont_id, is_box, stem, row, col)
       self.valid_grids.append((cont_id, cells, lanes, ranks))
+    for (cont_id, stem), entries in self.scope_grid_candidates.items():
+      sc_cells: dict[tuple[int, int], str] = {}
+      has_dup = False
+      for row, col, pfx in entries:
+        if (row, col) in sc_cells:
+          has_dup = True
+          break
+        sc_cells[(row, col)] = pfx
+      rows = {k[0] for k in sc_cells}
+      cols = {k[1] for k in sc_cells}
+      if has_dup or len(rows) < 2 or len(cols) < 2:
+        continue
+      for (row, col), pfx in sc_cells.items():
+        self.grid_scope_coords[pfx] = (cont_id, stem, row, col)
 
   def _emit_2d_grid_constraints(self) -> None:
     """Emits `rank=same`, ordered table anchors, and collinear lane chains."""
@@ -2641,11 +2804,16 @@ class _DotBuilder:
       return False
     if self.box_stream_fanout.get(stream.id, 0) > _BROADCAST_FANOUT_THRESHOLD:
       return True
-    if not self.large_graph:
-      return False
     box_cont = self.box_container_by_prefix[pfx]
     if prod is None:
-      return box_cont is not self.dot
+      if (gc := self.grid_coords.get(self.box_dot_by_prefix[pfx])) is not None:
+        _, _, _, row, col = gc
+        rank_idx = col if self.opts.rankdir == 'LR' else row
+        if rank_idx > 0 and box_cont is not self.dot:
+          return True
+      return self.large_graph and (box_cont is not self.dot)
+    if not self.large_graph:
+      return False
     prod_pfx, _ = self._collapsed_box_for_prod(prod)
     src_cont = (
         self.box_container_by_prefix[prod_pfx]
@@ -2669,7 +2837,12 @@ class _DotBuilder:
           if stream.id in ctx.mutable_containers:
             self.reach.add_edge(f'in_{stream.id}', box_dot)
           continue
-        if ctx.is_box_back_edge(pfx, prod, members, stream):
+        if self._is_box_port_back(pfx, prod, members, stream):
+          continue
+        grid_rel = self._grid_scope_edge_relation(
+            ctx.encoded_pfx_by_nid[prod.id], pfx
+        )
+        if grid_rel is not None and grid_rel[0]:
           continue
         _, prod_box_dot = self._collapsed_box_for_prod(prod)
         src_key = prod_box_dot or f'n_{prod.id}'
@@ -2680,6 +2853,7 @@ class _DotBuilder:
           self.reach.add_edge(src_key, box_dot)
     for node in self.visible_nodes:
       dst_key = f'n_{node.id}'
+      dst_pfx = ctx.encoded_pfx_by_nid[node.id]
       for port_idx, stream in self.visible_inputs_by_id[node.id]:
         info = self._classify_input_edge(node, port_idx, stream)
         self._edge_infos[(node.id, port_idx)] = info
@@ -2692,6 +2866,11 @@ class _DotBuilder:
         if info.prod is None:
           if stream.id in ctx.mutable_containers:
             self.reach.add_edge(f'in_{stream.id}', dst_key)
+          continue
+        grid_rel = self._grid_scope_edge_relation(
+            ctx.encoded_pfx_by_nid[info.prod.id], dst_pfx
+        )
+        if grid_rel is not None and (grid_rel[0] or bool(grid_rel[1])):
           continue
         src_key = info.prod_key
         if (
@@ -2892,7 +3071,9 @@ class _DotBuilder:
       in_grid = box_dot in self.grid_coords
       groups = self.box_port_groups[pfx]
       dec_pfx = ctx.decoded_pfx_by_pfx[pfx]
-      use_left_ports = self.opts.rankdir == 'LR' and len(groups) >= 2
+      use_left_ports = (
+          self.opts.rankdir == 'LR' and self.box_left_inputs[pfx] >= 2
+      )
       left_idx = in_idx = rst_idx = 0
       for is_reset, is_back, streams in groups:
         stream = streams[0]
@@ -2940,7 +3121,9 @@ class _DotBuilder:
         )
         if grid_eps is not None:
           dst_ep = grid_eps[1]
-        elif use_left_ports:
+        elif use_left_ports and self._box_group_uses_left_port(
+            pfx, is_reset, is_back, stream
+        ):
           dst_ep = f'{box_dot}:in{left_idx}:w'
           left_idx += 1
         else:
@@ -2986,6 +3169,12 @@ class _DotBuilder:
           continue
         e_dom = f'psyre_e_{box_dot}_in{in_idx}'
         in_idx += 1
+        if use_ref or is_inline or prod is None:
+          grid_rel = None
+        else:
+          grid_rel = self._grid_scope_edge_relation(
+              ctx.encoded_pfx_by_nid[prod.id], pfx
+          )
         if use_ref or is_inline:
           reverse_box_back = False
           edge_constraint = 'false' if is_virtual else 'true'
@@ -2996,6 +3185,13 @@ class _DotBuilder:
           reverse_box_back, edge_constraint, edge_parent = (
               False, 'false', self.dot,
           )
+        elif grid_rel is not None and (
+            grid_rel[0] or (is_back and grid_rel[2])
+        ):
+          reverse_box_back = False
+          edge_constraint = 'false'
+          edge_parent = self.dot
+          final_dst = box_dot if is_back else dst_ep
         else:
           reverse_box_back = (
               is_back
@@ -3079,21 +3275,31 @@ class _DotBuilder:
       is_sel = _is_selector_input_port(node, port_idx)
       info = self._edge_infos[(node.id, port_idx)]
       prod_key = info.prod_key
+      if info.use_net_ref or info.is_inline_src or info.prod is None:
+        node_grid_rel = None
+      else:
+        node_grid_rel = self._grid_scope_edge_relation(
+            ctx.encoded_pfx_by_nid[info.prod.id],
+            ctx.encoded_pfx_by_nid[node.id],
+        )
       is_self_loop = info.is_delayed and prod_key == dst_name
-      is_delayed_fb = (
-          info.is_delayed
-          and not info.is_fby_immediate
-          and prod_key is not None
-          and info.prod is not None
-          and not is_self_loop
-          and (
-              self.reach.can_reach(dst_name, prod_key)
-              or (
-                  info.prod.id > node.id
-                  and not self.reach.can_reach(prod_key, dst_name)
-              )
-          )
-      )
+      if node_grid_rel is not None and node_grid_rel[1] is not None:
+        is_delayed_fb = bool(node_grid_rel[1])
+      else:
+        is_delayed_fb = (
+            info.is_delayed
+            and not info.is_fby_immediate
+            and prod_key is not None
+            and info.prod is not None
+            and not is_self_loop
+            and (
+                self.reach.can_reach(dst_name, prod_key)
+                or (
+                    info.prod.id > node.id
+                    and not self.reach.can_reach(prod_key, dst_name)
+                )
+            )
+        )
       is_back = is_self_loop or is_delayed_fb
       is_virtual = in_grid and (info.use_net_ref or info.is_inline_src)
       if info.use_net_ref:
@@ -3145,13 +3351,21 @@ class _DotBuilder:
         ):
           if is_self_loop:
             constraint, dst_ep = 'false', dst_name
-          elif grid_eps is not None:
+          elif grid_eps is not None or (
+              node_grid_rel is not None
+              and (node_grid_rel[0] or bool(node_grid_rel[1]))
+          ):
             constraint = 'false'
           elif is_delayed_fb:
-            reverse_in_dot, dst_ep = True, dst_name
-            self.reach.add_edge(dst_name, src_ep)
-          else:
+            if not self.reach.can_reach(src_ep, dst_name):
+              reverse_in_dot, dst_ep = True, dst_name
+              self.reach.add_edge(dst_name, src_ep)
+            else:
+              constraint, dst_ep = 'false', dst_name
+          elif not self.reach.can_reach(dst_name, src_ep):
             self.reach.add_edge(src_ep, dst_name)
+          else:
+            constraint = 'false'
       elif is_sel:
         edge_color = (
             '#B45309' if node.is_primitive(*_SELECTOR_OPS) else '#0F766E'
@@ -3160,6 +3374,13 @@ class _DotBuilder:
         if not is_sel:
           src_ep, dst_ep = grid_eps
         constraint = 'false'
+      elif node_grid_rel is not None and (
+          node_grid_rel[0] or bool(node_grid_rel[1])
+      ):
+        constraint = 'false'
+        reverse_in_dot = False
+        if bool(node_grid_rel[1]) and not info.on_cycle:
+          edge_color, edge_style, penwidth = '#7C3AED', 'dashed', '1.5'
       elif (
           not is_sel
           and not info.use_net_ref
@@ -3289,10 +3510,12 @@ class _DotBuilder:
   def _add_output_terminals(self) -> None:
     """Emits terminal output badges and connecting edges."""
     ctx = self.ctx
+    out_dots: list[str] = []
     for out_idx, (out_label, out_s) in enumerate(
         _iter_output_paths(self.graph.output, stream_names=ctx.stream_names)
     ):
       out_dot = f'out_{out_idx}'
+      out_dots.append(out_dot)
       proj_idx = ctx.stream_proj_index.get(out_s.id)
       out_tip = (
           f'output={out_label} | stream=S_{out_s.id} | '
@@ -3324,6 +3547,27 @@ class _DotBuilder:
           is_inline=is_inline_out,
           label=out_edge_label,
       )
+    if self.valid_grids:
+      in_dots = [
+          f'in_{sid}'
+          for sid in sorted(self.ext_sources)
+          if sid not in ctx.mutable_containers
+      ]
+      if in_dots:
+        if len(in_dots) >= 2:
+          src_sg = self._subgraph('psyre_inputs_source', rank='same')
+          for in_dot in in_dots:
+            src_sg.add_node(self._node(in_dot))
+          self.dot.add_subgraph(src_sg)
+        for grid_idx in range(len(self.valid_grids)):
+          self._add_invis_edge(self.dot, in_dots[0], f'grid_{grid_idx}_head')
+      if out_dots:
+        sink_sg = self._subgraph('psyre_outputs_sink', rank='same')
+        for out_dot in out_dots:
+          sink_sg.add_node(self._node(out_dot))
+        self.dot.add_subgraph(sink_sg)
+        for grid_idx in range(len(self.valid_grids)):
+          self._add_invis_edge(self.dot, f'grid_{grid_idx}_tail', out_dots[0])
 
   def _add_net_out_badge(
       self,

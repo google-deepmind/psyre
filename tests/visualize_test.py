@@ -2560,6 +2560,350 @@ class VisualizeTest(absltest.TestCase):
         when_el.get('data-psyre-info', ''),
     )
 
+  def test_2d_grid_elastic_ready_valid_backpressure_and_partial_expand(self):
+    # Elastic 3x3 systolic mesh: forward East/South data enters a registered
+    # `fby` FIFO inside each tile while backward West/North `ready` bypass is
+    # combinational (`0`-delay), instantiated bottom-right -> top-left in
+    # reverse topological order. Also nests mutually spanning sub-clusters
+    # (`reg_file -> alu -> reg_file`) to cover `newrank=true` partial expansion.
+    def elastic_mesh_prog():
+      @psyre_node('mesh')
+      def make_mesh():
+        rows = [[None] * 3 for _ in range(3)]
+        rdy_e = [[None] * 3 for _ in range(3)]
+        rdy_s = [[None] * 3 for _ in range(3)]
+        boxes = [[{} for _ in range(3)] for _ in range(3)]
+
+        for r in range(2, -1, -1):
+          for c in range(2, -1, -1):
+            rr = (
+                Stream([True, True], name=f'rr_{r}')
+                if c == 2
+                else rdy_e[r][c + 1]
+            )
+            br = (
+                Stream([True, True], name=f'br_{c}')
+                if r == 2
+                else rdy_s[r + 1][c]
+            )
+
+            @psyre_node(f'cell_{r}_{c}')
+            def make_tile(r_idx=r, c_idx=c, rgt_r=rr, bot_r=br):
+              @psyre_node('link_fifos')
+              def make_links():
+                box = boxes[r_idx][c_idx]
+                if c_idx == 0:
+                  w_s = Stream([1, 2], name=f'w_{r_idx}')
+                else:
+                  w_s = fby(0, lambda: box['w'], name=f'hf_{r_idx}_{c_idx}')
+                if r_idx == 0:
+                  n_s = Stream([3, 4], name=f'n_{c_idx}')
+                else:
+                  n_s = fby(0, lambda: box['n'], name=f'vf_{r_idx}_{c_idx}')
+                return w_s, n_s
+
+              w_val, n_val = make_links()
+
+              @psyre_node('pe')
+              def make_pe():
+                @psyre_node('reg_file')
+                def rf_read():
+                  acc = fby(0, lambda: rf_wr, name='rf')
+                  return acc
+
+                acc = rf_read()
+
+                @psyre_node('alu')
+                def eval_alu():
+                  fire = rgt_r & bot_r
+                  out_v = ifthenelse(fire, w_val + n_val + acc, acc)
+                  return out_v, fire
+
+                out_v, fire = eval_alu()
+
+                @psyre_node('reg_file')
+                def rf_write():
+                  return out_v + 1
+
+                rf_wr = rf_write()
+                return out_v, fire
+
+              out_v, fire = make_pe()
+              return out_v, fire | (w_val > 0), fire | (n_val > 0)
+
+            out_v, re_out, rs_out = make_tile()
+            rows[r][c] = out_v
+            rdy_e[r][c] = re_out
+            rdy_s[r][c] = rs_out
+
+        for r in range(3):
+          for c in range(3):
+            if c > 0:
+              boxes[r][c]['w'] = rows[r][c - 1]
+            if r > 0:
+              boxes[r][c]['n'] = rows[r - 1][c]
+        return tuple(rows[2]) + tuple(rows[r][2] for r in range(3))
+
+      return make_mesh()
+
+    g = build_graph(elastic_mesh_prog, optimize=False)
+    for rankdir in ('LR', 'TB'):
+      svg = visualize.render_svg(
+          g,
+          rankdir=rankdir,
+          collapse_automata=True,
+          expanded_automata=('mesh',),
+      )
+      root = ET.fromstring(svg)
+      centers: dict[tuple[int, int], tuple[float, float]] = {}
+      for el in root.iter(f'{_SVG_NS}g'):
+        box = el.get('data-psyre-fsm-box', '')
+        m = re.fullmatch(r'mesh/cell_(\d+)_(\d+)', box)
+        if not m:
+          continue
+        path = el.find(f'{_SVG_NS}path')
+        self.assertIsNotNone(path)
+        pts = [
+            (float(mx), float(my))
+            for mx, my in re.findall(
+                r'(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)', path.get('d', '')
+            )
+        ]
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        centers[(int(m.group(1)), int(m.group(2)))] = (
+            0.5 * (min(xs) + max(xs)),
+            0.5 * (min(ys) + max(ys)),
+        )
+      self.assertLen(centers, 9)
+      for r in range(3):
+        row_xs = [centers[(r, c)][0] for c in range(3)]
+        row_ys = [centers[(r, c)][1] for c in range(3)]
+        self.assertAlmostEqual(min(row_ys), max(row_ys), delta=3.0)
+        self.assertEqual(row_xs, sorted(row_xs))
+        self.assertGreater(row_xs[2], row_xs[0])
+      for c in range(3):
+        col_xs = [centers[(r, c)][0] for r in range(3)]
+        col_ys = [centers[(r, c)][1] for r in range(3)]
+        self.assertAlmostEqual(min(col_xs), max(col_xs), delta=3.0)
+        self.assertEqual(col_ys, sorted(col_ys))
+        self.assertGreater(col_ys[2], col_ys[0])
+
+    # Partial expansion of an interior tile down to nested `reg_file`/`alu`
+    # sub-clusters must render cleanly without Graphviz `init_rank` errors.
+    partial_svg = visualize.render_svg(
+        g,
+        rankdir='LR',
+        collapse_automata=True,
+        expanded_automata=(
+            'mesh',
+            'mesh/cell_1_1',
+            'mesh/cell_1_1/pe',
+            'mesh/cell_1_1/pe/reg_file',
+            'mesh/cell_1_1/pe/alu',
+        ),
+    )
+    self.assertIn('<svg', partial_svg)
+    self.assertIn('mesh/cell_1_1/pe/reg_file', partial_svg)
+    self.assertIn('mesh/cell_1_1/pe/alu', partial_svg)
+
+  def test_2d_grid_nested_inner_grid_cross_cell_backpressure(self):
+    # Outer 2x2 elastic mesh where expanded `cell_0_0` contains a nested 2x2
+    # grid `sub_0_0 .. sub_1_1`. Edges crossing between `cell_0_0/sub_*` and
+    # sibling outer cells (`cell_0_1`, `cell_1_0`) must resolve via the shared
+    # outer grid rather than stopping at the inner `sub` grid.
+    def nested_mesh_prog():
+      @psyre_node('mesh')
+      def make_mesh():
+        outs = [[None] * 2 for _ in range(2)]
+        rdy_e = [[None] * 2 for _ in range(2)]
+        rdy_s = [[None] * 2 for _ in range(2)]
+        boxes = [[{} for _ in range(2)] for _ in range(2)]
+
+        for r in range(1, -1, -1):
+          for c in range(1, -1, -1):
+            if c == 1:
+              rr = Stream([True, True], name=f'rr_{r}')
+            else:
+              rr = rdy_e[r][c + 1]
+            if r == 1:
+              br = Stream([True, True], name=f'br_{c}')
+            else:
+              br = rdy_s[r + 1][c]
+
+            if r == 0 and c == 0:
+              @psyre_node('cell_0_0')
+              def make_nested_cell(rgt_r=rr, bot_r=br):
+                s_out = [[None] * 2 for _ in range(2)]
+                s_re = [[None] * 2 for _ in range(2)]
+                s_rs = [[None] * 2 for _ in range(2)]
+                s_box = [[{} for _ in range(2)] for _ in range(2)]
+                for sr in range(1, -1, -1):
+                  for sc in range(1, -1, -1):
+                    sr_r = rgt_r if sc == 1 else s_re[sr][sc + 1]
+                    sb_r = bot_r if sr == 1 else s_rs[sr + 1][sc]
+
+                    @psyre_node(f'sub_{sr}_{sc}')
+                    def make_sub(sr_i=sr, sc_i=sc, e_r=sr_r, s_r=sb_r):
+                      sb = s_box[sr_i][sc_i]
+                      if sc_i == 0:
+                        w_in = Stream([1, 2], name=f'sw_{sr_i}')
+                      else:
+                        w_in = fby(0, lambda: sb['w'], name=f'sh_{sr_i}_{sc_i}')
+                      if sr_i == 0:
+                        n_in = Stream([3, 4], name=f'sn_{sc_i}')
+                      else:
+                        n_in = fby(0, lambda: sb['n'], name=f'sv_{sr_i}_{sc_i}')
+                      fire = e_r & s_r
+                      val = ifthenelse(fire, w_in + n_in, w_in)
+                      return val, fire | (w_in > 0), fire | (n_in > 0)
+
+                    sv, sre, srs = make_sub()
+                    s_out[sr][sc] = sv
+                    s_re[sr][sc] = sre
+                    s_rs[sr][sc] = srs
+                for sr in range(2):
+                  for sc in range(2):
+                    if sc > 0:
+                      s_box[sr][sc]['w'] = s_out[sr][sc - 1]
+                    if sr > 0:
+                      s_box[sr][sc]['n'] = s_out[sr - 1][sc]
+                return s_out[0][1], s_out[1][0], s_re[0][0], s_rs[0][0]
+
+              out_e, out_s, re_out, rs_out = make_nested_cell()
+              outs[0][0] = (out_e, out_s)
+              rdy_e[0][0] = re_out
+              rdy_s[0][0] = rs_out
+              continue
+
+            @psyre_node(f'cell_{r}_{c}')
+            def make_leaf_cell(r_i=r, c_i=c, rgt_r=rr, bot_r=br):
+              box = boxes[r_i][c_i]
+              if c_i == 0:
+                w_in = Stream([1, 2], name=f'ow_{r_i}')
+              else:
+                w_in = fby(0, lambda: box['w'], name=f'oh_{r_i}_{c_i}')
+              if r_i == 0:
+                n_in = Stream([3, 4], name=f'on_{c_i}')
+              else:
+                n_in = fby(0, lambda: box['n'], name=f'ov_{r_i}_{c_i}')
+              fire = rgt_r & bot_r
+              val = ifthenelse(fire, w_in + n_in, w_in)
+              return val, fire | (w_in > 0), fire | (n_in > 0)
+
+            ov, re_out, rs_out = make_leaf_cell()
+            outs[r][c] = (ov, ov)
+            rdy_e[r][c] = re_out
+            rdy_s[r][c] = rs_out
+
+        boxes[0][1]['w'] = outs[0][0][0]
+        boxes[1][0]['n'] = outs[0][0][1]
+        boxes[1][1]['w'] = outs[1][0][0]
+        boxes[1][1]['n'] = outs[0][1][1]
+        return (outs[0][1][0], outs[1][0][1], outs[1][1][0])
+
+      return make_mesh()
+
+    g = build_graph(nested_mesh_prog, optimize=False)
+
+    def box_centers(svg_text: str) -> dict[str, tuple[float, float]]:
+      root = ET.fromstring(svg_text)
+      out: dict[str, tuple[float, float]] = {}
+      for el in root.iter(f'{_SVG_NS}g'):
+        box = el.get('data-psyre-fsm-box', '')
+        if not box:
+          continue
+        path = el.find(f'{_SVG_NS}path')
+        if path is None:
+          continue
+        pts = [
+            (float(mx), float(my))
+            for mx, my in re.findall(
+                r'(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)', path.get('d', '')
+            )
+        ]
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        out[box] = (0.5 * (min(xs) + max(xs)), 0.5 * (min(ys) + max(ys)))
+      return out
+
+    # Expand outer `mesh` and `mesh/cell_0_0`: nested `sub_*` grid keeps its
+    # 2D order and sibling outer `cell_0_1` stays strictly right of `sub_0_1`
+    # while `cell_1_0` stays strictly below `sub_1_0`.
+    svg = visualize.render_svg(
+        g,
+        rankdir='LR',
+        collapse_automata=True,
+        expanded_automata=('mesh', 'mesh/cell_0_0'),
+    )
+    centers = box_centers(svg)
+    self.assertLess(
+        centers['mesh/cell_0_0/sub_0_0'][0],
+        centers['mesh/cell_0_0/sub_0_1'][0],
+    )
+    self.assertLess(
+        centers['mesh/cell_0_0/sub_0_0'][1],
+        centers['mesh/cell_0_0/sub_1_0'][1],
+    )
+    self.assertLess(
+        centers['mesh/cell_0_0/sub_0_1'][0],
+        centers['mesh/cell_0_1'][0],
+    )
+    self.assertLess(
+        centers['mesh/cell_0_0/sub_1_0'][1],
+        centers['mesh/cell_1_0'][1],
+    )
+
+    # Check rendered SVG edge styling: `cell_0_1 -> cell_0_0/sub_0_1` is dashed
+    # purple backpressure and `cell_0_0/sub_0_1 -> cell_0_1` is solid forward
+    # data (matching the shared outer `mesh` grid).
+    root = ET.fromstring(svg)
+    box_key = {
+        el.get('data-psyre-fsm-box', ''): el.get('data-psyre-key', '')
+        for el in root.iter(f'{_SVG_NS}g')
+        if el.get('data-psyre-fsm-box')
+    }
+    sub01_key = box_key['mesh/cell_0_0/sub_0_1']
+    cell01_key = box_key['mesh/cell_0_1']
+    back_strokes = []
+    fwd_strokes = []
+    for grp in root.iter(f'{_SVG_NS}g'):
+      if grp.get('class') != 'edge':
+        continue
+      path = grp.find(f'.//{_SVG_NS}path')
+      if path is None:
+        continue
+      src_key = grp.get('data-psyre-src', '')
+      dst_key = grp.get('data-psyre-dst', '')
+      stroke_info = (
+          path.get('stroke', '').lower(),
+          bool(path.get('stroke-dasharray')),
+      )
+      if src_key == cell01_key and dst_key == sub01_key:
+        back_strokes.append(stroke_info)
+      elif src_key == sub01_key and dst_key == cell01_key:
+        fwd_strokes.append(stroke_info)
+    self.assertIn(('#7c3aed', True), back_strokes)
+    self.assertIn(('#334155', False), fwd_strokes)
+
+    # Expanding an inner cell (`mesh/cell_0_0/sub_0_1`) also preserves outer
+    # ordering (`cell_0_1` stays right of `sub_0_0` and `cell_1_1` right of
+    # `cell_1_0`).
+    svg_inner_exp = visualize.render_svg(
+        g,
+        rankdir='LR',
+        collapse_automata=True,
+        expanded_automata=('mesh', 'mesh/cell_0_0', 'mesh/cell_0_0/sub_0_1'),
+    )
+    centers_inner = box_centers(svg_inner_exp)
+    self.assertLess(
+        centers_inner['mesh/cell_0_0/sub_0_0'][0],
+        centers_inner['mesh/cell_0_1'][0],
+    )
+    self.assertLess(
+        centers_inner['mesh/cell_1_0'][0],
+        centers_inner['mesh/cell_1_1'][0],
+    )
 
 if __name__ == '__main__':
   absltest.main()
