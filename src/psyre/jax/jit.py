@@ -40,6 +40,7 @@ except ImportError as err:  # pragma: no cover
 from psyre.analysis import causal_node_order, check_causality
 from psyre.clock import Clock, check_clocks
 from psyre.common import (
+    Domain,
     callable_name,
     is_pure_step_func,
     validate_positive_int,
@@ -379,8 +380,10 @@ def _find_convex_islands(
   members: dict[int, set[int]] = {i: {i} for i in range(n_nodes)}
   q_succ: dict[int, set[int]] = {i: set() for i in range(n_nodes)}
   q_pred: dict[int, set[int]] = {i: set() for i in range(n_nodes)}
+  # Edges as in the Kahn domain, whatever the domain of `graph`: the data
+  # input of `post` is an edge under `Domain.SCOTT` too.
   for node in graph.nodes:
-    for stream in node.instantaneous_input_streams():
+    for stream in node.instantaneous_input_streams(Domain.KAHN):
       prod = graph.producer(stream)
       if prod is not None and prod.id != node.id:
         q_succ[prod.id].add(node.id)

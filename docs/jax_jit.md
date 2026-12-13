@@ -67,7 +67,10 @@ traces = Scheduler.run_graph(fused, horizon=2)
   `node_clock`, `node.arms`, and EOF cone only when a BFS on the
   quotient DAG proves no external path bypasses the direct edge
   (`ca -> X ->+ cb`). This guarantees fused islands never introduce
-  instantaneous causality cycles across host/control diamonds.
+  instantaneous causality cycles across host/control diamonds. Edges are
+  classified as in `Domain.KAHN` (`instantaneous_input_streams(Domain.KAHN)`)
+  whatever the domain of `graph`, so under `Domain.SCOTT` too the data input
+  of `post` is an edge of this DAG.
 - **Filtering & idempotency**: Retains only clusters with
   `len(cluster) >= min_nodes` containing at least one JAX-tagged node (so pure
   non-JAX `Stream` subgraphs are untouched) and at least one observable exit
@@ -77,7 +80,8 @@ traces = Scheduler.run_graph(fused, horizon=2)
   idempotent.
 - **Non-destructive reconstruction**: Clones via `graph.clone_streams`, labels
   each super-node with the longest shared hierarchy prefix across its member
-  nodes, preserves `check_clocks`, and verifies `check_causality(new_graph)`.
+  nodes, preserves `check_clocks`, and verifies `check_causality(new_graph)`
+  in the domain of `graph`, which the fused graph keeps.
 
 ## Public API Reference
 

@@ -59,7 +59,7 @@ Post-run traces (list[Any] / PyTree) + trace helpers     [trace.py]
   by its `Domain.SCOTT` run, provided the program has no impure operator,
   every step function awaits only `pull` or `nth_active_tick`, and no operator
   raises on a value that only the Scott run computes. Recurrences through
-  `post` run in the Scott domain only, with `causality_analysis=False`
+  `post` run in the Scott domain only, whose causality check accepts them
   ([`psyre.sync_scott_primitives`](sync_scott_primitives.md#recurrences-through-post)).
 - **Step-function identity over string matching**: Primitives and pure
   combinational operators are identified by step-function identity and metadata
@@ -77,7 +77,7 @@ Post-run traces (list[Any] / PyTree) + trace helpers     [trace.py]
 | Initialization `x -> y` | `morph(x, y, n=1)` | Emits `x` for `n` active ticks after start/reset (skipping `y`), then `y` (skipping `x`). **Instantaneous** on both inputs (does not break cycles). |
 | Uninitialized delay `pre x` | `pre(x, n=1)` | **Cycle-breaking.** Emits Python `None` (not `nil`/`Bottom`) for the first `n` active ticks; no static init analysis (`pre(x) + 1` fails at Stage 2 tick 0). |
 | Initialized delay `v0 fby x` (`v0 -> pre x`) | `fby(init, x, n=1)` | `init` is **instantaneous** (sampled once on start/reset, repeated `n` times for `n >= 2`); `x` is **delayed / cycle-breaking**. Subclocked use requires enclosing `reset`/`match`/`automaton`. |
-| *(No Lustre equiv.; bidirectional)* | `post(x, n=1)` | Lookahead `x[t + n]`; crosses reset boundaries; **instantaneous** (negative delay `-n`, checked by `check_causality`); pads truncated `SYNC` tail with `Bottom`. |
+| *(No Lustre equiv.; bidirectional)* | `post(x, n=1)` | Lookahead `x[t + n]`; crosses reset boundaries; **instantaneous** under `Domain.KAHN` (negative delay `-n`, checked by `check_causality`); under `Domain.SCOTT`, its data input is **cycle-breaking** and the delay check is not applied; pads truncated `SYNC` tail with `Bottom`. |
 | Pointwise `if c then t else f` | `ifthenelse(c, t, f)` | Same-clock, strictly scalar Python truthiness on `c` (use `np.where` / `srjax.jnp.where` / `srlax.select` for arrays). |
 | Same-clock multi-way mux | `switch(sel, t, f)` or `switch(sel, {tag: arm}, default=...)` | Pulls **all** arms on the same clock. |
 | Downsampling `x when c` / `x whenot c` | `when(c, x)` / `whennot(c, x)` | **Condition comes first** (inverted from Lustre `x when c`). |
