@@ -247,7 +247,8 @@ class TimingDomainTest(absltest.TestCase):
     self.assertTrue(graph.is_resets_lowered_for(Timing.ASYNC))
 
     self.assertEqual(
-        set(common.primitives_registry), {Timing.SYNC, Timing.ASYNC}
+        set(common.primitives_registry),
+        {Timing.SYNC, Timing.ASYNC, (Timing.SYNC, Domain.SCOTT)},
     )
     fake = types.ModuleType('fake_primitives')
     with mock.patch.dict(common.primitives_registry):

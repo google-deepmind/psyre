@@ -39,6 +39,7 @@ from typing import Any
 # pylint: disable=g-importing-member,g-multiple-import
 from psyre import kahn_primitives as _kahn_primitives  # pylint: disable=unused-import
 from psyre import sync_primitives as _sync_primitives  # pylint: disable=unused-import
+from psyre import sync_scott_primitives as _sync_scott_primitives  # pylint: disable=unused-import
 from psyre.clock import (
     BASE_CLOCK,
     Clock,
