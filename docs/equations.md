@@ -198,7 +198,8 @@ the former `semantics=`.
   `.output`, `.graph`, and `.last` fields update as equation classes complete.
 - **Raises**: `TypeError` on invalid argument types; `ValueError` on conflicting
   nested options; `RuntimeError` if entered during an active Stage-2 `Scheduler`
-  run; `NotImplementedError` for a standalone `Domain.SCOTT` session.
+  run; `NotImplementedError` for a standalone `Timing.ASYNC` + `Domain.SCOTT`
+  session.
 
 ### Classes
 
