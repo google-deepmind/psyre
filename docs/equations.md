@@ -180,8 +180,7 @@ def psyre_equations(
 ) -> Iterator[PsyreEquations]
 ```
 
-Context manager hosting lambda-free `Equations` blocks in Stage 1. Also accepts
-the former `semantics=`.
+Context manager hosting lambda-free `Equations` blocks in Stage 1.
 
 - **Parameters**:
   - `timing`: Timing of the `Graph` (`Timing.SYNC` default in standalone mode;

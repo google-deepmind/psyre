@@ -18,7 +18,7 @@ objects created only at execution time.
 > `bytearray`, writable `np.ndarray`, and custom mutable PyTrees implementing
 > `__setitem__`) may be updated via `stream[key] = value` (wrapped in
 > `@psyre_sequ`); semantics are determined by the dataflow schedule (with
-> cycle-boundary synchronization under `Semantics.SYNC`) and are undefined when
+> cycle-boundary synchronization under `Timing.SYNC`) and are undefined when
 > multiple `__setitem__` nodes race within a single clock cycle. Under
 > `Domain.SCOTT`, mutations across suspended ticks are undefined (see
 > [`scott`](scott.md)).

@@ -26,7 +26,7 @@ from absl.testing import absltest
 # pylint: disable=g-importing-member,g-multiple-import
 from psyre.analysis import CausalityError, check_causality
 from psyre.common import (
-    Semantics,
+    Timing,
     UNSET,
     fby,
     ifthenelse,
@@ -266,7 +266,7 @@ class PervasivesEquationsTest(pervasives_test.PervasivesTest):
     self._assert_equivalent(make_prog, horizon=10)
 
     # Instantaneous cut-through self-loop without `lambda:` triggers causality.
-    with psyre_equations(semantics=Semantics.SYNC) as bad_eq:
+    with psyre_equations(timing=Timing.SYNC) as bad_eq:
 
       class _:
         cyc = buffer_pervasive(when(True, cyc), True, True, size=2)

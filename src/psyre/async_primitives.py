@@ -44,10 +44,10 @@ from psyre.common_primitives import (
     to_int,
     unpack_stream,
 )
-# Re-export stateful/switch kernels shared with synchronous semantics: `KAHN`
+# Re-export stateful/switch kernels shared with synchronous semantics: `ASYNC`
 # streams never emit `Absent`, so every `is Absent` check in these
 # `sync_primitives` kernels is a never-taken pointer-identity compare. Under
-# `KAHN`, `lower_resets` lifts any strictly slower `current` data input via
+# `ASYNC`, `lower_resets` lifts any strictly slower `current` data input via
 # nested `merge` + presence gating before Stage-2 execution.
 from psyre.sync_primitives import (
     counter,
@@ -131,7 +131,7 @@ async def buffer(o_stream, i_stream, i_p_stream, o_p_stream, *, size=1):
   `RingBuffer`; when `o_p_stream` is truthy, dequeues from `RingBuffer` and
   pushes onto `o_stream`. Enqueue precedes dequeue so simultaneous truthy
   `i_p_stream` and `o_p_stream` passes through instantaneously on a non-full
-  buffer (`BufferError` on overflow or underflow). Under `Semantics.KAHN`,
+  buffer (`BufferError` on overflow or underflow). Under `Timing.ASYNC`,
   `builder.lower_resets` lifts any strictly subclocked `i_p_stream` or
   `o_p_stream` to the buffer's execution clock before Stage-2 execution.
   """

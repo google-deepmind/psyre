@@ -17,7 +17,7 @@ A `Stream` is either:
 
 * **Dynamic** (`Stream()`): an empty single-assignment channel populated at
   Stage-2 runtime by a single producer `Node` (pushing `Absent` on inactive
-  ticks under `Semantics.SYNC`). Dynamic streams carry a concrete monomorphic
+  ticks under `Timing.SYNC`). Dynamic streams carry a concrete monomorphic
   synchronous clock (`base` or `clock(...)`).
 * **Static** (`Stream(v)`, `Stream([v0, ...])`, `Stream(word)`,
   `Stream(prefix, period=p)`, or `Stream.periodic(prefix, period)`): an
@@ -192,10 +192,10 @@ class Stream:
   enclosing arm clock (`reset_clock`), always starting from index `0` of its
   dense sequence `prefix + period*ω`:
 
-  * In `Semantics.SYNC`, a subclocked consumer reads the static stream as a
+  * In `Timing.SYNC`, a subclocked consumer reads the static stream as a
     gated emitter that produces `prefix`/`period` values on active ticks of
     that consumer's clock and `Absent` on inactive ticks.
-  * In `Semantics.KAHN`, each consumer owns an independent `StreamPort` cursor
+  * In `Timing.ASYNC`, each consumer owns an independent `StreamPort` cursor
     that pulls from the static stream only on its own active ticks.
   * Unlike a dynamic stream produced by a `Node`, sharing one static `Stream`
     across multiple clocks (e.g. both `s + 1` on `.` and `merge(c, s, s)`) is
@@ -273,7 +273,7 @@ class Stream:
     1-periodic constants, which are reset-invariant) are uniformly
     **clock-polymorphic** (`∀ ?a. ?a`): interpreted at each consumer's clock
     and activation scope, advancing from index `0` only on active ticks of that
-    clock (inserting `Absent` on inactive ticks under `Semantics.SYNC`). A
+    clock (inserting `Absent` on inactive ticks under `Timing.SYNC`). A
     non-1-periodic static stream instantiated *inside* an active
     `with reset(r):` or `automaton` `state(...)` scope is emitted by a stateful
     resettable `static_stream` node whose cursor rewinds to index `0` whenever
@@ -716,7 +716,7 @@ class Stream:
     `bytearray`, writable `np.ndarray`, and custom mutable PyTrees implementing
     `__setitem__`), including dynamic `Stream`/thunk keys, slices, and values.
     Semantics are determined by the dataflow schedule (synchronized at cycle
-    boundaries under `Semantics.SYNC`) and are undefined when multiple
+    boundaries under `Timing.SYNC`) and are undefined when multiple
     `__setitem__` nodes race within a single clock cycle.
 
     Args:

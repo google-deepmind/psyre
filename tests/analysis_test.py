@@ -32,7 +32,7 @@ from psyre.automaton import (
 )
 from psyre.builder import build_graph
 from psyre.common import (
-    Semantics,
+    Timing,
     buffer,
     counter,
     fby,
@@ -124,7 +124,7 @@ class AnalysisTest(absltest.TestCase):
 
       return a, b, fsm.out, rec_pre
 
-    graph = build_graph(prog, semantics=Semantics.SYNC)
+    graph = build_graph(prog, timing=Timing.SYNC)
     self.assertIsNone(find_instantaneous_cycle(graph))
     check_causality(graph)
     _assert_valid_topological_order(self, graph)
@@ -140,7 +140,7 @@ class AnalysisTest(absltest.TestCase):
       cyc = ifthenelse(True, lambda: cyc, 0)  # pylint: disable=undefined-variable
       return cyc
 
-    self_graph = build_graph(self_loop, semantics=Semantics.SYNC)
+    self_graph = build_graph(self_loop, timing=Timing.SYNC)
     self_cycle = find_instantaneous_cycle(self_graph)
     self.assertIsNotNone(self_cycle)
     self.assertEqual(self_cycle, self_graph.nodes)
@@ -156,7 +156,7 @@ class AnalysisTest(absltest.TestCase):
       b = a + 1
       return a
 
-    two_graph = build_graph(two_node_cycle, semantics=Semantics.SYNC)
+    two_graph = build_graph(two_node_cycle, timing=Timing.SYNC)
     with self.assertRaisesRegex(
         CausalityError,
         r'ifthenelse#0 -> __add__#1 -> ifthenelse#0',
@@ -176,9 +176,9 @@ class AnalysisTest(absltest.TestCase):
       prog,
       *,
       regex: str | None = None,
-      semantics: Semantics = Semantics.SYNC,
+      timing: Timing = Timing.SYNC,
   ):
-    graph = build_graph(prog, semantics=semantics)
+    graph = build_graph(prog, timing=timing)
     if regex is not None:
       with self.assertRaisesRegex(CausalityError, regex) as err:
         check_causality(graph)
@@ -225,8 +225,8 @@ class AnalysisTest(absltest.TestCase):
           m.out = True
       return m.out
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
-      self._assert_cycle(stateless_match_selector_cycle, semantics=sem)
+    for sem in (Timing.SYNC, Timing.ASYNC):
+      self._assert_cycle(stateless_match_selector_cycle, timing=sem)
 
     def strong_unless_output_cycle():
       with automaton() as fsm:
@@ -277,14 +277,14 @@ class AnalysisTest(absltest.TestCase):
       b = a + 1
       return a
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
+    for sem in (Timing.SYNC, Timing.ASYNC):
       with self.assertRaises(CausalityError):
-        Scheduler.run(cyclic_sync_or_kahn, horizon=3, semantics=sem)
+        Scheduler.run(cyclic_sync_or_kahn, horizon=3, timing=sem)
 
       a_trace = Scheduler.run(
           cyclic_sync_or_kahn,
           horizon=3,
-          semantics=sem,
+          timing=sem,
           causality_analysis=False,
       )
       self.assertTrue(Scheduler.deadlocked)

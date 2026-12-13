@@ -37,7 +37,7 @@ traces = Scheduler.run_graph(fused, horizon=2)
   `ops.lift_with_nout_spec`.
 - Dynamic calls emit a single pure JAX-tagged node; calls with zero dynamic
   inputs (or outside Stage 1) execute eagerly.
-- Under `Semantics.SYNC`, inactive `Absent` ticks short-circuit in
+- Under `Timing.SYNC`, inactive `Absent` ticks short-circuit in
   `psyre.common._comb` before ever tracing or invoking XLA.
 
 ### Convex Same-Clock Island Fusion (`fuse_jit_islands`, `jit_graph`)

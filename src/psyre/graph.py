@@ -39,11 +39,9 @@ from psyre.common import (
     BOOL_PRODUCER_OPS,
     Domain,
     MergeSelector,
-    Semantics,
     TagKey,
     Timing,
     WhenSelector,
-    accepts_semantics,
     is_builtin_primitive_step,
     is_builtin_scalar_step_func,
     is_namedtuple,
@@ -53,8 +51,6 @@ from psyre.common import (
     normalize_when_selector,
     remap_arm_scopes,
     require_timing_and_domain,
-    semantics_of,
-    timing_of,
     when_selector_matches_const,
 )
 from psyre.payload import (
@@ -519,7 +515,6 @@ class Graph:
   timing: Timing | None
   domain: Domain
 
-  @accepts_semantics
   def __init__(
       self, timing: Timing | None = None, *, domain: Domain = Domain.KAHN
   ):
@@ -551,18 +546,6 @@ class Graph:
     self._lowered_timings: set[Timing] = set()
     self._arm_remap_cache: dict[int, ArmScope] = {}
     self._finalized = False
-
-  @property
-  def semantics(self) -> Semantics | None:
-    """Former spelling of `timing` (compatibility)."""
-    return semantics_of(self.timing)
-
-  @semantics.setter
-  def semantics(self, semantics: Semantics | None) -> None:
-    """Sets the timing that `semantics` stands for; the domain is unchanged."""
-    self.timing = (
-        None if semantics is None else timing_of(semantics, 'Graph.semantics')
-    )
 
   @property
   def output(self) -> Any:
@@ -1028,19 +1011,17 @@ class Graph:
     return stream.id in self._base_clock_streams
 
   def mark_lifted_bool_merge(self, stream: Stream) -> None:
-    """Marks a synthetic KAHN-lifted `merge(..., False)` predicate stream."""
+    """Marks a synthetic ASYNC-lifted `merge(..., False)` predicate stream."""
     self._lifted_bool_merge_streams.add(stream.id)
 
   def is_lifted_bool_merge(self, stream: Stream) -> bool:
     """Returns True if `stream` is a synthetic lifted boolean `merge`."""
     return stream.id in self._lifted_bool_merge_streams
 
-  @accepts_semantics
   def mark_resets_lowered(self, timing: Timing) -> None:
     """Records that `lower_resets()` already aligned this Graph for timing."""
     self._lowered_timings.add(timing)
 
-  @accepts_semantics
   def is_resets_lowered_for(self, timing: Timing) -> bool:
     """Returns True if this Graph has already passed `lower_resets()`."""
     return timing in self._lowered_timings

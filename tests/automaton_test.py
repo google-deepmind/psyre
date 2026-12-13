@@ -31,7 +31,7 @@ from psyre.clock import check_clocks
 from psyre.common import (
     Absent,
     Bottom,
-    Semantics,
+    Timing,
     counter,
     fby,
     ifthenelse,
@@ -79,9 +79,9 @@ class AutomatonTest(absltest.TestCase):
       toggle = Stream([False, True, False, True, False, False])
       return up_down(toggle, Stream(False)), up_down(toggle, Stream(True))
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
-      with self.subTest(semantics=sem):
-        cont_out, rst_out = Scheduler.run(inner, horizon=6, semantics=sem)
+    for sem in (Timing.SYNC, Timing.ASYNC):
+      with self.subTest(timing=sem):
+        cont_out, rst_out = Scheduler.run(inner, horizon=6, timing=sem)
         self.assertFalse(Scheduler.deadlocked)
         self.assertEqual(cont_out, [0, 1, 100, 101, 2, 3])
         self.assertEqual(rst_out, [0, 1, 100, 101, 0, 1])
@@ -115,9 +115,9 @@ class AutomatonTest(absltest.TestCase):
         return fsm.y
 
       with self.assertRaisesRegex(TypeError, regex):
-        Scheduler.run(bad_until, horizon=2, semantics=Semantics.SYNC)
+        Scheduler.run(bad_until, horizon=2, timing=Timing.SYNC)
       with self.assertRaisesRegex(TypeError, regex):
-        Scheduler.run(bad_unless, horizon=2, semantics=Semantics.SYNC)
+        Scheduler.run(bad_unless, horizon=2, timing=Timing.SYNC)
 
   def test_automaton_unless_and_until_transitions(self):
     def controller(done: Stream, abort: Stream, wake: Stream) -> Stream:
@@ -148,9 +148,9 @@ class AutomatonTest(absltest.TestCase):
       wake = Stream([False, False, False, True, False, False])
       return controller(done, abort, wake), strong_history(done, wake)
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
-      with self.subTest(semantics=sem):
-        resetting, history = Scheduler.run(inner, horizon=6, semantics=sem)
+    for sem in (Timing.SYNC, Timing.ASYNC):
+      with self.subTest(timing=sem):
+        resetting, history = Scheduler.run(inner, horizon=6, timing=sem)
         self.assertFalse(Scheduler.deadlocked)
         self.assertEqual(resetting, [1, 2, 100, 1, 100, 101])
         self.assertEqual(history, [1, 2, 100, 3, 4, 5])
@@ -193,10 +193,10 @@ class AutomatonTest(absltest.TestCase):
           start_mode(flip, init_mode=_Mode.FAST),
       )
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
-      with self.subTest(semantics=sem):
+    for sem in (Timing.SYNC, Timing.ASYNC):
+      with self.subTest(timing=sem):
         s_rst, w_rst, slow_def, fast_exp = Scheduler.run(
-            inner, horizon=4, semantics=sem
+            inner, horizon=4, timing=sem
         )
         self.assertFalse(Scheduler.deadlocked)
         self.assertEqual(s_rst, [0, 1, 0, 1])
@@ -237,10 +237,10 @@ class AutomatonTest(absltest.TestCase):
       lo_until = Stream([True, False, False, False, False, False])
       return prio_auto(hi_unless, lo_unless, hi_until, lo_until)
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
-      with self.subTest(semantics=sem):
+    for sem in (Timing.SYNC, Timing.ASYNC):
+      with self.subTest(timing=sem):
         self.assertEqual(
-            Scheduler.run(inner, horizon=6, semantics=sem),
+            Scheduler.run(inner, horizon=6, timing=sem),
             [0, 1, 2, 0, -1, 0],
         )
         self.assertFalse(Scheduler.deadlocked)
@@ -265,14 +265,14 @@ class AutomatonTest(absltest.TestCase):
 
       return prog
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
+    for sem in (Timing.SYNC, Timing.ASYNC):
       for dynamic, expected in (
           (True, [12, 14, 13, 12, 11]),
           (False, [12, 14, 13, 12, 14]),
       ):
-        with self.subTest(semantics=sem, dynamic=dynamic):
+        with self.subTest(timing=sem, dynamic=dynamic):
           self.assertEqual(
-              Scheduler.run(make_prog(dynamic), horizon=5, semantics=sem),
+              Scheduler.run(make_prog(dynamic), horizon=5, timing=sem),
               expected,
           )
           self.assertFalse(Scheduler.deadlocked)
@@ -314,9 +314,9 @@ class AutomatonTest(absltest.TestCase):
           'last_zero_reset': last_zero_r,
       }
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
-      with self.subTest(semantics=sem):
-        res = Scheduler.run(inner, horizon=5, semantics=sem)
+    for sem in (Timing.SYNC, Timing.ASYNC):
+      with self.subTest(timing=sem):
+        res = Scheduler.run(inner, horizon=5, timing=sem)
         self.assertFalse(Scheduler.deadlocked)
         self.assertEqual(res['pre_continue'], [None, 10, -1, -1, 20])
         self.assertEqual(res['fby_continue'], [0, 10, -1, -1, 20])
@@ -369,10 +369,10 @@ class AutomatonTest(absltest.TestCase):
 
       return inline_fsm.v, scoped_fsm.v, inline_o.o, preamble_o.o
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
-      with self.subTest(semantics=sem):
+    for sem in (Timing.SYNC, Timing.ASYNC):
+      with self.subTest(timing=sem):
         inline_acc, scoped_acc, bounded_adj, preamble_adj = Scheduler.run(
-            inner, horizon=6, semantics=sem
+            inner, horizon=6, timing=sem
         )
         self.assertFalse(Scheduler.deadlocked)
         self.assertEqual(inline_acc[:5], [12, 14, 13, 12, 11])
@@ -420,10 +420,10 @@ class AutomatonTest(absltest.TestCase):
           ext_rst,
       )
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
-      with self.subTest(semantics=sem):
+    for sem in (Timing.SYNC, Timing.ASYNC):
+      with self.subTest(timing=sem):
         deep_hist, hier_rst, ext_rst = Scheduler.run(
-            inner, horizon=6, semantics=sem
+            inner, horizon=6, timing=sem
         )
         self.assertFalse(Scheduler.deadlocked)
         self.assertEqual(deep_hist, [12, 11, -1, 10, 9, 11])
@@ -492,10 +492,10 @@ class AutomatonTest(absltest.TestCase):
           inline_hier(outer_toggle, sub_toggle),
       )
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
-      with self.subTest(semantics=sem):
+    for sem in (Timing.SYNC, Timing.ASYNC):
+      with self.subTest(timing=sem):
         deep_hist, hier_rst, ext_rst, inl_hier = Scheduler.run(
-            inner, horizon=7, semantics=sem
+            inner, horizon=7, timing=sem
         )
         self.assertFalse(Scheduler.deadlocked)
         self.assertEqual(deep_hist, [0, 10, 11, -1, 12, 13, 1])
@@ -508,10 +508,10 @@ class AutomatonTest(absltest.TestCase):
       main_fn,
       expected_exc_type: type[Exception],
       expected_regex: str,
-      semantics: Semantics = Semantics.SYNC,
+      timing: Timing = Timing.SYNC,
   ):
     test_utils.assert_psyre_error(
-        self, main_fn, expected_exc_type, expected_regex, semantics=semantics
+        self, main_fn, expected_exc_type, expected_regex, timing=timing
     )
 
   def test_automaton_validation_and_context_errors(self):
@@ -626,8 +626,8 @@ class AutomatonTest(absltest.TestCase):
           fsm.v = prev - 1
       return fsm.v
 
-    inline_auto_g = build_graph(inline_auto, semantics=Semantics.SYNC)
-    scoped_auto_g = build_graph(scoped_auto, semantics=Semantics.SYNC)
+    inline_auto_g = build_graph(inline_auto, timing=Timing.SYNC)
+    scoped_auto_g = build_graph(scoped_auto, timing=Timing.SYNC)
     self.assertEqual(
         sum(1 for n in inline_auto_g.nodes if n.op == 'when'),
         sum(1 for n in scoped_auto_g.nodes if n.op == 'when'),
@@ -650,10 +650,10 @@ class AutomatonTest(absltest.TestCase):
           fsm.out = -1
       return fsm.out
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
-      with self.subTest(semantics=sem):
+    for sem in (Timing.SYNC, Timing.ASYNC):
+      with self.subTest(timing=sem):
         self.assertEqual(
-            Scheduler.run(nested_arm_last, horizon=4, semantics=sem),
+            Scheduler.run(nested_arm_last, horizon=4, timing=sem),
             [1, 9, 21, -1],
         )
         self.assertFalse(Scheduler.deadlocked)
@@ -767,9 +767,9 @@ class AutomatonTest(absltest.TestCase):
           a1.out = sub_fsm.y
       return a1.out
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
-      with self.subTest(semantics=sem):
-        g = build_graph(default_and_named, semantics=sem)
+    for sem in (Timing.SYNC, Timing.ASYNC):
+      with self.subTest(timing=sem):
+        g = build_graph(default_and_named, timing=sem)
         node_names = {n.name for n in g.nodes}
         # Default fsm_0 prefix on the first unnamed automaton:
         self.assertIn('fsm_0/state_s', node_names)
@@ -791,7 +791,7 @@ class AutomatonTest(absltest.TestCase):
         self.assertFalse(Scheduler.deadlocked)
 
     g_unopt = build_graph(
-        default_and_named, semantics=Semantics.SYNC, optimize=False
+        default_and_named, timing=Timing.SYNC, optimize=False
     )
     unopt_names = {n.name for n in g_unopt.nodes}
     self.assertIn('ctrl/state', unopt_names)
@@ -822,9 +822,9 @@ class AutomatonTest(absltest.TestCase):
           fsm.active = False
       return fsm.active
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
-      with self.subTest(cruise_control_semantics=sem):
-        g_cc = build_graph(cruise_control_prog, semantics=sem)
+    for sem in (Timing.SYNC, Timing.ASYNC):
+      with self.subTest(cruise_control_timing=sem):
+        g_cc = build_graph(cruise_control_prog, timing=sem)
         cc_ops = [n.op for n in g_cc.nodes]
         self.assertLen(g_cc.nodes, 8)
         self.assertEqual(cc_ops.count('switch'), 1)
@@ -851,10 +851,10 @@ class AutomatonTest(absltest.TestCase):
           fsm.o = False
       return fsm.o
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
-      with self.subTest(abro_semantics=sem):
-        g_abro_raw = build_graph(abro_prog, semantics=sem, optimize=False)
-        g_abro = build_graph(abro_prog, semantics=sem)
+    for sem in (Timing.SYNC, Timing.ASYNC):
+      with self.subTest(abro_timing=sem):
+        g_abro_raw = build_graph(abro_prog, timing=sem, optimize=False)
+        g_abro = build_graph(abro_prog, timing=sem)
         # Uniform static clock polymorphism avoids `when` wrappers on `a`, `b`;
         # static folding collapses `abro/state_r` -> `r`, shared-guard
         # factoring collapses `abro/state_s` to one `ifthenelse`, and CSE
@@ -918,7 +918,7 @@ class AutomatonTest(absltest.TestCase):
       return fsm.v
 
     self.assertEqual(
-        Scheduler.run(deferred_const_last, horizon=6, semantics=Semantics.SYNC),
+        Scheduler.run(deferred_const_last, horizon=6, timing=Timing.SYNC),
         [10, 10, 20, 20, 10, 20],
     )
 
@@ -958,13 +958,13 @@ class AutomatonTest(absltest.TestCase):
         (deferred_until_cond, 7, [10, 11, 0, 10, 11, 0, 10]),
         (deferred_unless_under_outer_reset, 6, [1, 1, 1, 1, 2, 2]),
     )
-    for sem in (Semantics.SYNC, Semantics.KAHN):
+    for sem in (Timing.SYNC, Timing.ASYNC):
       for opt in (False, True):
         for prog, horizon, expected in cases:
-          with self.subTest(prog=prog.__name__, semantics=sem, optimize=opt):
+          with self.subTest(prog=prog.__name__, timing=sem, optimize=opt):
             self.assertEqual(
                 Scheduler.run(
-                    prog, horizon=horizon, semantics=sem, optimize=opt
+                    prog, horizon=horizon, timing=sem, optimize=opt
                 ),
                 expected,
             )
@@ -1192,13 +1192,13 @@ class AutomatonTest(absltest.TestCase):
             [10, 99, 99, 99],
         ),
     )
-    for sem in (Semantics.SYNC, Semantics.KAHN):
+    for sem in (Timing.SYNC, Timing.ASYNC):
       for opt in (False, True):
         for label, prog, horizon, expected in run_cases:
-          with self.subTest(case=label, semantics=sem, optimize=opt):
+          with self.subTest(case=label, timing=sem, optimize=opt):
             self.assertEqual(
                 Scheduler.run(
-                    prog, horizon=horizon, semantics=sem, optimize=opt
+                    prog, horizon=horizon, timing=sem, optimize=opt
                 ),
                 expected,
             )
@@ -1217,12 +1217,12 @@ class AutomatonTest(absltest.TestCase):
           a.o = 'TRUE'
       return a.o
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
+    for sem in (Timing.SYNC, Timing.ASYNC):
       for opt in (False, True):
-        with self.subTest(semantics=sem, optimize=opt):
+        with self.subTest(timing=sem, optimize=opt):
           self.assertEqual(
               Scheduler.run(
-                  bool_and_int_states, horizon=6, semantics=sem, optimize=opt
+                  bool_and_int_states, horizon=6, timing=sem, optimize=opt
               ),
               ['ZERO', 'FALSE', 'ONE', 'TRUE', 'ZERO', 'ZERO'],
           )
@@ -1237,11 +1237,11 @@ class AutomatonTest(absltest.TestCase):
           a.y = counter(10)
       return a.y
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
+    for sem in (Timing.SYNC, Timing.ASYNC):
       for opt in (False, True):
-        with self.subTest(semantics=sem, optimize=opt):
+        with self.subTest(timing=sem, optimize=opt):
           self.assertEqual(
-              Scheduler.run(prog, horizon=4, semantics=sem, optimize=opt),
+              Scheduler.run(prog, horizon=4, timing=sem, optimize=opt),
               [10, 11, 12, 10],
           )
 
@@ -1306,11 +1306,11 @@ class AutomatonTest(absltest.TestCase):
     g_auto = build_graph(mixed_stateful_automaton(False))
     g_manual = build_graph(mixed_stateful_automaton(True))
     self.assertEqual(len(g_auto.nodes), len(g_manual.nodes))
-    for sem in (Semantics.SYNC, Semantics.KAHN):
-      with self.subTest(semantics=sem):
+    for sem in (Timing.SYNC, Timing.ASYNC):
+      with self.subTest(timing=sem):
         self.assertEqual(
             Scheduler.run(
-                mixed_stateful_automaton(False), horizon=6, semantics=sem
+                mixed_stateful_automaton(False), horizon=6, timing=sem
             ),
             [0, 1, 2, 0, 1, 2],
         )
@@ -1373,10 +1373,10 @@ class AutomatonTest(absltest.TestCase):
     self.assertEqual(
         [n.op for n in g_dc.nodes].count('ifthenelse'), 4
     )
-    for sem in (Semantics.SYNC, Semantics.KAHN):
-      with self.subTest(prioritized_semantics=sem):
+    for sem in (Timing.SYNC, Timing.ASYNC):
+      with self.subTest(prioritized_timing=sem):
         self.assertEqual(
-            Scheduler.run(prioritized_dont_care, horizon=5, semantics=sem),
+            Scheduler.run(prioritized_dont_care, horizon=5, timing=sem),
             [0, 1, 2, 0, 1],
         )
 
@@ -1407,17 +1407,17 @@ class AutomatonTest(absltest.TestCase):
           until([False, True], 'A', reset=True)
       return fsm.out
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
-      with self.subTest(raw_list_semantics=sem):
+    for sem in (Timing.SYNC, Timing.ASYNC):
+      with self.subTest(raw_list_timing=sem):
         self.assertEqual(
             Scheduler.run(
-                raw_list_output_resets_on_reentry, horizon=6, semantics=sem
+                raw_list_output_resets_on_reentry, horizon=6, timing=sem
             ),
             [0, 10, 20, 0, 10, 20],
         )
         self.assertEqual(
             Scheduler.run(
-                raw_list_timer_resets_on_reentry, horizon=6, semantics=sem
+                raw_list_timer_resets_on_reentry, horizon=6, timing=sem
             ),
             [0, 1, 1, 0, 1, 1],
         )
@@ -1455,9 +1455,9 @@ class AutomatonTest(absltest.TestCase):
           fsm.y = counter(start=100)
       return fsm.y
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
+    for sem in (Timing.SYNC, Timing.ASYNC):
       with self.subTest(acyclic_sem=sem):
-        g = build_graph(acyclic_chain, semantics=sem)
+        g = build_graph(acyclic_chain, timing=sem)
         names = {n.name for n in g.nodes}
         self.assertNotIn('acyc/pnr', names)
         self.assertNotIn('acyc/state_nr', names)
@@ -1483,9 +1483,9 @@ class AutomatonTest(absltest.TestCase):
           until(c_b == 11, 'A', reset=False)
       return fsm.y
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
+    for sem in (Timing.SYNC, Timing.ASYNC):
       with self.subTest(selective_sem=sem):
-        g_sel = build_graph(selective_reset, semantics=sem)
+        g_sel = build_graph(selective_reset, timing=sem)
         ca_node = next(n for n in g_sel.nodes if n.name.endswith('/c_a'))
         cb_node = next(n for n in g_sel.nodes if n.name.endswith('/c_b'))
         # `c_a` has only constant-False resets (no dynamic `r`), while `c_b`
@@ -1520,10 +1520,10 @@ class AutomatonTest(absltest.TestCase):
           until(True, tgt, reset=True)
       return fsm.y
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
+    for sem in (Timing.SYNC, Timing.ASYNC):
       with self.subTest(dyn_target_sem=sem):
         self.assertEqual(
-            Scheduler.run(dynamic_target_reentry, horizon=4, semantics=sem),
+            Scheduler.run(dynamic_target_reentry, horizon=4, timing=sem),
             [1, 10, 1, 10],
         )
 
@@ -1542,9 +1542,9 @@ class AutomatonTest(absltest.TestCase):
           fsm.y = 0
       return fsm.y
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
+    for sem in (Timing.SYNC, Timing.ASYNC):
       with self.subTest(strong_entry_uncond_sem=sem):
-        g_su = build_graph(strong_entry_into_uncond_unless, semantics=sem)
+        g_su = build_graph(strong_entry_into_uncond_unless, timing=sem)
         self.assertEqual(
             Scheduler.run_graph(g_su, horizon=4, clocks=check_clocks(g_su)),
             [10, 99, 10, 11],
@@ -1562,10 +1562,10 @@ class AutomatonTest(absltest.TestCase):
           until(stop, 'IDLE')
       return fsm.state
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
+    for sem in (Timing.SYNC, Timing.ASYNC):
       with self.subTest(zero_out_sem=sem):
         self.assertEqual(
-            Scheduler.run(zero_output_fsm, horizon=5, semantics=sem),
+            Scheduler.run(zero_output_fsm, horizon=5, timing=sem),
             ['IDLE', 'RUN', 'RUN', 'RUN', 'IDLE'],
         )
 
@@ -1587,10 +1587,10 @@ class AutomatonTest(absltest.TestCase):
       mapping_keys[:] = list(fsm.keys())
       return fsm.state, prev_st, fsm.out
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
+    for sem in (Timing.SYNC, Timing.ASYNC):
       with self.subTest(defaults_sem=sem):
         self.assertEqual(
-            Scheduler.run(defaults_and_state, horizon=5, semantics=sem),
+            Scheduler.run(defaults_and_state, horizon=5, timing=sem),
             (
                 ['OFF', 'ON', 'ON', 'ON', 'OFF'],
                 ['INIT', 'OFF', 'ON', 'ON', 'ON'],
@@ -1612,10 +1612,10 @@ class AutomatonTest(absltest.TestCase):
           until(flip, 'A', reset=True)
       return fsm.y
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
+    for sem in (Timing.SYNC, Timing.ASYNC):
       with self.subTest(list_default_sem=sem):
         self.assertEqual(
-            Scheduler.run(list_default_reset, horizon=6, semantics=sem),
+            Scheduler.run(list_default_reset, horizon=6, timing=sem),
             [10, 20, 0, 10, 20, 0],
         )
 

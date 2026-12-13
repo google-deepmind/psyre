@@ -25,7 +25,7 @@ traces = Scheduler.run(alternating_counter, horizon=6)
 print_chronogram('Alternating counter', traces)
 ```
 
-Output (`Semantics.SYNC`, default):
+Output (`Timing.SYNC`, default):
 
 ```text
 === Alternating counter ===
@@ -42,18 +42,15 @@ in [docs/README.md](docs/README.md).
 
 ## Key Features
 
-- **Unified Synchronous & Kahn Semantics**: Express stream equations once using
-  standard Python operators, reactive delay and clock-sampling combinators
-  (including multi-valued clock predicates, same-clock multiplexing, and
-  asynchronous buffering), sequential reductions, and custom stateless or
-  stateful primitives, then execute them along two independent axes: the
-  timing, `Timing.SYNC` (Lustre-style streams carrying `Absent` on inactive
-  ticks) or `Timing.ASYNC` (Kahn Process Network streams of present values
-  only), and the domain, `Domain.KAHN` (the values of a stream are computed in
-  index order; the default) or `Domain.SCOTT` (each value is computed on its
-  own, in any order). The former `semantics=Semantics.SYNC` and
-  `semantics=Semantics.KAHN` are still accepted and stand for `Timing.SYNC` and
-  `Timing.ASYNC` in `Domain.KAHN`.
+- **Unified Synchronous & Asynchronous Semantics**: Express stream equations
+  once using standard Python operators, reactive delay and clock-sampling
+  combinators (including multi-valued clock predicates, same-clock multiplexing,
+  and asynchronous buffering), sequential reductions, and custom stateless or
+  stateful primitives, then execute them along two independent axes: the timing,
+  `Timing.SYNC` (Lustre-style streams carrying `Absent` on inactive ticks) or
+  `Timing.ASYNC` (Kahn Process Network streams of present values only), and the
+  domain, `Domain.KAHN` (the values of a stream are computed in index order; the
+  default) or `Domain.SCOTT` (each value is computed on its own, in any order).
 - **Recurrences Backward in Time**: Under `Timing.SYNC` with `Domain.SCOTT`, a
   second execution engine computes each value once, in any order, so a stream
   may be defined through `post` of itself: the recursive `backfill` of
@@ -92,7 +89,7 @@ in [docs/README.md](docs/README.md).
   optional `psyre.numpy` / `psyre.jax` packages—start at
   [docs/README.md](docs/README.md).
 - **Core package**: Stream representation, Stage-1 graph construction and pure
-  dataflow IR, synchronous and Kahn primitives, pattern matching and
+  dataflow IR, synchronous and asynchronous primitives, pattern matching and
   hierarchical automata lowering, static causality and clock analyses,
   whole-program graph optimization, Stage-2 runtime scheduler and Scott-domain
   engine, post-run trace inspection, and interactive SVG visualization.
@@ -108,7 +105,7 @@ in [docs/README.md](docs/README.md).
     top-2 experts—the fixed-gate Fig. 12 demo and a trainable chained
     configuration whose 3 experts each run a single self-referential `fby` RNN
     and ReLU perceptron with strictly causal (`post`-free) forward-mode RTRL
-    gradients, delayed parameter updates, `SYNC`/`KAHN` parity, and hierarchical
+    gradients, delayed parameter updates, `SYNC`/`ASYNC` parity, and hierarchical
     `INFERENCE`/`TRAINING` mode automata where inactive experts stay absent and
     frozen.
   - *Backpropagation Through Time with `post`*: A 1-layer RNN trained by

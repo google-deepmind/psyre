@@ -64,7 +64,6 @@ from psyre.common import (
     Domain,
     LazyThunk,
     Timing,
-    accepts_semantics,
     active_builder,
     active_scheduler,
     force_thunk,
@@ -746,7 +745,6 @@ class Equations(type):
 
 
 @contextlib.contextmanager
-@accepts_semantics
 def psyre_equations(
     *,
     timing: Timing | None = None,
