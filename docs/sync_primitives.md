@@ -8,7 +8,7 @@ lookahead stream combinators.
 
 `psyre.sync_primitives` implements all 21 core reactive primitives under
 `Semantics.SYNC` and registers itself into `psyre.common.primitives_registry`
-at import time via `register_primitives(Semantics.SYNC, sys.modules[__name__])`.
+at import time via `register_primitives(Timing.SYNC, sys.modules[__name__])`.
 User code normally invokes primitives through top-level `psyre` (which
 dispatches dynamically to the active `GraphBuilder`'s semantics); importing
 `psyre.sync_primitives` directly is mainly needed by runtime internals or custom

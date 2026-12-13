@@ -7,7 +7,7 @@ operating on dense, `Absent`-free token streams.
 
 `psyre.kahn_primitives` provides the `Semantics.KAHN` implementations of Psyre's
 21 reactive primitives and registers itself at import time via
-`register_primitives(Semantics.KAHN, sys.modules[__name__])`.
+`register_primitives(Timing.ASYNC, sys.modules[__name__])`.
 
 Under `Semantics.KAHN`, streams carry only present tokens—rate-changing
 primitives (`when`, `whennot`, `merge`, `buffer`) alter the number of emitted

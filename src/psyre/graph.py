@@ -37,10 +37,13 @@ from psyre.common import (
     ArmScope,
     BOOL_BINARY_OPS,
     BOOL_PRODUCER_OPS,
+    Domain,
     MergeSelector,
     Semantics,
     TagKey,
+    Timing,
     WhenSelector,
+    accepts_semantics,
     is_builtin_primitive_step,
     is_builtin_scalar_step_func,
     is_namedtuple,
@@ -49,6 +52,9 @@ from psyre.common import (
     is_tautological_selector,
     normalize_when_selector,
     remap_arm_scopes,
+    require_timing_and_domain,
+    semantics_of,
+    timing_of,
     when_selector_matches_const,
 )
 from psyre.payload import (
@@ -498,11 +504,27 @@ class Node:
 class Graph:
   """Whole-program Psyre graph of primitive nodes and connecting streams."""
 
-  semantics: Semantics | None
+  timing: Timing | None
+  domain: Domain
 
-  def __init__(self, semantics: Semantics | None = None):
-    """Initializes an empty Psyre Graph."""
-    self.semantics = semantics
+  @accepts_semantics
+  def __init__(
+      self, timing: Timing | None = None, *, domain: Domain = Domain.KAHN
+  ):
+    """Initializes an empty Psyre Graph.
+
+    Args:
+      timing: Whether streams carry `Absent`; `None` leaves it unspecified,
+        which runs as `Timing.SYNC`.
+      domain: In which order stream values are computed.
+
+    Raises:
+      TypeError: If `timing` is neither a `Timing` nor `None`, or `domain` is
+        not a `Domain`.
+    """
+    require_timing_and_domain('Graph', timing, domain, timing_may_be_none=True)
+    self.timing = timing
+    self.domain = domain
     self._output: Any = None
     self._nodes: list[Node] = []
     self._node_scopes: list[NodeScope] = []
@@ -514,9 +536,21 @@ class Graph:
     self._stream_aliases: dict[int, Stream] = {}
     self._base_clock_streams: set[int] = set()
     self._lifted_bool_merge_streams: set[int] = set()
-    self._lowered_semantics: set[Semantics] = set()
+    self._lowered_timings: set[Timing] = set()
     self._arm_remap_cache: dict[int, ArmScope] = {}
     self._finalized = False
+
+  @property
+  def semantics(self) -> Semantics | None:
+    """Former spelling of `timing` (compatibility)."""
+    return semantics_of(self.timing)
+
+  @semantics.setter
+  def semantics(self, semantics: Semantics | None) -> None:
+    """Sets the timing that `semantics` stands for; the domain is unchanged."""
+    self.timing = (
+        None if semantics is None else timing_of(semantics, 'Graph.semantics')
+    )
 
   @property
   def output(self) -> Any:
@@ -975,7 +1009,7 @@ class Graph:
   def pin_base_clock(self, stream: Stream) -> None:
     """Marks a synthetic static stream (e.g., `base_false`) as base-clocked."""
     self._base_clock_streams.add(stream.id)
-    self._lowered_semantics.clear()
+    self._lowered_timings.clear()
 
   def is_base_clock_pinned(self, stream: Stream) -> bool:
     """Returns True if `stream` is pinned to the base clock `.`."""
@@ -989,13 +1023,15 @@ class Graph:
     """Returns True if `stream` is a synthetic lifted boolean `merge`."""
     return stream.id in self._lifted_bool_merge_streams
 
-  def mark_resets_lowered(self, semantics: Semantics) -> None:
-    """Records that `lower_resets()` already aligned this Graph for semantics."""
-    self._lowered_semantics.add(semantics)
+  @accepts_semantics
+  def mark_resets_lowered(self, timing: Timing) -> None:
+    """Records that `lower_resets()` already aligned this Graph for timing."""
+    self._lowered_timings.add(timing)
 
-  def is_resets_lowered_for(self, semantics: Semantics) -> bool:
+  @accepts_semantics
+  def is_resets_lowered_for(self, timing: Timing) -> bool:
     """Returns True if this Graph has already passed `lower_resets()`."""
-    return semantics in self._lowered_semantics
+    return timing in self._lowered_timings
 
   def is_polymorphic_static(self, stream: Stream) -> bool:
     """Returns True for unpinned producer-less static streams (`∀ ?a. ?a`)."""
@@ -1283,10 +1319,18 @@ class Graph:
       raise RuntimeError('Cannot finalize a Graph with unresolved nodes.')
     self._finalized = True
 
+  def empty_like(self) -> 'Graph':
+    """Returns an empty Graph with the same `timing` and `domain` as this one.
+
+    Every copy of a Graph starts from here, so that no copy falls back to the
+    default timing or domain.
+    """
+    return Graph(timing=self.timing, domain=self.domain)
+
   def clone_unfinalized(self) -> 'Graph':
     """Returns an unfinalized shallow copy sharing existing `Stream`s."""
     self.require_finalized()
-    cloned = Graph(semantics=self.semantics)
+    cloned = self.empty_like()
     for stream in self._streams.values():
       cloned.add_stream(stream)
     for sid, aliases in self._extra_names.items():
@@ -1339,7 +1383,7 @@ class Graph:
       registered in `new_graph`.
     """
     self.require_finalized()
-    new_graph = Graph(semantics=self.semantics)
+    new_graph = self.empty_like()
     stream_map: dict[int, Stream] = {}
     for stream in self._streams.values():
       if stream.id in exclude_ids or stream.id in self._stream_aliases:
@@ -1603,7 +1647,7 @@ class Graph:
     )
     self._nodes.append(node)
     self._producer[output.id] = node
-    self._lowered_semantics.clear()
+    self._lowered_timings.clear()
     return node
 
   def rewire_node(
@@ -1629,7 +1673,7 @@ class Graph:
       self.add_stream(stream)
     for stream in node.input_streams():
       self._consumers[stream.id].append(node)
-    self._lowered_semantics.clear()
+    self._lowered_timings.clear()
 
   def resolve_stream(self, stream: Stream) -> Stream:
     """Follows replacement aliases with path compression and returns target."""
@@ -1700,7 +1744,7 @@ class Graph:
       if self.is_explicit_stream_name(old_stream, s_name):
         self.add_stream_name(new_s, s_name)
     self._stream_aliases[old_stream.id] = new_s
-    self._lowered_semantics.clear()
+    self._lowered_timings.clear()
 
   def _is_builtin_scalar_arg(
       self,
@@ -1906,7 +1950,7 @@ class Graph:
       node.id = new_id
     self._nodes = retained
     self.prune_node_scopes()
-    self._lowered_semantics.clear()
+    self._lowered_timings.clear()
     return removed_count
 
   def prune_node_scopes(self) -> None:

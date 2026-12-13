@@ -37,7 +37,7 @@ Inside a `with psyre_equations()` block, any direct base-less `class`
 statement without an explicit `metaclass=` automatically uses `Equations` via
 a frame-scoped `builtins.__build_class__` hook. `psyre_equations()` works both
 standalone (creating, finalizing, and optionally optimizing a `Graph`,
-defaulting to `Semantics.SYNC`) and nested inside an active Stage-1
+defaulting to `Timing.SYNC`) and nested inside an active Stage-1
 `GraphBuilder` (such as inside `Scheduler.run`, `build_graph`, or a
 `@psyre_node` function).
 """
@@ -61,8 +61,10 @@ from psyre.builder import GraphBuilder
 from psyre.common import (
     BlockHandle,
     CapturedEnv,
+    Domain,
     LazyThunk,
-    Semantics,
+    Timing,
+    accepts_semantics,
     active_builder,
     active_scheduler,
     force_thunk,
@@ -744,9 +746,11 @@ class Equations(type):
 
 
 @contextlib.contextmanager
+@accepts_semantics
 def psyre_equations(
     *,
-    semantics: Semantics | None = None,
+    timing: Timing | None = None,
+    domain: Domain | None = None,
     optimize: bool | None = None,
     extra_roots: Iterable[Any] | None = None,
     name: str = '',
@@ -756,15 +760,17 @@ def psyre_equations(
   Inside `with psyre_equations() as eq:`, any direct base-less `class`
   statement without an explicit `metaclass=` automatically receives
   `metaclass=Equations`. When entered outside an active `GraphBuilder`, builds,
-  finalizes, and optionally optimizes a `Graph` (defaulting to `Semantics.SYNC`)
-  and exposes it on `eq.graph`. When nested inside an active `GraphBuilder`,
-  reuses it and exposes `__output__` on `eq.output`.
+  finalizes, and optionally optimizes a `Graph` (defaulting to `Timing.SYNC`
+  and `Domain.KAHN`) and exposes it on `eq.graph`. When nested inside an active
+  `GraphBuilder`, reuses it and exposes `__output__` on `eq.output`.
 
   Args:
-    semantics: Execution semantics (`Semantics.SYNC` or `Semantics.KAHN`) for a
-      standalone `Graph` (defaults to `Semantics.SYNC`). When nested inside an
-      active `GraphBuilder`, passing a mismatched `semantics` raises
-      `ValueError`.
+    timing: Timing (`Timing.SYNC` or `Timing.ASYNC`) of a standalone `Graph`
+      (defaults to `Timing.SYNC`). When nested inside an active
+      `GraphBuilder`, passing a mismatched `timing` raises `ValueError`.
+    domain: Domain of a standalone `Graph` (defaults to `Domain.KAHN`). When
+      nested inside an active `GraphBuilder`, passing a mismatched `domain`
+      raises `ValueError`.
     optimize: When standalone, whether to run `optimize_graph` (defaults to
       `True`). Cannot be specified when nested inside an active `GraphBuilder`.
     extra_roots: Optional extra roots retained by `optimize_graph` when
@@ -776,20 +782,27 @@ def psyre_equations(
     A `PsyreEquations` session handle exposing `output`, `graph`, and `last`.
 
   Raises:
-    TypeError: If `name` is not a `str`, `semantics` is not a `Semantics`, or
-      `optimize` is not a `bool`.
+    TypeError: If `name` is not a `str`, `timing` is not a `Timing`, `domain`
+      is not a `Domain`, or `optimize` is not a `bool`.
     ValueError: If nested inside an active `GraphBuilder` with conflicting
-      `semantics`, or with explicit `optimize`/`extra_roots`.
+      `timing` or `domain`, or with explicit `optimize`/`extra_roots`.
     RuntimeError: If entered while a Stage-2 `Scheduler` run is active.
+    NotImplementedError: If standalone and `domain` is not implemented under
+      `timing`.
   """
   if not isinstance(name, str):
     raise TypeError(
         f'psyre_equations(name=...) must be a str, got {type(name).__name__}.'
     )
-  if semantics is not None and not isinstance(semantics, Semantics):
+  if timing is not None and not isinstance(timing, Timing):
     raise TypeError(
-        'psyre_equations(semantics=...) must be a Semantics value, got '
-        f'{type(semantics).__name__}.'
+        'psyre_equations(timing=...) must be a Timing value, got '
+        f'{type(timing).__name__}.'
+    )
+  if domain is not None and not isinstance(domain, Domain):
+    raise TypeError(
+        'psyre_equations(domain=...) must be a Domain value, got '
+        f'{type(domain).__name__}.'
     )
   if optimize is not None and not isinstance(optimize, bool):
     raise TypeError(
@@ -813,10 +826,15 @@ def psyre_equations(
           'allowed.'
       )
   if not owns_builder:
-    if semantics is not None and semantics != existing.semantics:
+    if timing is not None and timing is not existing.timing:
       raise ValueError(
-          f'Nested psyre_equations(semantics={semantics}) conflicts with '
-          f'active GraphBuilder semantics ({existing.semantics}).'
+          f'Nested psyre_equations(timing={timing}) conflicts with '
+          f'active GraphBuilder timing ({existing.timing}).'
+      )
+    if domain is not None and domain is not existing.domain:
+      raise ValueError(
+          f'Nested psyre_equations(domain={domain}) conflicts with '
+          f'active GraphBuilder domain ({existing.domain}).'
       )
     if optimize is not None:
       raise ValueError(
@@ -828,9 +846,14 @@ def psyre_equations(
           'extra_roots cannot be set on a nested psyre_equations() block; '
           'pass extra_roots to the enclosing GraphBuilder/optimize call.'
       )
-  eff_semantics = Semantics.SYNC if semantics is None else semantics
+  eff_timing = Timing.SYNC if timing is None else timing
+  eff_domain = Domain.KAHN if domain is None else domain
   eff_optimize = True if optimize is None else optimize
-  builder = GraphBuilder(semantics=eff_semantics) if owns_builder else existing
+  builder = (
+      GraphBuilder(timing=eff_timing, domain=eff_domain)
+      if owns_builder
+      else existing
+  )
   session = PsyreEquations(
       graph=None if owns_builder else builder.graph,
       _owner_frame=owner_frame,
