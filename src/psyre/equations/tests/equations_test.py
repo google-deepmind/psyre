@@ -32,7 +32,7 @@ from psyre.automaton import automaton, state, unless, until
 from psyre.clock import check_clocks
 from psyre.common import (
     Absent,
-    Semantics,
+    Timing,
     fby,
     is_building,
     logger,
@@ -76,7 +76,7 @@ class EquationsTest(absltest.TestCase):
 
     self.assertIs(builtins.__build_class__, orig_build_class)
     assert prog.graph is not None
-    self.assertEqual(prog.graph.semantics, Semantics.SYNC)
+    self.assertEqual(prog.graph.timing, Timing.SYNC)
     self.assertFalse(is_building())
     self.assertIs(prog.last, prefix_sum)
     self.assertIsInstance(prefix_sum, Equations)
@@ -99,9 +99,9 @@ class EquationsTest(absltest.TestCase):
     )
 
   def test_single_equation_fby_counter(self):
-    for semantics in (Semantics.SYNC, Semantics.KAHN):
-      with self.subTest(semantics=semantics):
-        with psyre_equations(semantics=semantics) as prog:
+    for timing in (Timing.SYNC, Timing.ASYNC):
+      with self.subTest(timing=timing):
+        with psyre_equations(timing=timing) as prog:
 
           class _:
             cnt = fby(0, cnt + 1)
@@ -115,7 +115,7 @@ class EquationsTest(absltest.TestCase):
             [0, 1, 2, 3, 4, 5],
         )
 
-    # Single-equation resettable counter with default SYNC semantics.
+    # Single-equation resettable counter with the default `Timing.SYNC`.
     with psyre_equations() as prog:
 
       class _:
@@ -735,9 +735,9 @@ class EquationsTest(absltest.TestCase):
     self.assertEqual(ext.name, '')
 
     # 7. Nested psyre_equations() rejects mismatched/standalone-only kwargs.
-    with psyre_equations(semantics=Semantics.KAHN):
+    with psyre_equations(timing=Timing.ASYNC):
       with self.assertRaisesRegex(ValueError, 'conflicts with active'):
-        with psyre_equations(semantics=Semantics.SYNC):
+        with psyre_equations(timing=Timing.SYNC):
           pass
       with self.assertRaisesRegex(ValueError, 'optimize cannot be set'):
         with psyre_equations(optimize=False):
@@ -745,14 +745,14 @@ class EquationsTest(absltest.TestCase):
       with self.assertRaisesRegex(ValueError, 'extra_roots cannot be set'):
         with psyre_equations(extra_roots=('x',)):
           pass
-      # Matching semantics is allowed when nested.
-      with psyre_equations(semantics=Semantics.KAHN):
+      # Matching timing is allowed when nested.
+      with psyre_equations(timing=Timing.ASYNC):
 
         class _:
           __output__ = Stream([1])
 
-    with self.assertRaisesRegex(TypeError, 'Semantics'):
-      with psyre_equations(semantics='SYNC'):  # type: ignore[arg-type]
+    with self.assertRaisesRegex(TypeError, 'Timing'):
+      with psyre_equations(timing='SYNC'):  # type: ignore[arg-type]
         pass
     with self.assertRaisesRegex(TypeError, 'bool'):
       with psyre_equations(optimize='yes'):  # type: ignore[arg-type]

@@ -36,7 +36,7 @@ from psyre.builder import build_graph
 from psyre.clock import check_clocks
 from psyre.common import (
     Absent,
-    Semantics,
+    Timing,
     fby,
     ifthenelse,
     psyre_comb,
@@ -512,7 +512,7 @@ class PsyreNumpyTest(absltest.TestCase):
           until(toggle, 'idle')
       return {'out': a.val}
 
-    t_sync = Scheduler.run(prog, horizon=4, semantics=Semantics.SYNC)
+    t_sync = Scheduler.run(prog, horizon=4, timing=Timing.SYNC)
     # Ticks 0, 1 are idle (weak transition fires after tick 1); ticks 2, 3 are
     # active. `tracked_sin` must skip idle ticks completely.
     self.assertLen(calls, 2)
@@ -520,7 +520,7 @@ class PsyreNumpyTest(absltest.TestCase):
     np.testing.assert_allclose(t_sync['out'][2], np.sin([2.0, 3.0]))
 
     calls.clear()
-    t_kahn = Scheduler.run(prog, horizon=4, semantics=Semantics.KAHN)
+    t_kahn = Scheduler.run(prog, horizon=4, timing=Timing.ASYNC)
     for k in range(4):
       np.testing.assert_allclose(t_kahn['out'][k], t_sync['out'][k])
 
@@ -534,7 +534,7 @@ class PsyreNumpyTest(absltest.TestCase):
       ])
       return {'sub': srnp.sin(when(c, x + 0.0))}
 
-    g = build_graph(sub_prog, semantics=Semantics.SYNC, optimize=True)
+    g = build_graph(sub_prog, timing=Timing.SYNC, optimize=True)
     clocks = check_clocks(g)
     sub_traces = Scheduler.run_graph(g, horizon=3, clocks=clocks)
     self.assertIs(sub_traces['sub'][1], Absent)
@@ -613,7 +613,7 @@ class PsyreNumpyTest(absltest.TestCase):
       ])
       return srnp.batch_streams(lane_fsm, xs, size=3, name='np_lanes')
 
-    ts = Scheduler.run(prog, horizon=3, semantics=Semantics.SYNC)
+    ts = Scheduler.run(prog, horizon=3, timing=Timing.SYNC)
     np.testing.assert_allclose(ts[0], [0.0, 0.0, 0.0])
     np.testing.assert_allclose(ts[1], [-1.0, 1.0, 2.0])
     np.testing.assert_allclose(ts[2], [-1.0, -1.0, 4.0])

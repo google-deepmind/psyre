@@ -28,7 +28,7 @@ from psyre.clock import check_clocks
 from psyre.common import (
     Absent,
     Bottom,
-    Semantics,
+    Timing,
     counter,
     logger,
     post,
@@ -70,10 +70,10 @@ class MatchTest(absltest.TestCase):
       main_fn,
       expected_exc_type: type[Exception],
       expected_regex: str,
-      semantics: Semantics = Semantics.SYNC,
+      timing: Timing = Timing.SYNC,
   ):
     test_utils.assert_psyre_error(
-        self, main_fn, expected_exc_type, expected_regex, semantics=semantics
+        self, main_fn, expected_exc_type, expected_regex, timing=timing
     )
 
   def test_standalone_match_singletons_and_delayed_selector(self):
@@ -96,10 +96,10 @@ class MatchTest(absltest.TestCase):
       delayed_sel = Stream([True, False, True, False, True])
       return sing_m.out, del_m.out
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
-      with self.subTest(semantics=sem):
+    for sem in (Timing.SYNC, Timing.ASYNC):
+      with self.subTest(timing=sem):
         singleton_out, delayed_out = Scheduler.run(
-            inner, horizon=5, semantics=sem
+            inner, horizon=5, timing=sem
         )
         self.assertFalse(Scheduler.deadlocked)
         self.assertEqual(singleton_out, [1, 10, -1, 2, 11])
@@ -131,9 +131,9 @@ class MatchTest(absltest.TestCase):
 
       return m, empty_case_m.tag
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
-      with self.subTest(semantics=sem):
-        m_out, empty_case_tag = Scheduler.run(inner, horizon=6, semantics=sem)
+    for sem in (Timing.SYNC, Timing.ASYNC):
+      with self.subTest(timing=sem):
+        m_out, empty_case_tag = Scheduler.run(inner, horizon=6, timing=sem)
         self.assertFalse(Scheduler.deadlocked)
         self.assertEqual(
             m_out,
@@ -161,9 +161,9 @@ class MatchTest(absltest.TestCase):
       self.assertIsInstance(structured.pair, _Pair)
       return structured.pair, structured.tup
 
-    for sem in (Semantics.KAHN, Semantics.SYNC):
-      with self.subTest(semantics=sem):
-        pair, tup = Scheduler.run(dense_prog, horizon=4, semantics=sem)
+    for sem in (Timing.ASYNC, Timing.SYNC):
+      with self.subTest(timing=sem):
+        pair, tup = Scheduler.run(dense_prog, horizon=4, timing=sem)
         self.assertEqual(pair, _Pair([1, 5, 1, 6], [2, 8, 2, 8]))
         self.assertEqual(tup, ([10, 30, 10, 30], [None, 40, None, 40]))
 
@@ -186,7 +186,7 @@ class MatchTest(absltest.TestCase):
     res_s = Scheduler.run(
         sparse_sync_prog,
         horizon=4,
-        semantics=Semantics.SYNC,
+        timing=Timing.SYNC,
         streams=('pair_a', 'pair_b', 'tup_0', 'tup_1'),
     )
     self.assertEqual(res_s['pair_a'], [1, 5, Absent, 6])
@@ -211,7 +211,7 @@ class MatchTest(absltest.TestCase):
 
     self.assertEqual(
         Scheduler.run(
-            inner, horizon=4, semantics=Semantics.SYNC, streams=('y',)
+            inner, horizon=4, timing=Timing.SYNC, streams=('y',)
         )['y'],
         [1, Absent, 100, Absent],
     )
@@ -234,7 +234,7 @@ class MatchTest(absltest.TestCase):
 
     self.assertEqual(
         Scheduler.run(
-            inner, horizon=6, semantics=Semantics.SYNC, streams=('val',)
+            inner, horizon=6, timing=Timing.SYNC, streams=('val',)
         )['val'],
         [5, 10, Absent, 8, Absent, 13],
     )
@@ -363,10 +363,10 @@ class MatchTest(absltest.TestCase):
           m.v = prev - 1
       return m.v
 
-    for sem in (Semantics.KAHN, Semantics.SYNC):
-      with self.subTest(semantics=sem):
-        inline_g = build_graph(inline_match, semantics=sem)
-        scoped_g = build_graph(scoped_match, semantics=sem)
+    for sem in (Timing.ASYNC, Timing.SYNC):
+      with self.subTest(timing=sem):
+        inline_g = build_graph(inline_match, timing=sem)
+        scoped_g = build_graph(scoped_match, timing=sem)
         self.assertEqual(
             sum(1 for n in inline_g.nodes if n.op == 'when'),
             sum(1 for n in scoped_g.nodes if n.op == 'when'),
@@ -452,7 +452,7 @@ class MatchTest(absltest.TestCase):
           sw_tag,
       )
 
-    sync_res = Scheduler.run(direct_prims, horizon=4, semantics=Semantics.SYNC)
+    sync_res = Scheduler.run(direct_prims, horizon=4, timing=Timing.SYNC)
     self.assertEqual(
         sync_res,
         (
@@ -465,7 +465,7 @@ class MatchTest(absltest.TestCase):
             [10, 21, 32, 40],
         ),
     )
-    kahn_res = Scheduler.run(direct_prims, horizon=4, semantics=Semantics.KAHN)
+    kahn_res = Scheduler.run(direct_prims, horizon=4, timing=Timing.ASYNC)
     self.assertEqual(
         kahn_res,
         (
@@ -487,7 +487,7 @@ class MatchTest(absltest.TestCase):
       return when(when(act, sel), when(act, x), values='A', negated=True)
 
     self.assertEqual(
-        Scheduler.run(absent_negated_when, horizon=4, semantics=Semantics.SYNC),
+        Scheduler.run(absent_negated_when, horizon=4, timing=Timing.SYNC),
         [Absent, Absent, 3, Absent],
     )
 
@@ -509,7 +509,7 @@ class MatchTest(absltest.TestCase):
 
       return prog
 
-    g_bool = build_graph(make_bool_match(False), semantics=Semantics.SYNC)
+    g_bool = build_graph(make_bool_match(False), timing=Timing.SYNC)
     self.assertLen(g_bool.nodes, 3)
     merge_nodes = [n for n in g_bool.nodes if n.op == 'merge']
     self.assertLen(merge_nodes, 1)
@@ -518,7 +518,7 @@ class MatchTest(absltest.TestCase):
         Scheduler.run_graph(g_bool, horizon=4, clocks=check_clocks(g_bool)),
         [2, 0, 3, 1],
     )
-    g_bool_dyn = build_graph(make_bool_match(True), semantics=Semantics.SYNC)
+    g_bool_dyn = build_graph(make_bool_match(True), timing=Timing.SYNC)
     self.assertLen(g_bool_dyn.nodes, 6)
     self.assertEqual(Scheduler.run_graph(g_bool_dyn, horizon=4), [2, 1, 4, 3])
 
@@ -535,7 +535,7 @@ class MatchTest(absltest.TestCase):
       return m.y
 
     g_multi = build_graph(
-        multi_match_post_const, semantics=Semantics.SYNC
+        multi_match_post_const, timing=Timing.SYNC
     )
     self.assertLen([n for n in g_multi.nodes if n.op == 'merge'], 1)
     self.assertEqual(
@@ -570,10 +570,10 @@ class MatchTest(absltest.TestCase):
           m.prev = last(lambda: m.v, 0)
       return m.v, m.prev
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
-      with self.subTest(semantics=sem):
+    for sem in (Timing.SYNC, Timing.ASYNC):
+      with self.subTest(timing=sem):
         v_tr, prev_tr = Scheduler.run(
-            deferred_last_after_assign, horizon=4, semantics=sem
+            deferred_last_after_assign, horizon=4, timing=sem
         )
         self.assertEqual(v_tr, [10, 20, 10, 20])
         self.assertEqual(prev_tr, [0, 10, 20, 10])
@@ -596,18 +596,18 @@ class MatchTest(absltest.TestCase):
 
       return prog
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
+    for sem in (Timing.SYNC, Timing.ASYNC):
       for opt in (False, True):
         for dynamic, expected in (
             (False, [True, True, False, False]),
             (True, seq),
         ):
-          with self.subTest(semantics=sem, optimize=opt, dynamic=dynamic):
+          with self.subTest(timing=sem, optimize=opt, dynamic=dynamic):
             self.assertEqual(
                 Scheduler.run(
                     make_shared_prog(dynamic),
                     horizon=4,
-                    semantics=sem,
+                    timing=sem,
                     optimize=opt,
                 ),
                 expected,
@@ -625,12 +625,12 @@ class MatchTest(absltest.TestCase):
           m.o = 0
       return m.o
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
+    for sem in (Timing.SYNC, Timing.ASYNC):
       for opt in (False, True):
-        with self.subTest(semantics=sem, optimize=opt):
+        with self.subTest(timing=sem, optimize=opt):
           self.assertEqual(
               Scheduler.run(
-                  reset_arm_output, horizon=6, semantics=sem, optimize=opt
+                  reset_arm_output, horizon=6, timing=sem, optimize=opt
               ),
               [10, 11, 10, 0, 11, 12],
           )
@@ -747,10 +747,10 @@ class MatchTest(absltest.TestCase):
           m.extra = 300
       return m.y, m.tag, m.extra
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
+    for sem in (Timing.SYNC, Timing.ASYNC):
       with self.subTest(sem=sem):
         self.assertEqual(
-            Scheduler.run(prog, horizon=5, semantics=sem),
+            Scheduler.run(prog, horizon=5, timing=sem),
             (
                 [11, 0, 0, 41, 0],
                 [10, 20, -1, 40, 50],

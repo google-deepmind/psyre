@@ -119,15 +119,16 @@ every class by temporarily wrapping `builtins.__build_class__`:
 ### Standalone vs. Nested Sessions & Two-Phase Resolution
 
 - **Standalone mode** (`active_builder.get() is None`): `psyre_equations()`
-  creates a [`GraphBuilder`](builder.md) defaulting to `Semantics.SYNC` and
-  `optimize=True`, resets Stage-1 stacks, binds `session.output`, finalizes the
-  `Graph`, runs [`optimize_graph`](optimization.md) if enabled, and stores the
-  result on `session.graph`. Re-entering during an active Stage-2 `Scheduler`
-  run raises `RuntimeError`.
+  creates a [`GraphBuilder`](builder.md) defaulting to `Timing.SYNC`,
+  `Domain.KAHN`, and `optimize=True`, resets Stage-1 stacks, binds
+  `session.output`, finalizes the `Graph`, runs
+  [`optimize_graph`](optimization.md) if enabled, and stores the result on
+  `session.graph`. Re-entering during an active Stage-2 `Scheduler` run raises
+  `RuntimeError`.
 - **Nested mode** (inside `build_graph`, `Scheduler.run`, or `@psyre_node`):
   Reuses the active `GraphBuilder` without finalizing or optimizing. Passing a
-  conflicting `semantics`, or passing explicit `optimize` / `extra_roots`,
-  raises `ValueError`.
+  conflicting `timing` or `domain`, or passing explicit `optimize` /
+  `extra_roots`, raises `ValueError`.
 - **Two-phase resolution & automatic naming**: On class exit (`Equations.__new__`),
   compound `Thunk` equations resolve before leaf forward-reference aliases and
   container bindings, so producer expressions claim the primary Stage-1 node and
@@ -171,7 +172,8 @@ Forces `val` via [`force_thunk`](common.md#thunks-tags--validation) if `is_thunk
 @contextlib.contextmanager
 def psyre_equations(
     *,
-    semantics: Semantics | None = None,
+    timing: Timing | None = None,
+    domain: Domain | None = None,
     optimize: bool | None = None,
     extra_roots: Iterable[Any] | None = None,
     name: str = '',
@@ -181,8 +183,10 @@ def psyre_equations(
 Context manager hosting lambda-free `Equations` blocks in Stage 1.
 
 - **Parameters**:
-  - `semantics`: Execution semantics (`Semantics.SYNC` default in standalone
-    mode; must match or be `None` when nested inside an active `GraphBuilder`).
+  - `timing`: Timing of the `Graph` (`Timing.SYNC` default in standalone mode;
+    must match or be `None` when nested inside an active `GraphBuilder`).
+  - `domain`: Domain of the `Graph` (`Domain.KAHN` default in standalone mode;
+    must match or be `None` when nested).
   - `optimize`: Whether to run `optimize_graph` on exit (`True` default in
     standalone mode; must be `None` when nested).
   - `extra_roots`: Additional root streams/names preserved during optimization
@@ -193,7 +197,8 @@ Context manager hosting lambda-free `Equations` blocks in Stage 1.
   `.output`, `.graph`, and `.last` fields update as equation classes complete.
 - **Raises**: `TypeError` on invalid argument types; `ValueError` on conflicting
   nested options; `RuntimeError` if entered during an active Stage-2 `Scheduler`
-  run.
+  run; `NotImplementedError` for a standalone `Timing.ASYNC` + `Domain.SCOTT`
+  session.
 
 ### Classes
 

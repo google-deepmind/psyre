@@ -11,8 +11,8 @@ automata (Maraninchi & Rémond, 2003; Colaço, Pagano & Pouzet, 2005) as pure
 Stage-1 lowering onto core Psyre primitives (`fby`, `switch`, `merge`, `when`,
 and `reset`). Because automata lower completely to primitive dataflow equations
 and [`builder.lower_resets`](builder.md#lower_resets) compiles modular resets
-for both semantics, automata execute identically (up to `Absent`/`Bottom`
-elision) under both `Semantics.SYNC` and `Semantics.KAHN`.
+for both timings, automata execute identically (up to `Absent`/`Bottom` elision)
+under both `Timing.SYNC` and `Timing.ASYNC`.
 
 ```python
 from psyre import automaton as pauto, last, state, unless, until
@@ -199,5 +199,5 @@ on the *next* enclosing tick (resetting or resuming according to `reset`).
 ## See Also
 
 - [`psyre.match`](match.md) — Shared `last()`, exhaustiveness checks, arm confinement, and lowering
-- [`psyre.builder`](builder.md#lower_resets) — Compilation of modular resets across `SYNC` and `KAHN`
+- [`psyre.builder`](builder.md#lower_resets) — Compilation of modular resets across `SYNC` and `ASYNC`
 - [`psyre.visualize`](visualize.md) — Collapsible automaton cluster visualization

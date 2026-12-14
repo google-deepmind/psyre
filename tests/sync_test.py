@@ -36,7 +36,7 @@ from psyre.clock import ClockError, check_clocks
 from psyre.common import (
     Absent,
     Bottom,
-    Semantics,
+    Timing,
     buffer,
     counter,
     current,
@@ -105,7 +105,7 @@ class SyncTest(absltest.TestCase):
           'rlt': 3 < s,
       }
 
-    res = Scheduler.run(inner, horizon=4, semantics=Semantics.SYNC)
+    res = Scheduler.run(inner, horizon=4, timing=Timing.SYNC)
     self.assertEqual(res['add'], [5, Absent, 5, Absent])
     self.assertEqual(res['rsub'], [8, Absent, 6, Absent])
     self.assertEqual(res['neg'], [-2, Absent, -4, Absent])
@@ -125,7 +125,7 @@ class SyncTest(absltest.TestCase):
       )
 
     ite_absent, ite_const = Scheduler.run(
-        inner, horizon=4, semantics=Semantics.SYNC
+        inner, horizon=4, timing=Timing.SYNC
     )
     self.assertEqual(ite_absent, [1, Absent, 30, Absent])
     self.assertEqual(ite_const, [1, Absent, 30, Absent])
@@ -149,7 +149,7 @@ class SyncTest(absltest.TestCase):
     res = Scheduler.run(
         inner,
         horizon=4,
-        semantics=Semantics.SYNC,
+        timing=Timing.SYNC,
         streams=('sparse_tail', 'with_absent', 'max_absent'),
     )
     self.assertEqual(res['sparse_tail'], [1, Absent, 4, Absent])
@@ -199,7 +199,7 @@ class SyncTest(absltest.TestCase):
           ),
       }
 
-    res = Scheduler.run(inner, horizon=5, semantics=Semantics.SYNC)
+    res = Scheduler.run(inner, horizon=5, timing=Timing.SYNC)
     self.assertEqual(res['when'], [10, Absent, Absent, 40, Absent])
     self.assertEqual(res['whennot'], [Absent, 20, 30, Absent, 50])
     self.assertEqual(res['whennot_absent_cond'], [Absent, Absent, 7, Absent, 7])
@@ -222,7 +222,7 @@ class SyncTest(absltest.TestCase):
     res = Scheduler.run(
         inner,
         horizon=4,
-        semantics=Semantics.SYNC,
+        timing=Timing.SYNC,
         streams=('f_out', 'f2_out', 'p2_out'),
     )
     self.assertEqual(res['f_out'], [10, Absent, 1, 3])
@@ -236,7 +236,7 @@ class SyncTest(absltest.TestCase):
       out_p = [False, False, True, True, False, True, True]
       return buffer(inp, inp_p, out_p, size=2)
 
-    size_two = Scheduler.run(inner, horizon=7, semantics=Semantics.SYNC)
+    size_two = Scheduler.run(inner, horizon=7, timing=Timing.SYNC)
     self.assertEqual(
         size_two, [Absent, Absent, 10, 20, Absent, 30, 40]
     )
@@ -252,7 +252,7 @@ class SyncTest(absltest.TestCase):
       )
 
     self.assertEqual(
-        Scheduler.run(passthrough, horizon=4, semantics=Semantics.SYNC),
+        Scheduler.run(passthrough, horizon=4, timing=Timing.SYNC),
         [10, Absent, 20, 30],
     )
 
@@ -265,12 +265,12 @@ class SyncTest(absltest.TestCase):
       return buffer(inp, inp_p, out_p, size=2)
 
     self.assertEqual(
-        Scheduler.run(none_payload, horizon=7, semantics=Semantics.SYNC),
+        Scheduler.run(none_payload, horizon=7, timing=Timing.SYNC),
         [Absent, Absent, None, 20, Absent, None, 40],
     )
 
     # Overflow and underflow fail fast with `BufferError` (full matrix including
-    # `None` slots and resets is verified across SYNC/KAHN in pervasives_test).
+    # `None` slots and resets is verified across SYNC/ASYNC in pervasives_test).
     for prog, horizon, pattern in (
         (
             lambda: buffer([10, 20], [True, True], [False, False], size=1),
@@ -285,7 +285,7 @@ class SyncTest(absltest.TestCase):
     ):
       with self.subTest(pattern=pattern):
         test_utils.assert_buffer_error(
-            self, prog, horizon, pattern, semantics=Semantics.SYNC
+            self, prog, horizon, pattern, timing=Timing.SYNC
         )
 
   def test_once_stream_absent(self):
@@ -299,12 +299,12 @@ class SyncTest(absltest.TestCase):
           gate_m.out = False
       return gate_m.out
 
-    merged = Scheduler.run(inner, horizon=5, semantics=Semantics.SYNC)
+    merged = Scheduler.run(inner, horizon=5, timing=Timing.SYNC)
     # Without an enclosing reset, `Stream.once(1)` is a clock-polymorphic static
     # stream: its direct trace is the unclocked dense sequence, while `merged`
     # advances it only on `gate == True` ticks.
     o1_act = Scheduler.run(
-        inner, horizon=5, semantics=Semantics.SYNC, streams=('o1_act',)
+        inner, horizon=5, timing=Timing.SYNC, streams=('o1_act',)
     )['o1_act']
     self.assertEqual(o1_act, [False, True, False, False, False])
     self.assertEqual(merged, [False, False, True, False, False])
@@ -324,14 +324,14 @@ class SyncTest(absltest.TestCase):
       return gate_m.out
 
     o1_rst = Scheduler.run(
-        inner_resettable, horizon=7, semantics=Semantics.SYNC,
+        inner_resettable, horizon=7, timing=Timing.SYNC,
         streams=('o1_rst',),
     )['o1_rst']
     self.assertEqual(
         o1_rst, [False, Absent, True, False, Absent, True, False]
     )
     self.assertEqual(
-        Scheduler.run(inner_resettable, horizon=7, semantics=Semantics.SYNC),
+        Scheduler.run(inner_resettable, horizon=7, timing=Timing.SYNC),
         [False, False, True, False, False, True, False],
     )
 
@@ -356,11 +356,11 @@ class SyncTest(absltest.TestCase):
           post(inp, 2),
       )
 
-    p, pp, pn2 = Scheduler.run(inner, horizon=4, semantics=Semantics.SYNC)
+    p, pp, pn2 = Scheduler.run(inner, horizon=4, timing=Timing.SYNC)
     abs_res = Scheduler.run(
         inner,
         horizon=4,
-        semantics=Semantics.SYNC,
+        timing=Timing.SYNC,
         streams=('p_abs', 'pn2_abs'),
     )
     self.assertEqual(p, [20, 30, 40, Bottom])
@@ -407,12 +407,12 @@ class SyncTest(absltest.TestCase):
             )
 
           p_n, p_comp, p_dyn, p_rst, c_rst = Scheduler.run(
-              prog, horizon=horizon, semantics=Semantics.SYNC
+              prog, horizon=horizon, timing=Timing.SYNC
           )
           sub_res = Scheduler.run(
               prog,
               horizon=horizon,
-              semantics=Semantics.SYNC,
+              timing=Timing.SYNC,
               streams=('p_sub', 'c_sub'),
           )
           pad = min(n, horizon)
@@ -424,13 +424,13 @@ class SyncTest(absltest.TestCase):
           self.assertTrue(all(v is not Bottom for v in p_n[: horizon - pad]))
           self.assertEqual(sub_res['p_sub'], sub_res['c_sub'])
 
-          # KAHN matches SYNC under Absent/Bottom elision.
+          # ASYNC matches SYNC under Absent/Bottom elision.
           def kahn_prog(src_fn=make_src, lookahead=n):
             xs = src_fn()
             return post(xs, lookahead), compose_post(xs, lookahead)
 
           kp_n, kp_comp = Scheduler.run(
-              kahn_prog, horizon=horizon, semantics=Semantics.KAHN
+              kahn_prog, horizon=horizon, timing=Timing.ASYNC
           )
           self.assertEqual(kp_n, kp_comp)
           self.assertLen(kp_n, max(0, horizon - n))
@@ -440,7 +440,7 @@ class SyncTest(absltest.TestCase):
     huge = Scheduler.run(
         lambda: post(Stream([10, 20, 30, 40]), 10**9),
         horizon=4,
-        semantics=Semantics.SYNC,
+        timing=Timing.SYNC,
     )
     self.assertEqual(huge, [Bottom, Bottom, Bottom, Bottom])
 
@@ -462,7 +462,7 @@ class SyncTest(absltest.TestCase):
       Scheduler.run(
           lambda: bad_stateless_loop(Stream([1, 2])),
           horizon=2,
-          semantics=Semantics.SYNC,
+          timing=Timing.SYNC,
       )
     self.assertIsInstance(
         stateless_ctx.exception.exceptions[0], StopAsyncIteration
@@ -472,7 +472,7 @@ class SyncTest(absltest.TestCase):
       Scheduler.run(
           lambda: bad_stateful_loop(Stream([1, 2])),
           horizon=2,
-          semantics=Semantics.SYNC,
+          timing=Timing.SYNC,
       )
     self.assertIsInstance(stateful_ctx.exception.exceptions[0], RuntimeError)
     self.assertIn(
@@ -491,11 +491,11 @@ class SyncTest(absltest.TestCase):
           morph_m.out = 0
       return morph_m.out
 
-    m_merged = Scheduler.run(inner, horizon=5, semantics=Semantics.SYNC)
+    m_merged = Scheduler.run(inner, horizon=5, timing=Timing.SYNC)
     act_res = Scheduler.run(
         inner,
         horizon=5,
-        semantics=Semantics.SYNC,
+        timing=Timing.SYNC,
         streams=('m_act', 'm2_act'),
     )
     self.assertEqual(act_res['m_act'], [Absent, 10, Absent, 4, 6])
@@ -530,7 +530,7 @@ class SyncTest(absltest.TestCase):
     res = Scheduler.run(
         inner,
         horizon=5,
-        semantics=Semantics.SYNC,
+        timing=Timing.SYNC,
         streams=(
             'post_r',
             'when_fby_r',
@@ -574,7 +574,7 @@ class SyncTest(absltest.TestCase):
     res = Scheduler.run(
         inner,
         horizon=6,
-        semantics=Semantics.SYNC,
+        timing=Timing.SYNC,
         streams=('gated', 'nested'),
     )
     self.assertEqual(res['gated'], [10, Absent, 10, 11, Absent, 12])
@@ -591,7 +591,7 @@ class SyncTest(absltest.TestCase):
       return when(cond, vals)
 
     trace = Scheduler.run(
-        inner, horizon=6, semantics=Semantics.SYNC, clock_calculus=True
+        inner, horizon=6, timing=Timing.SYNC, clock_calculus=True
     )
     self.assertEqual(trace, [Absent, False, 0, Absent, None, []])
     expected_present = [False, True, True, False, True, True]
@@ -642,7 +642,7 @@ class SyncTest(absltest.TestCase):
         lambda: psyre_trace.print_chronogram('in_run', {'a': [1]}),
     ):
       with self.assertRaisesRegex(RuntimeError, 'outside a Scheduler run'):
-        Scheduler.run(fn, horizon=1, semantics=Semantics.SYNC)
+        Scheduler.run(fn, horizon=1, timing=Timing.SYNC)
 
     # Verify chronogram formatting & printing (incl. custom __eq__ safety).
     class _Uncomparable:
@@ -705,7 +705,7 @@ class SyncTest(absltest.TestCase):
       Scheduler.run(
           failing_with_blocked_consumer,
           horizon=2,
-          semantics=Semantics.SYNC,
+          timing=Timing.SYNC,
       )
     self.assertFalse(Scheduler.deadlocked)
     self.assertIsInstance(stage_two_err.exception.exceptions[0], RuntimeError)
@@ -729,10 +729,10 @@ class SyncTest(absltest.TestCase):
       return scalar_min, sparse.max(0), sparse.min(other)
 
     scalar_min, max_sparse, min_sparse = Scheduler.run(
-        inner, horizon=4, semantics=Semantics.SYNC
+        inner, horizon=4, timing=Timing.SYNC
     )
     gated_max = Scheduler.run(
-        inner, horizon=4, semantics=Semantics.SYNC, streams=('gated_max',)
+        inner, horizon=4, timing=Timing.SYNC, streams=('gated_max',)
     )['gated_max']
     self.assertEqual(scalar_min, [-5, -5, -5, -5])
     self.assertEqual(max_sparse, [0, Absent, 4, 0])
@@ -749,7 +749,7 @@ class SyncTest(absltest.TestCase):
     a_out, b_out, healthy_out = Scheduler.run(
         instantaneous_cycle_with_progress,
         horizon=5,
-        semantics=Semantics.SYNC,
+        timing=Timing.SYNC,
         causality_analysis=False,
     )
     self.assertTrue(Scheduler.deadlocked)
@@ -769,7 +769,7 @@ class SyncTest(absltest.TestCase):
     x_out = Scheduler.run(
         delayed_cycle,
         horizon=5,
-        semantics=Semantics.SYNC,
+        timing=Timing.SYNC,
         causality_analysis=False,
     )
     self.assertTrue(Scheduler.deadlocked)
@@ -875,7 +875,7 @@ class SyncTest(absltest.TestCase):
       Scheduler.run(
           lambda: emit_bottom(Stream([1, 2])),
           horizon=2,
-          semantics=Semantics.SYNC,
+          timing=Timing.SYNC,
       )
     self.assertTrue(
         any(
@@ -913,7 +913,7 @@ class SyncTest(absltest.TestCase):
           'buffer_skip_in': buffer(f_once, c_once, c_once, size=4),
       }
 
-    res = Scheduler.run(prog, horizon=4, semantics=Semantics.SYNC)
+    res = Scheduler.run(prog, horizon=4, timing=Timing.SYNC)
     self.assertFalse(Scheduler.deadlocked)
     self.assertEqual(observed, [11, 12, 13])
     self.assertEqual(res['p1'], [11, 12, 13, Bottom])
@@ -1001,7 +1001,7 @@ class SyncTest(absltest.TestCase):
             post_n,
             wrap_fby,
             horizon=horizon,
-            semantics=Semantics.SYNC,
+            timing=Timing.SYNC,
             streams=('fby2', 'fby_chain', 'pre2', 'pre_chain'),
         )
         self.assertFalse(Scheduler.deadlocked)
@@ -1031,7 +1031,7 @@ class SyncTest(absltest.TestCase):
     res_n3 = Scheduler.run(
         multistage_n3_with_reset,
         horizon=7,
-        semantics=Semantics.SYNC,
+        timing=Timing.SYNC,
         streams=(
             'fby3_plain',
             'fby3_plain_chain',
@@ -1080,7 +1080,7 @@ class SyncTest(absltest.TestCase):
     res_sub = Scheduler.run(
         inactive_subclock_skips,
         horizon=3,
-        semantics=Semantics.SYNC,
+        timing=Timing.SYNC,
         streams=(
             'buf_sub',
             'morph_sub',
@@ -1105,15 +1105,15 @@ class SyncTest(absltest.TestCase):
       return buffer(data, pull_p, push_p, size=2)
 
     with self.assertRaisesRegex(ClockError, 'buffer input'):
-      Scheduler.run(absent_on_pull, horizon=4, semantics=Semantics.SYNC)
-    bad_g = scheduler.build_graph(absent_on_pull, semantics=Semantics.SYNC)
+      Scheduler.run(absent_on_pull, horizon=4, timing=Timing.SYNC)
+    bad_g = scheduler.build_graph(absent_on_pull, timing=Timing.SYNC)
     with self.assertRaisesRegex(ClockError, 'buffer input'):
       Scheduler.run_graph(bad_g, horizon=4)
-    with self.assertRaisesRegex(ValueError, 'mandatory under Semantics.SYNC'):
+    with self.assertRaisesRegex(ValueError, 'mandatory under Timing.SYNC'):
       Scheduler.run(
           absent_on_pull,
           horizon=4,
-          semantics=Semantics.SYNC,
+          timing=Timing.SYNC,
           clock_calculus=False,
       )
 
@@ -1133,13 +1133,13 @@ class SyncTest(absltest.TestCase):
     eq_all = test_utils.EqAll('sentinel')
     amb = _AmbiguousEq(7)
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
-      with self.subTest(semantics=sem):
+    for sem in (Timing.SYNC, Timing.ASYNC):
+      with self.subTest(timing=sem):
         for payload in (eq_all, amb):
           c_out = Scheduler.run(
               lambda p=payload: identity(Stream(p)),
               horizon=2,
-              semantics=sem,
+              timing=sem,
           )
           self.assertLen(c_out, 2)
           self.assertIs(c_out[0], payload)
@@ -1148,7 +1148,7 @@ class SyncTest(absltest.TestCase):
           sw_out = Scheduler.run(
               lambda p=payload: switch(Stream(True), Stream(p), Stream(0)),
               horizon=2,
-              semantics=sem,
+              timing=sem,
               optimize=False,
           )
           self.assertIs(sw_out[0], payload)
@@ -1160,7 +1160,7 @@ class SyncTest(absltest.TestCase):
               return counter(0)
 
           self.assertEqual(
-              Scheduler.run(reset_with_payload, horizon=3, semantics=sem),
+              Scheduler.run(reset_with_payload, horizon=3, timing=sem),
               [0, 1, 2],
           )
 
@@ -1233,10 +1233,10 @@ class SyncTest(absltest.TestCase):
       }
 
     for opt in (False, True):
-      for sem in (Semantics.SYNC, Semantics.KAHN):
-        with self.subTest(optimize=opt, semantics=sem):
+      for sem in (Timing.SYNC, Timing.ASYNC):
+        with self.subTest(optimize=opt, timing=sem):
           res = Scheduler.run(
-              none_prog, horizon=6, semantics=sem, optimize=opt
+              none_prog, horizon=6, timing=sem, optimize=opt
           )
           self.assertEqual(
               res['sw_default_none'], [10, None, 20, None, 10, 20]
@@ -1246,7 +1246,7 @@ class SyncTest(absltest.TestCase):
           )
           expected_when = (
               [Absent, Absent, None, Absent, Absent, 3]
-              if sem == Semantics.SYNC
+              if sem == Timing.SYNC
               else [None, 3]
           )
           self.assertEqual(res['when_none'], expected_when)
@@ -1283,7 +1283,7 @@ class SyncTest(absltest.TestCase):
         dyn.trace(2, pad_bottom=True)
       return Stream(1)
 
-    Scheduler.run(stage1_trace_probe, horizon=2, semantics=Semantics.SYNC)
+    Scheduler.run(stage1_trace_probe, horizon=2, timing=Timing.SYNC)
 
     @psyre_comb
     def stage2_trace_probe(x):
@@ -1297,7 +1297,7 @@ class SyncTest(absltest.TestCase):
         Scheduler.run(
             lambda: stage2_trace_probe(Stream([1, 2])),
             horizon=2,
-            semantics=Semantics.SYNC,
+            timing=Timing.SYNC,
         ),
         [1, 2],
     )
@@ -1344,7 +1344,7 @@ class SyncTest(absltest.TestCase):
     ) -> tuple[list[Any], list[Any]]:
       async def run_one() -> tuple[list[Any], list[Any]]:
         h = len(start_seq)
-        sched = Scheduler(semantics=Semantics.SYNC, horizon=h)
+        sched = Scheduler(timing=Timing.SYNC, horizon=h)
         tok = common.active_scheduler.set(sched)
         try:
           # Direct O(1) multi-stage fby_step.
@@ -1458,7 +1458,7 @@ class SyncTest(absltest.TestCase):
         return fby(7, c, n=64), pre(c, n=64)
 
     fb_tr, pr_tr = Scheduler.run(
-        deep_fby, horizon=170, semantics=Semantics.SYNC
+        deep_fby, horizon=170, timing=Timing.SYNC
     )
     self.assertEqual(fb_tr[:64], [7] * 64)
     self.assertEqual(fb_tr[64:100], list(range(36)))
@@ -1494,7 +1494,7 @@ class SyncTest(absltest.TestCase):
       return nxt
 
     out = Scheduler.run(
-        evict_prog, horizon=250, semantics=Semantics.SYNC, optimize=False
+        evict_prog, horizon=250, timing=Timing.SYNC, optimize=False
     )
     self.assertEqual(out[0], 2)
     self.assertEqual(out[-1], 500)
@@ -1506,9 +1506,9 @@ class SyncTest(absltest.TestCase):
       x = counter(1) * 3
       return (x + x) + fby(0, x)
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
-      with self.subTest(fanout_semantics=sem):
-        res = Scheduler.run(fanout_prog, horizon=60, semantics=sem)
+    for sem in (Timing.SYNC, Timing.ASYNC):
+      with self.subTest(fanout_timing=sem):
+        res = Scheduler.run(fanout_prog, horizon=60, timing=sem)
         expected = [
             6 * (k + 1) + (0 if k == 0 else 3 * k) for k in range(60)
         ]
@@ -1523,10 +1523,10 @@ class SyncTest(absltest.TestCase):
         p2 = post(x, n=2)
       return p1, p2
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
-      with self.subTest(post_reset_semantics=sem):
+    for sem in (Timing.SYNC, Timing.ASYNC):
+      with self.subTest(post_reset_timing=sem):
         p1, p2 = Scheduler.run(
-            post_reset_prog, horizon=12, semantics=sem, optimize=False
+            post_reset_prog, horizon=12, timing=sem, optimize=False
         )
         # `rst` fires at ticks 4 and 8, so `x` is [0,1,2,3, 0,1,2,3, 0,1,2,3].
         # Rewind checks ensure `post(x, n=1/2)` safely reads back across resets
@@ -1548,7 +1548,7 @@ class SyncTest(absltest.TestCase):
       return m.out
 
     sub_sync = Scheduler.run(
-        subclock_post_reset_prog, horizon=15, semantics=Semantics.SYNC
+        subclock_post_reset_prog, horizon=15, timing=Timing.SYNC
     )
     self.assertFalse(Scheduler.deadlocked)
     # `rst` fires at ticks 4 (latched onto tick 5), 8, and 12; `sub_x` ticks on
@@ -1573,7 +1573,7 @@ class SyncTest(absltest.TestCase):
       return replay_first(src)
 
     self.assertEqual(
-        Scheduler.run(loop_prog, horizon=10, semantics=Semantics.SYNC),
+        Scheduler.run(loop_prog, horizon=10, timing=Timing.SYNC),
         [10, 11, 12, 13, 10, 11, 12, 13, 10, 11],
     )
 
@@ -1608,7 +1608,7 @@ class SyncTest(absltest.TestCase):
 
     # 7. Port-matched `unblock_task(task, stream)` preserves unrelated blocks.
     async def check_unblock_matching() -> None:
-      sched = Scheduler(semantics=Semantics.SYNC, horizon=1)
+      sched = Scheduler(timing=Timing.SYNC, horizon=1)
       task = asyncio.current_task()
       assert task is not None
       s_a = Stream()
@@ -1634,13 +1634,13 @@ class SyncTest(absltest.TestCase):
     logger.addHandler(handler)
     try:
       logger.setLevel(logging.INFO)
-      Scheduler.run(lambda: counter(0) + 1, horizon=3, semantics=Semantics.SYNC)
+      Scheduler.run(lambda: counter(0) + 1, horizon=3, timing=Timing.SYNC)
       self.assertEqual(
           [r for r in records if r.levelno == logging.INFO], []
       )
       records.clear()
       logger.setLevel(logging.DEBUG)
-      Scheduler.run(lambda: counter(0) + 1, horizon=2, semantics=Semantics.SYNC)
+      Scheduler.run(lambda: counter(0) + 1, horizon=2, timing=Timing.SYNC)
       self.assertTrue(
           any(r.levelno == logging.DEBUG for r in records),
           'Expected DEBUG logs when logger level is DEBUG.',
@@ -1669,7 +1669,7 @@ class SyncTest(absltest.TestCase):
       }
 
     res = Scheduler.run(
-        subclock_holds_memory, horizon=6, semantics=Semantics.SYNC
+        subclock_holds_memory, horizon=6, timing=Timing.SYNC
     )
     self.assertEqual(res['cur_odd'], [0, 1, 1, 3, 3, 5])
     self.assertEqual(res['cur_true_odd'], [-1, 1, 1, 3, 3, 5])
@@ -1690,7 +1690,7 @@ class SyncTest(absltest.TestCase):
         Scheduler.run(
             subclocked_init_after_absent,
             horizon=4,
-            semantics=Semantics.SYNC,
+            timing=Timing.SYNC,
         ),
         [Absent, 88, 30, 30],
     )
@@ -1707,12 +1707,12 @@ class SyncTest(absltest.TestCase):
 
     with self.assertRaisesRegex(ClockError, 'current input fast_i'):
       Scheduler.run(
-          faster_dynamic_b_absent, horizon=4, semantics=Semantics.SYNC
+          faster_dynamic_b_absent, horizon=4, timing=Timing.SYNC
       )
     reset_g = scheduler.build_graph(
-        faster_dynamic_b_absent, semantics=Semantics.SYNC
+        faster_dynamic_b_absent, timing=Timing.SYNC
     )
-    reset_g.mark_resets_lowered(Semantics.SYNC)
+    reset_g.mark_resets_lowered(Timing.SYNC)
     with self.assertRaisesRegex(ClockError, 'current input fast_i'):
       Scheduler.run_graph(reset_g, horizon=4)
 
@@ -1726,7 +1726,7 @@ class SyncTest(absltest.TestCase):
         Scheduler.run(
             static_input_with_absent_b,
             horizon=4,
-            semantics=Semantics.SYNC,
+            timing=Timing.SYNC,
         ),
         [Absent, 42, Absent, 42],
     )
@@ -1742,7 +1742,7 @@ class SyncTest(absltest.TestCase):
 
     self.assertEqual(
         Scheduler.run(
-            eof_post_when_b_absent, horizon=4, semantics=Semantics.SYNC
+            eof_post_when_b_absent, horizon=4, timing=Timing.SYNC
         ),
         [11, 11, Absent, Absent],
     )
@@ -1758,7 +1758,7 @@ class SyncTest(absltest.TestCase):
           'positional_max': counter(10, 12),
       }
 
-    res = Scheduler.run(prog, horizon=7, semantics=Semantics.SYNC)
+    res = Scheduler.run(prog, horizon=7, timing=Timing.SYNC)
     self.assertEqual(res['default_tick'], [0, 1, 2, 3, 4, 5, 6])
     self.assertEqual(res['gated'], [0, 0, 1, 1, 2, 3, 3])
     self.assertEqual(res['stall'], [5, 5, 5, 5, 5, 5, 5])
@@ -1777,7 +1777,7 @@ class SyncTest(absltest.TestCase):
         Scheduler.run(
             subclocked_absent_start,
             horizon=5,
-            semantics=Semantics.SYNC,
+            timing=Timing.SYNC,
         ),
         [Absent, 10, Absent, 11, 11],
     )
@@ -1796,7 +1796,7 @@ class SyncTest(absltest.TestCase):
         Scheduler.run(
             subclocked_psum,
             horizon=5,
-            semantics=Semantics.SYNC,
+            timing=Timing.SYNC,
         ),
         [Absent, 12, Absent, 15, 20],
     )
@@ -1811,7 +1811,7 @@ class SyncTest(absltest.TestCase):
         Scheduler.run(
             subclocked_scan,
             horizon=5,
-            semantics=Semantics.SYNC,
+            timing=Timing.SYNC,
         ),
         [Absent, 2, Absent, 5, 10],
     )
@@ -1826,7 +1826,7 @@ class SyncTest(absltest.TestCase):
 
     self.assertEqual(
         Scheduler.run(
-            latched_sequ_reset, horizon=4, semantics=Semantics.SYNC
+            latched_sequ_reset, horizon=4, timing=Timing.SYNC
         ),
         [11, Absent, 13, 17],
     )
@@ -1843,14 +1843,14 @@ class SyncTest(absltest.TestCase):
       while True:
         yield Absent
 
-    for sem in (Semantics.SYNC, Semantics.KAHN):
+    for sem in (Timing.SYNC, Timing.ASYNC):
       for bad_prog in (
           lambda: bad_comb(Stream(1)),
           lambda: bad_sequ(Stream(1)),
       ):
-        with self.subTest(bad_sentinel=bad_prog, semantics=sem):
+        with self.subTest(bad_sentinel=bad_prog, timing=sem):
           with self.assertRaises(ExceptionGroup) as eg:
-            Scheduler.run(bad_prog, horizon=2, semantics=sem)
+            Scheduler.run(bad_prog, horizon=2, timing=sem)
           self.assertTrue(
               any(
                   isinstance(e, TypeError) and 'cannot contain Absent' in str(e)
@@ -1881,7 +1881,7 @@ class SyncTest(absltest.TestCase):
       Scheduler.run(
           lambda: when(False, counter()) + 1,
           horizon=4,
-          semantics=Semantics.KAHN,
+          timing=Timing.ASYNC,
       )
     self.assertTrue(Scheduler.deadlocked)
     self.assertEqual(stderr_buf.getvalue(), '')
@@ -2010,7 +2010,7 @@ class SyncTest(absltest.TestCase):
           common.unpack_stream(ints, 'leaf'),
       )
 
-    sync_res = Scheduler.run(prog, horizon=3, semantics=Semantics.SYNC)
+    sync_res = Scheduler.run(prog, horizon=3, timing=Timing.SYNC)
     expected = (
         [False, Absent, True],
         [False, True, False],
@@ -2081,7 +2081,7 @@ class SyncTest(absltest.TestCase):
       )
       return c_wrap, c_start
 
-    c_wrap, c_start = Scheduler.run(prog, horizon=6, semantics=Semantics.SYNC)
+    c_wrap, c_start = Scheduler.run(prog, horizon=6, timing=Timing.SYNC)
     self.assertEqual(c_wrap, [0, 1, 2, 0, 0, 1])
     self.assertEqual(c_start, [1, 2, 2, 3, 0, 1])
 
@@ -2107,14 +2107,14 @@ class SyncTest(absltest.TestCase):
     out_str = Scheduler.run(
         lambda: prefix_sum(Stream(['a', 'b', 'c'])),
         horizon=3,
-        semantics=Semantics.SYNC,
+        timing=Timing.SYNC,
     )
     self.assertEqual(out_str, ['a', 'ab', 'abc'])
 
     out_neg0 = Scheduler.run(
         lambda: prefix_sum(Stream([-0.0, -0.0, 1.5])),
         horizon=3,
-        semantics=Semantics.SYNC,
+        timing=Timing.SYNC,
     )
     self.assertEqual(math.copysign(1.0, out_neg0[0]), -1.0)
     self.assertEqual(out_neg0[2], 1.5)
@@ -2125,7 +2125,7 @@ class SyncTest(absltest.TestCase):
         return prefix_sum(data)
 
     self.assertEqual(
-        Scheduler.run(rst_prog, horizon=4, semantics=Semantics.SYNC),
+        Scheduler.run(rst_prog, horizon=4, timing=Timing.SYNC),
         [10, 30, 5, 12],
     )
 
@@ -2253,7 +2253,7 @@ class SyncTest(absltest.TestCase):
       self.assertEqual(box.tag, 'ok')
       return _Pair(sel, (red, box.left, box.right))
 
-    out = Scheduler.run(prog, horizon=5, semantics=Semantics.SYNC)
+    out = Scheduler.run(prog, horizon=5, timing=Timing.SYNC)
     self.assertEqual(out.a.a, [0, -1, 10, -1, 30])
     self.assertEqual(out.a.b, [False, True, True, True, True])
     self.assertEqual(out.b[0], [15] * 5)
@@ -2304,7 +2304,7 @@ class SyncTest(absltest.TestCase):
       return slot, (sl.start, sl.stop, sl.step), reordered, muxed
 
     slot_out, (sl_start, sl_stop, sl_step), reordered_out, muxed_out = (
-        Scheduler.run(prog, horizon=3, semantics=Semantics.SYNC)
+        Scheduler.run(prog, horizon=3, timing=Timing.SYNC)
     )
     self.assertEqual(slot_out.val, [0, 1, 2])
     self.assertEqual(slot_out.flag, [False, True, True])
@@ -2322,7 +2322,7 @@ class SyncTest(absltest.TestCase):
               0, lambda: (lambda: Stream(1)), enable=Stream(True)
           ),
           horizon=2,
-          semantics=Semantics.SYNC,
+          timing=Timing.SYNC,
       )
     with self.assertRaisesRegex(TypeError, 'Nested Stage-1 thunks'):
       Scheduler.run(
@@ -2330,7 +2330,7 @@ class SyncTest(absltest.TestCase):
               (0,), lambda: (lambda: Stream(1),), enable=Stream(True)
           ),
           horizon=2,
-          semantics=Semantics.SYNC,
+          timing=Timing.SYNC,
       )
 
     # Combining `enable` with `n != 1` raises `ValueError` (including empty
@@ -2366,7 +2366,7 @@ class SyncTest(absltest.TestCase):
       return e_list, e_word, e_seq, v_word, v_seq, v_def
 
     e_list, e_word, e_seq, v_word, v_seq, v_def = Scheduler.run(
-        literal_enable_prog, horizon=4, semantics=Semantics.SYNC
+        literal_enable_prog, horizon=4, timing=Timing.SYNC
     )
     self.assertEqual(e_list, [0, 10, 10, 30])
     self.assertEqual(e_word, [0, 10, 10, 30])
@@ -2446,7 +2446,7 @@ class SyncTest(absltest.TestCase):
           Scheduler.run(
               lambda c=lit_cond: mux_pytree(c, 10, 30),
               horizon=4,
-              semantics=Semantics.SYNC,
+              timing=Timing.SYNC,
           ),
           [10, 30, 10, 30],
       )
@@ -2489,7 +2489,7 @@ class SyncTest(absltest.TestCase):
           pass
       return om.x, om.y, om.z
 
-    g = scheduler.build_graph(multi_output_match, semantics=Semantics.SYNC)
+    g = scheduler.build_graph(multi_output_match, timing=Timing.SYNC)
     lowered = scheduler.lower_resets(g, check_clocks(g))
     order = scheduler.causal_node_order(lowered)
     groups, member_ids = scheduler._group_sibling_merges(lowered, order)  # pylint: disable=protected-access
@@ -2518,7 +2518,7 @@ class SyncTest(absltest.TestCase):
       return m1, m2
 
     g_dep = scheduler.build_graph(
-        dependent_sibling_merges, semantics=Semantics.SYNC, optimize=False
+        dependent_sibling_merges, timing=Timing.SYNC, optimize=False
     )
     dep_groups, _ = scheduler._group_sibling_merges(  # pylint: disable=protected-access
         g_dep, scheduler.causal_node_order(g_dep)
@@ -2544,7 +2544,7 @@ class SyncTest(absltest.TestCase):
       return m.full, m.short
 
     g_post = scheduler.build_graph(
-        post_sibling_merges, semantics=Semantics.SYNC
+        post_sibling_merges, timing=Timing.SYNC
     )
     post_groups, _ = scheduler._group_sibling_merges(  # pylint: disable=protected-access
         g_post, scheduler.causal_node_order(g_post)
@@ -2562,7 +2562,7 @@ class SyncTest(absltest.TestCase):
       return m1, m2
 
     with self.assertRaises(ExceptionGroup) as cm:
-      Scheduler.run(missing_tag_merges, horizon=2, semantics=Semantics.SYNC)
+      Scheduler.run(missing_tag_merges, horizon=2, timing=Timing.SYNC)
     self.assertTrue(
         any(isinstance(exc, KeyError) for exc in cm.exception.exceptions)
     )

@@ -56,7 +56,7 @@ When [`optimize_graph`](optimization.md) folds or deduplicates a node via
 - `retain_nodes()` prunes dead nodes and transitively cleans dangling alias
   targets.
 - Every structural mutation (`pin_base_clock`, `add_node`, `rewire_node`,
-  `replace_stream`, `retain_nodes`) clears `_lowered_semantics` so
+  `replace_stream`, `retain_nodes`) clears `_lowered_timings` so
   [`builder.lower_resets`](builder.md#lower_resets) idempotence checks never
   serve stale state.
 
@@ -70,7 +70,15 @@ named `merge`, `when`, `fby`, `ifthenelse`, etc.:
 - **Instantaneous vs. delayed edges**: `pre` treats `inputs[0]` as delayed
   (`instantaneous=()`, `delayed=(inputs[0],)`); `fby` treats `inputs[0]` (init)
   as instantaneous and `inputs[1:]` as delayed; all other primitives (including
-  `buffer`) and all `resets` are instantaneous.
+  `buffer`) and all `resets` are instantaneous, except the data input of `post`
+  under `Domain.SCOTT`.
+- **Classification by domain**: `instantaneous_input_streams(domain)` classifies
+  inputs in `domain` (`Domain.KAHN` when omitted, whatever the domain of the
+  node's `Graph`). Under `Domain.SCOTT`, the data input of `post` breaks
+  instantaneous cycles; its `resets` do not. `Graph.predecessors` /
+  `Graph.successors` with `instantaneous_only=True` classify inputs in the
+  domain of the `Graph`. `delayed_input_streams()` takes no domain, so under
+  `Domain.SCOTT` the data input of `post` is in neither list.
 - **Rate-determining inputs (`rate_inputs`)**: `merge` → `(inputs[0],)`
   (selector only); `buffer` → `inputs[1:3]` (`i_p_stream`, `o_p_stream`, whose
   longest common prefix clock determines `node_clk`); `current` →
@@ -129,8 +137,23 @@ reset_depth)` pairs):
   `NodeScope` metadata and prune dead scopes whose nodes, outputs, and child
   scopes are all dead.
 
+### Execution Settings (`timing`, `domain`)
+
+- Every `Graph` stores a `timing` and a `domain` (see
+  [`psyre.common`](common.md#execution-settings-timing--domain)), both
+  type-checked by `Graph.__init__` (`TypeError` unless `timing` is a `Timing`
+  or `None` and `domain` a `Domain`). `timing=None` (the default) leaves the
+  timing unspecified, which runs as `Timing.SYNC`; `domain` defaults to
+  `Domain.KAHN`.
+- `mark_resets_lowered` / `is_resets_lowered_for` key the
+  [`lower_resets`](builder.md#lower_resets) idempotence marks by `Timing`
+  (`_lowered_timings`).
+
 ### Cloning Utilities
 
+- `empty_like()`: Returns an empty `Graph` with the same `timing` and `domain`;
+  `clone_unfinalized()` and `clone_streams()` start from it, so no copy falls
+  back to the default settings.
 - `clone_unfinalized()`: Shallow-copies nodes and metadata while sharing
   `Stream` instances (used by `lower_resets` to preserve stream identity).
 - `clone_streams(exclude_ids=...)`: Allocates fresh detached `Stream` clones
@@ -184,23 +207,26 @@ Re-exported from top-level `psyre`.
   `is_stream_op(*ops)`, `is_static_stream()`, `is_reset_latch()`,
   `builtin_op()`, `arms_at_reset(reset_index)`,
   `prefixes_at_reset(reset_index)`, `scopes_at_reset(reset_index)`,
-  `value_forward_args(args=None)`, `instantaneous_input_streams()`,
+  `value_forward_args(args=None)`,
+  `instantaneous_input_streams(domain=Domain.KAHN)`,
   `delayed_input_streams()`.
 
 ### `Graph`
 
 Re-exported from top-level `psyre`.
 
-- **Attribute & properties**: `semantics: Semantics | None`, `output`,
-  `nodes: tuple[Node, ...]`, `node_scopes: tuple[NodeScope, ...]`,
+- **Constructor**: `Graph(timing: Timing | None = None, *, domain: Domain = Domain.KAHN)`.
+- **Attributes & properties**: `timing: Timing | None`, `domain: Domain`,
+  `output`, `nodes: tuple[Node, ...]`, `node_scopes: tuple[NodeScope, ...]`,
   `streams: tuple[Stream, ...]`, `is_finalized`.
 - **Construction & mutation**: `add_stream(stream)`, `add_node(...)`,
   `add_node_scope(scope)`, `set_stream_node_scopes(stream, scope_ids)`,
   `rewire_node(node, *, inputs, resets=())`, `set_output(output)`,
   `mark_finalized()`, `pin_base_clock(stream)`,
-  `mark_resets_lowered(semantics)`, `add_stream_name(stream, name)`,
+  `mark_resets_lowered(timing)`, `add_stream_name(stream, name)`,
   `replace_stream(old_stream, new_stream)`, `retain_nodes(live_nodes) -> int`.
-- **Cloning**: `clone_unfinalized()`, `clone_streams(*, exclude_ids=frozenset())`,
+- **Cloning**: `empty_like()`, `clone_unfinalized()`,
+  `clone_streams(*, exclude_ids=frozenset())`,
   `remap_arms(scopes, stream_map)`, `copy_node_into(node, stream_map, *, step_func=None, kwargs=None)`.
 - **`@psyre_node` scope queries & unclocked subgraph dump**:
   `find_node_scopes(name=None)`, `resolve_node_scope(scope)`,
@@ -212,7 +238,7 @@ Re-exported from top-level `psyre`.
   `format_subgraph(scope=None, *, recursive=True, indent='')`.
 - **Queries & lookups**: `require_finalized()`, `validate_node(node)`,
   `has_stream(stream)`, `is_base_clock_pinned(stream)`,
-  `is_resets_lowered_for(semantics)`, `is_polymorphic_static(stream)`,
+  `is_resets_lowered_for(timing)`, `is_polymorphic_static(stream)`,
   `is_const_false_reset(stream)`,
   `stream_names(stream)`, `is_explicit_stream_name(stream, name)`,
   `explicit_stream_names()`, `resolve_stream(stream)`,

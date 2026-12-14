@@ -37,8 +37,9 @@ import itertools
 from typing import Any
 
 # pylint: disable=g-importing-member,g-multiple-import
-from psyre import kahn_primitives as _kahn_primitives  # pylint: disable=unused-import
+from psyre import async_primitives as _async_primitives  # pylint: disable=unused-import
 from psyre import sync_primitives as _sync_primitives  # pylint: disable=unused-import
+from psyre import sync_scott_primitives as _sync_scott_primitives  # pylint: disable=unused-import
 from psyre.clock import (
     BASE_CLOCK,
     Clock,
@@ -50,10 +51,11 @@ from psyre.common import (
     ArmScope,
     BlockHandle,
     CapturedEnv,
+    Domain,
     LazyThunk,
     MergeSelector,
     PrepareFn,
-    Semantics,
+    Timing,
     UNREADY,
     WhenSelector,
     active_builder,
@@ -70,6 +72,8 @@ from psyre.common import (
     node_scope_stack,
     prefix_stack,
     pull,
+    require_implemented_domain,
+    require_timing_and_domain,
     reset_stack,
     switch,
     when_selector_matches_const,
@@ -331,12 +335,32 @@ class GraphBuilder:
 
   def __init__(
       self,
-      semantics: Semantics | None = None,
+      timing: Timing | None = None,
       *,
+      domain: Domain = Domain.KAHN,
       graph: Graph | None = None,
   ):
-    """Initializes a fresh Stage-1 GraphBuilder."""
-    self._graph = Graph(semantics=semantics) if graph is None else graph
+    """Initializes a fresh Stage-1 GraphBuilder.
+
+    Args:
+      timing: Timing of a new Graph (`None` runs as `Timing.SYNC`).
+      domain: Domain of a new Graph.
+      graph: Existing Graph to extend; its own `timing` and `domain` apply, and
+        the two arguments above are ignored.
+
+    Raises:
+      TypeError: If `timing` is neither a `Timing` nor `None`, or `domain` is
+        not a `Domain`.
+      NotImplementedError: If the Graph's domain is not implemented under its
+        timing (see `require_implemented_domain`).
+    """
+    require_timing_and_domain(
+        'GraphBuilder', timing, domain, timing_may_be_none=True
+    )
+    self._graph = (
+        Graph(timing=timing, domain=domain) if graph is None else graph
+    )
+    require_implemented_domain(self._graph.timing, self._graph.domain)
     self._pending: dict[int, tuple[tuple[Any, ...], tuple[Any, ...]]] = {}
     self._pending_scopes: list[_PendingNodeScope] = []
     self._scope_by_id: dict[int, _PendingNodeScope] = {}
@@ -361,9 +385,14 @@ class GraphBuilder:
     return self._graph
 
   @property
-  def semantics(self) -> Semantics | None:
-    """Execution semantics configured on the Graph under construction."""
-    return self._graph.semantics
+  def timing(self) -> Timing | None:
+    """Timing configured on the Graph under construction."""
+    return self._graph.timing
+
+  @property
+  def domain(self) -> Domain:
+    """Domain configured on the Graph under construction."""
+    return self._graph.domain
 
   def next_fsm_id(self) -> int:
     """Allocates and returns the next zero-based automaton ID."""
@@ -713,40 +742,40 @@ class GraphBuilder:
 
 
 def _needs_static_input_lowering(
-    node: Node, idx: int, src: Stream, semantics: Semantics
+    node: Node, idx: int, src: Stream, timing: Timing
 ) -> bool:
   """Returns True when polymorphic static port `(node, idx)` needs lowering."""
   return (
       (idx == 0 and node.is_primitive('merge', 'when', 'whennot', 'post'))
       or (idx in (1, 2) and node.is_primitive('buffer'))
-      or (semantics == Semantics.SYNC and not src.is_one_periodic)
+      or (timing is Timing.SYNC and not src.is_one_periodic)
   )
 
 
 def requires_clock_analysis(graph: Graph) -> bool:
-  """Conservative check for subclocked KAHN graphs needing `lower_resets()`.
+  """Conservative check for subclocked ASYNC graphs needing `lower_resets()`.
 
-  Used by `Scheduler` under `Semantics.KAHN` when `clocks=None`
+  Used by `Scheduler` under `Timing.ASYNC` when `clocks=None`
   (`clock_calculus=False`) to reject graphs whose execution depends on
   `lower_resets()` — subclocked stateful resets (which may need ancestor
   latching or a `static_stream` activation carrier), subclocked `current()`
   data inputs, and subclocked polymorphic static inputs that require
   `static_stream` instantiation. Graphs without those dependencies can run
-  under `Semantics.KAHN` without static clock analysis (e.g. co-active
+  under `Timing.ASYNC` without static clock analysis (e.g. co-active
   subclocks such as `clock(c1) >> clock(c2)` vs `clock(c2) >> clock(c1)`, or
   deliberately clock-mismatched streams illustrating token drift). Under
-  `Semantics.SYNC`, static clock analysis (`check_clocks`) and `lower_resets()`
+  `Timing.SYNC`, static clock analysis (`check_clocks`) and `lower_resets()`
   are mandatory.
 
   Args:
     graph: Finalized Psyre `Graph`.
 
   Returns:
-    True when executing `graph` under `Semantics.KAHN` without `lower_resets()`
+    True when executing `graph` under `Timing.ASYNC` without `lower_resets()`
     may skip required reset latching, `current()` lifting, or `static_stream`
     instantiation.
   """
-  if graph.is_resets_lowered_for(Semantics.KAHN):
+  if graph.is_resets_lowered_for(Timing.ASYNC):
     return False
   has_subclocks = any(
       n.is_primitive('when', 'whennot', 'buffer', 'merge') or n.arms
@@ -843,7 +872,7 @@ def requires_clock_analysis(graph: Graph) -> bool:
       continue
     if any(
         graph.is_polymorphic_static(src)
-        and _needs_static_input_lowering(node, idx, src, Semantics.KAHN)
+        and _needs_static_input_lowering(node, idx, src, Timing.ASYNC)
         for idx, src in enumerate(node.inputs)
     ):
       return True
@@ -878,7 +907,7 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
     `reset_latch` + `when`/`whennot` (bypassing the latch when `sel` is a
     constant or an `fby` reset directly by `curr` whose initial tag matches the
     step).
-  * Under `Semantics.SYNC`, every subclocked polymorphic static `Stream` input
+  * Under `Timing.SYNC`, every subclocked polymorphic static `Stream` input
     or reset on `target_clk != BASE_CLOCK` is lowered to a gated
     `static_stream` emitter producing its dense `prefix`/`period` values on
     active ticks and `Absent` on inactive ticks (avoiding wrappers for
@@ -886,7 +915,7 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
     `buffer` predicate port 1 or 2, a stateless node with only static inputs, or
     a stateful node with only static resets needs an explicit `Absent` clock
     carrier).
-  * Under `Semantics.KAHN`, `static_stream` caps port 0 of subclocked
+  * Under `Timing.ASYNC`, `static_stream` caps port 0 of subclocked
     `merge`/`when`/`whennot`/`post` nodes, predicate ports 1 and 2 of subclocked
     `buffer` nodes, stateless nodes whose inputs are all polymorphic static, and
     stateful nodes whose resets are all polymorphic static; any `current` node
@@ -919,8 +948,8 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
     )
   if clocks.graph is not graph:
     raise ValueError('ClockAnalysis belongs to a different Graph.')
-  semantics = graph.semantics or Semantics.SYNC
-  if graph.is_resets_lowered_for(semantics):
+  timing = graph.timing or Timing.SYNC
+  if graph.is_resets_lowered_for(timing):
     return graph
 
   def static_input_ports(node: Node) -> frozenset[int]:
@@ -931,7 +960,7 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
         continue
       if clocks.input_clock(node, idx) == BASE_CLOCK:
         continue
-      if _needs_static_input_lowering(node, idx, src, semantics):
+      if _needs_static_input_lowering(node, idx, src, timing):
         ports.add(idx)
     if (
         not ports
@@ -950,7 +979,7 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
     if node_clk == BASE_CLOCK:
       return frozenset()
     ports: set[int] = set()
-    if semantics == Semantics.SYNC:
+    if timing is Timing.SYNC:
       ports = {
           r_idx
           for r_idx, r_s in enumerate(node.resets)
@@ -983,14 +1012,14 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
   subclock_currents = {
       n.id
       for n in graph.nodes
-      if semantics == Semantics.KAHN
+      if timing is Timing.ASYNC
       and n.is_primitive('current')
       and len(n.inputs) >= 2
       and not graph.is_polymorphic_static(n.inputs[1])
       and clocks.stream_clock(n.inputs[1]) != clocks.node_clock(n)
   }
   subclock_buffers: dict[int, tuple[bool, bool]] = {}
-  if semantics == Semantics.KAHN:
+  if timing is Timing.ASYNC:
     for n in graph.nodes:
       if n.is_primitive('buffer') and len(n.inputs) >= 3:
         n_clk = clocks.node_clock(n)
@@ -1011,11 +1040,11 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
       or subclock_currents
       or subclock_buffers
   ):
-    graph.mark_resets_lowered(semantics)
+    graph.mark_resets_lowered(timing)
     return graph
 
   lowered = graph.clone_unfinalized()
-  builder = GraphBuilder(semantics=semantics, graph=lowered)
+  builder = GraphBuilder(graph=lowered)
   start_idx = len(lowered.nodes)
   derived: dict[tuple[bool, int, Clock], Stream] = {}
   base_bool_consts: dict[bool, Stream] = {}
@@ -1096,12 +1125,12 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
   def lift_subclock_stream(
       src: Stream, target_clk: Clock, src_clk: Clock
   ) -> tuple[Stream, Stream]:
-    """Lifts `src` from `src_clk` to ancestor `target_clk` under KAHN."""
+    """Lifts `src` from `src_clk` to ancestor `target_clk` under ASYNC."""
     # Walks intervening `ClockStep`s bottom-up (`src_clk` -> `target_clk`),
     # nesting complementary `merge` nodes returning `(lifted, present)` where
     # `present` is truthy iff every intervening step activates and `lifted`
     # holds `src` (with a `None` placeholder otherwise). Under finite-horizon
-    # `post` EOF on an inactive subclock tick, `KAHN` gates `b` by `present`
+    # `post` EOF on an inactive subclock tick, `ASYNC` gates `b` by `present`
     # (skipping the dead `lifted` stream and holding), whereas `SYNC` pulls
     # expecting `Absent` and observes `Bottom`.
     key = (src.id, target_clk)
@@ -1487,7 +1516,7 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
             common_pfxs = common_pfxs[: len(max_pfx)]
           u.prefixes = tuple((seg, 0) for seg in common_pfxs)
       lowered.mark_finalized()
-      lowered.mark_resets_lowered(semantics)
+      lowered.mark_resets_lowered(timing)
   finally:
     active_builder.reset(token)
   return lowered
@@ -1496,7 +1525,8 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
 def build_graph(
     main_func: Callable[..., Any],
     *args: Any,
-    semantics: Semantics = Semantics.SYNC,
+    timing: Timing = Timing.SYNC,
+    domain: Domain = Domain.KAHN,
     optimize: bool = True,
     extra_roots: Iterable[Any] | None = None,
     **kwargs: Any,
@@ -1506,19 +1536,32 @@ def build_graph(
   Args:
     main_func: Stage-1 Python callable instantiating Psyre streams and nodes.
     *args: Positional arguments forwarded to `main_func`.
-    semantics: Execution semantics (`Semantics.SYNC` or `Semantics.KAHN`).
+    timing: Whether streams carry `Absent` (`Timing.SYNC` or `Timing.ASYNC`).
+    domain: In which order stream values are computed (`Domain.KAHN`; or
+      `Domain.SCOTT`, implemented under `Timing.SYNC` only).
     optimize: When `True` (default), runs `optimize_graph` after finalization.
     extra_roots: Optional iterable of additional root streams, nodes, or names
       to retain during optimization / dead-code elimination.
-    **kwargs: Keyword arguments forwarded to `main_func`.
+    **kwargs: Keyword arguments forwarded to `main_func`; `timing` and
+      `domain` are arguments of `build_graph` and are not forwarded.
 
   Returns:
     The finalized (and optionally optimized) Stage-1 `Graph`.
 
   Raises:
+    TypeError: If `timing` is neither a `Timing` nor `None`, or `domain` is
+      not a `Domain`.
     RuntimeError: If called re-entrantly inside an active Stage-1 graph build
       or Stage-2 `Scheduler` execution.
+    NotImplementedError: If `domain` is not implemented under `timing`.
   """
+  require_timing_and_domain(
+      'build_graph',
+      timing,
+      domain,
+      timing_may_be_none=True,
+      forwards_kwargs=True,
+  )
   if active_builder.get() is not None:
     raise RuntimeError(
         'Re-entrant build_graph() inside an active Stage-1 graph build is not '
@@ -1529,7 +1572,7 @@ def build_graph(
     raise RuntimeError(
         'build_graph() cannot be called inside an active Stage-2 execution.'
     )
-  builder = GraphBuilder(semantics=semantics)
+  builder = GraphBuilder(timing=timing, domain=domain)
   token = active_builder.set(builder)
   try:
     with CapturedEnv().restore():

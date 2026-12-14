@@ -40,7 +40,7 @@ else:  # pragma: no cover
 from psyre.automaton import automaton, state, until
 from psyre.builder import build_graph
 from psyre.clock import check_clocks
-from psyre.common import Absent, Semantics, fby, ifthenelse, when
+from psyre.common import Absent, Timing, fby, ifthenelse, when
 from psyre.equations import psyre_equations
 from psyre.match import case, match
 from psyre.scheduler import Scheduler
@@ -272,7 +272,7 @@ class PsyreJaxTest(absltest.TestCase):
           a.v = Stream.constant(jnp.array([9.0, 9.0]))
       return {'m': m.out, 'a': a.v, 'sub': pjax.jnp.cos(when(flag, x_dyn))}
 
-    g = build_graph(prog, semantics=Semantics.SYNC, optimize=True)
+    g = build_graph(prog, timing=Timing.SYNC, optimize=True)
     clocks = check_clocks(g)
     ts = Scheduler.run_graph(g, horizon=4, clocks=clocks)
     np.testing.assert_allclose(ts['m'][0], np.sin([0.0, 1.0]), rtol=1e-5)
@@ -287,7 +287,7 @@ class PsyreJaxTest(absltest.TestCase):
     self.assertIs(ts['sub'][1], Absent)
     np.testing.assert_allclose(ts['sub'][2], np.cos([2.0, 3.0]), rtol=1e-5)
 
-    # Same-program KAHN equivalence for merged output.
+    # Same-program ASYNC equivalence for merged output.
     def kahn_prog():
       flag = Stream([True, False, True])
       x = Stream([jnp.array([1.0, 2.0]), jnp.array([3.0, 4.0]),
@@ -300,7 +300,7 @@ class PsyreJaxTest(absltest.TestCase):
           m.out = pjax.jnp.negative(x_dyn)
       return m.out
 
-    k_out = Scheduler.run(kahn_prog, horizon=3, semantics=Semantics.KAHN)
+    k_out = Scheduler.run(kahn_prog, horizon=3, timing=Timing.ASYNC)
     np.testing.assert_allclose(k_out[0], [1.0, 4.0])
     np.testing.assert_allclose(k_out[1], [-3.0, -4.0])
     np.testing.assert_allclose(k_out[2], [25.0, 36.0])
