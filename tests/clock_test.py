@@ -1634,7 +1634,7 @@ class ClockTest(absltest.TestCase):
     self.assertEqual(st_plus, [11, 21, 31, 21, 31, 21, 31])
     self.assertEqual(kt_plus, st_plus)
     # Direct traces of polymorphic static streams return their unclocked dense
-    # sequence `prefix + period*ω`.
+    # sequence `u(v)*`.
     named_s = Scheduler.run_graph(
         s_g, horizon=5, streams=('t_arm', 'f_arm', 'buf_in'), clocks=s_clks
     )
@@ -2940,20 +2940,20 @@ class ClockTest(absltest.TestCase):
         'clock(tag not in {1, 2})',
     )
     self.assertEqual(
-        clks.format_clock(clks.stream_clock(out['empty'])), '(f)*'
+        clks.format_clock(clks.stream_clock(out['empty'])), 'f*'
     )
     self.assertEqual(
         clks.format_clock(clks.stream_clock(out['alt'])), '(tf)*'
     )
     self.assertEqual(
-        clks.format_clock(clks.stream_clock(out['once4'])), 'f4t(f)*'
+        clks.format_clock(clks.stream_clock(out['once4'])), 'f4tf*'
     )
     self.assertEqual(
         clks.format_clock(clks.stream_clock(out['huge'])),
-        'f1000000000t(f)*',
+        'f1000000000tf*',
     )
     self.assertEqual(
-        clks.format_clock(clks.stream_clock(out['emit'])), 'f5(f4t)3(f)*'
+        clks.format_clock(clks.stream_clock(out['emit'])), 'f5(f4t)3f*'
     )
     # Single-step formatting matches directly.
     step = clks.stream_clock(out['pos']).steps[0]

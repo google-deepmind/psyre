@@ -247,7 +247,7 @@ class VisualizeTest(absltest.TestCase):
         self.assertIsNone(el.find(f'{_SVG_NS}polygon'))
     self.assertGreater(checked, 0)
     # Resettable `static_stream` node (`Stream.once(2)` inside `state('S0')`)
-    # renders as a single-bordered white rectangle with `u(v)^ω` in the upper
+    # renders as a single-bordered white rectangle with `u(v)*` in the upper
     # right and the node label aligned center-left.
     self.assertIn('op=static_stream', svg)
     static_nodes = [
@@ -267,7 +267,7 @@ class VisualizeTest(absltest.TestCase):
         if t.get('class') == 'psyre-static-badge'
     ]
     self.assertLen(badges, 1)
-    self.assertEqual(''.join(badges[0].itertext()), 'u(v)ω')
+    self.assertEqual(''.join(badges[0].itertext()), 'u(v)*')
     self.assertEqual(badges[0].get('text-anchor'), 'end')
     labels = [
         t
@@ -1670,9 +1670,9 @@ class VisualizeTest(absltest.TestCase):
       self.assertIn(expected_n, counted_svg)
     self.assertNotIn('unit_fby (n=1)', counted_svg)
 
-    # Static streams rewrite `*k` and `*ω` into SVG `<tspan>` superscripts on
+    # Static streams rewrite `k` and `*` into SVG `<tspan>` superscripts on
     # inline `static_stream` labels and materialized `static_stream_node`s
-    # while keeping plain-text `*k` / `*ω` in DOT.
+    # while keeping plain-text `k` / `*` in DOT.
     def static_prog():
       p = Stream.once(4)
       with reset(Stream([False, True])):
@@ -1681,11 +1681,11 @@ class VisualizeTest(absltest.TestCase):
 
     sg = build_graph(static_prog)
     static_dot = visualize.build_pydot(sg).to_string()
-    self.assertIn('[False]*4+[True]+[False]*ω', static_dot)
+    self.assertIn('[False]4[True][False]*', static_dot)
     s_root = ET.fromstring(visualize.render_svg(sg))
     for kind, expected_exps in (
-        ('static_stream', ['ω', '4', 'ω']),
-        ('static_stream_node', ['2', 'ω']),
+        ('static_stream', ['*', '4', '*']),
+        ('static_stream_node', ['2', '*']),
     ):
       matched = [
           el
@@ -1699,9 +1699,7 @@ class VisualizeTest(absltest.TestCase):
           if t.get('class') in ('psyre-static-badge', 'psyre-port-pin'):
             continue
           raw = ''.join(t.itertext())
-          self.assertNotIn('*ω', raw)
-          self.assertNotIn('*4', raw)
-          self.assertNotIn('*2', raw)
+          self.assertNotIn('^', raw)
           for sp in t.findall(f'{_SVG_NS}tspan'):
             if sp.get('dy') == '-0.36em':
               sup_texts.append(sp.text)
@@ -1709,6 +1707,61 @@ class VisualizeTest(absltest.TestCase):
               has_reset = True
       self.assertCountEqual(sup_texts, expected_exps)
       self.assertTrue(has_reset)
+
+    # Quoted string payloads, custom stream names (even with brackets or inside
+    # inline container writes), and container-write key prefixes are never
+    # rewritten into superscripts, while genuine static sequences still are.
+    class _KeyWithParens:
+
+      def __repr__(self) -> str:
+        return 'key(0)1'
+
+    def quoted_static_prog():
+      s_const = Stream('f(x)2')
+      s_seq = Stream(['f(x)2', 'y'])
+      inline_named = Stream([1, 2], name='pe[0]1')
+      mem = Stream.constant({}, name='mem[0]1')
+      mem[0] = Stream([1, 2], name='pe(0)1')
+      mem[1] = Stream([1, 2], name='pe[1]2')
+      mem[_KeyWithParens()] = Stream.once(2)
+      with reset(Stream([False, True])):
+        reset_named = Stream([1, 2], name='node[0]1')
+      return s_const, s_seq, inline_named, mem[0], mem[1], reset_named
+
+    q_root = ET.fromstring(
+        visualize.render_svg(build_graph(quoted_static_prog, optimize=False))
+    )
+    sup_by_label = {}
+    for el in q_root.iter(f'{_SVG_NS}g'):
+      if el.get('class') != 'node':
+        continue
+      for t in el.findall(f'.//{_SVG_NS}text'):
+        if t.get('class') in ('psyre-static-badge', 'psyre-port-pin'):
+          continue
+        raw = ''.join(t.itertext())
+        sups = [
+            sp.text
+            for sp in t.findall(f'{_SVG_NS}tspan')
+            if sp.get('dy') == '-0.36em'
+        ]
+        sup_by_label.setdefault(raw, []).extend(sups)
+    for untouched in (
+        "'f(x)2'",
+        'pe[0]1',
+        'node[0]1',
+        'mem[0]1',
+        '[0]=pe(0)1',
+        '[1]=pe[1]2',
+    ):
+      self.assertIn(untouched, sup_by_label)
+      self.assertEqual(sup_by_label[untouched], [], msg=untouched)
+    for formatted, expected_sups in (
+        ("['f(x)2']['y']*", ['*']),
+        ('[False][True]*', ['*']),
+        ('[key(0)1]=[False]2[True][False]*', ['2', '*']),
+    ):
+      self.assertIn(formatted, sup_by_label)
+      self.assertEqual(sup_by_label[formatted], expected_sups, msg=formatted)
 
   def test_boolean_logic_gate_shapes_preserve_symbols(self):
     def gate_prog():
@@ -2195,7 +2248,7 @@ class VisualizeTest(absltest.TestCase):
     )
     svg = visualize.render_svg(g)
     self.assertIn('((0.0, 0.0, 0.0, 0.0), …)', svg)
-    self.assertIn('[True, False, True, False, …]+[False]', svg)
+    self.assertIn('[True, False, True, False, …][False]', svg)
 
   def test_setitem_collapsed_static_writes_and_shared_container(self):
     def prog():

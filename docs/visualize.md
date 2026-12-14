@@ -126,7 +126,8 @@ without a live Python kernel:
   `ifthenelse`, `prefix_sum`, `buffer`, `counter`, IEEE logic gates for
   `__and__` (`and_gate`), `__or__` (`or_gate`), and `__invert__` (`not_gate`)
   retaining `∧`/`∨`/`¬` inside, boxless inline `static_stream`, and
-  single-bordered white `static_stream_node` with upper-right `u(v)ω`). Aggregate hierarchies use light pink (`STYLE_AGGREGATE` /
+  single-bordered white `static_stream_node` with upper-right `u(v)*`).
+  Aggregate hierarchies use light pink (`STYLE_AGGREGATE` /
   `STYLE_AGGREGATE_CLUSTER`). Primitive identity is checked via
   `node.is_primitive(...)` rather than `node.op` string comparison so user
   functions sharing built-in names are not misstyled.

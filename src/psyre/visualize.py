@@ -373,6 +373,25 @@ def _format_static_stream(stream: stream_lib.Stream) -> str:
   return '' if spec is None else spec.format_compact()
 
 
+def _has_static_seq_exp(stream: stream_lib.Stream) -> bool:
+  """Returns True when `_format_static_stream(stream)` carries `k`/`*`."""
+  spec = stream.static_sequence
+  return spec is not None and not spec.is_one_periodic
+
+
+def _node_displays_static_seq(node: graph_lib.Node, local: str) -> bool:
+  """Returns True when `node`'s display name is a non-1-periodic sequence."""
+  if not node.is_static_stream() or (local or node.op) != 'static_stream':
+    return False
+  src = node.kwargs.get('source')
+  return isinstance(src, stream_lib.Stream) and _has_static_seq_exp(src)
+
+
+def _static_seq_prefix_offset(prefix: str) -> int:
+  """Returns the character offset on the last line after `prefix`."""
+  return len(prefix.rsplit('\n', 1)[-1].replace('\r', ''))
+
+
 def _encode_scope_prefix(prefixes: Sequence[str]) -> str:
   if not prefixes:
     return ''
@@ -1216,23 +1235,37 @@ def _net_ref_label(
     *,
     short: bool = False,
     proj_idx: int | None = None,
-) -> str:
-  """Formats a compact schematic net-reference badge label for `stream`."""
+    static_seq_disp_nids: frozenset[int] = frozenset(),
+) -> tuple[str, int | None]:
+  """Formats a schematic net-reference badge label and static-seq offset."""
   explicit = stream_names.get(stream.id, '')
   if prod is not None:
+    is_static_seq = False
     if explicit:
       base = explicit
     elif proj_idx is not None:
       base = f'{disp_names[prod.id]}[{proj_idx}]'
+      is_static_seq = prod.id in static_seq_disp_nids
     else:
       base = disp_names[prod.id]
+      is_static_seq = prod.id in static_seq_disp_nids
     if short:
-      return f'↪ {base.rsplit("/", 1)[-1]}'
+      tail = base if is_static_seq else base.rsplit('/', 1)[-1]
+      return f'↪ {tail}', (2 if is_static_seq else None)
     if collapsed_disp:
-      return f'↪ {collapsed_disp}.{base.removeprefix(f"{collapsed_disp}/")}'
-    return f'↪ {base}#{prod.id}'
+      pfx = f'↪ {collapsed_disp}.'
+      tail = (
+          base if is_static_seq else base.removeprefix(f'{collapsed_disp}/')
+      )
+      return (
+          f'{pfx}{tail}',
+          (_static_seq_prefix_offset(pfx) if is_static_seq else None),
+      )
+    return f'↪ {base}#{prod.id}', (2 if is_static_seq else None)
+  if not explicit and _has_static_seq_exp(stream):
+    return f'↪ {_format_static_stream(stream)}', 2
   fallback = _format_static_stream(stream) if stream.static else ''
-  return f'↪ {explicit or fallback or f"S_{stream.id}"}'
+  return f'↪ {explicit or fallback or f"S_{stream.id}"}', None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1339,6 +1372,7 @@ class _GraphVizContext:
     self.act_by_nid: dict[int, tuple[clock.ClockStep, ...]] = {}
     self.nid_to_bit: dict[int, int] = {}
     unnamed_consts: set[int] = set()
+    static_seq_disp_nids: set[int] = set()
 
     def record_const(s: stream_lib.Stream) -> None:
       if (
@@ -1364,6 +1398,8 @@ class _GraphVizContext:
       )
       self.local_name_by_nid[node.id] = local
       self.disp_name_by_nid[node.id] = disp
+      if _node_displays_static_seq(node, local):
+        static_seq_disp_nids.add(node.id)
       self.full_name_by_nid[node.id] = f'{dec_pfx}/{disp}' if dec_pfx else disp
       self.act_by_nid[node.id] = self.clocks.node_clock(node).steps
       for port_idx, s in enumerate(node.inputs):
@@ -1390,6 +1426,7 @@ class _GraphVizContext:
       record_const(out_s)
 
     self.unnamed_const_sids = frozenset(unnamed_consts)
+    self.static_seq_disp_nids = frozenset(static_seq_disp_nids)
     self.fsm_prefixes = list(self.descendant_nodes)
     self.fsm_prefix_index = {pfx: i for i, pfx in enumerate(self.fsm_prefixes)}
     self.descendant_node_ids = {
@@ -1717,6 +1754,7 @@ class _DotBuilder:
     self.fsm_box_by_dom_id: dict[str, str] = {}
     self.fsm_cluster_by_dom_id: dict[str, str] = {}
     self.static_edge_to_node: dict[str, str] = {}
+    self.static_seq_start_by_dom_id: dict[str, int] = {}
     self.reversed_edge_ids: set[str] = set()
     self.containers: dict[tuple[str, tuple[clock.ClockStep, ...]], Any] = {}
     self._next_act_idx = 0
@@ -1818,6 +1856,7 @@ class _DotBuilder:
       fsm_pfx: str | None = None,
       peripheries: str = '',
       num_left_inputs: int = 0,
+      static_exp_start: int | None = None,
   ) -> str:
     """Adds a styled terminal/badge node and records its DOM metadata."""
     dom_id = f'psyre_{dot_name}'
@@ -1836,6 +1875,8 @@ class _DotBuilder:
       self.net_by_dom_id[dom_id] = net_key
     if fsm_pfx is not None:
       self.fsm_box_by_dom_id[dom_id] = fsm_pfx
+    if static_exp_start is not None:
+      self.static_seq_start_by_dom_id[dom_id] = static_exp_start
     return dot_name
 
   def _add_reset_edge(
@@ -1919,6 +1960,7 @@ class _DotBuilder:
         fsm_box_by_dom_id=self.fsm_box_by_dom_id,
         fsm_cluster_by_dom_id=self.fsm_cluster_by_dom_id,
         static_edge_to_node=self.static_edge_to_node,
+        static_seq_start_by_dom_id=self.static_seq_start_by_dom_id,
         reversed_edge_ids=frozenset(self.reversed_edge_ids),
         reset_edge_ids=frozenset(self.reset_edge_ids),
         round_edge_corners=self.opts.splines == 'rounded',
@@ -2014,6 +2056,7 @@ class _DotBuilder:
       *,
       net_key: str,
       fsm_pfx: str | None = None,
+      static_exp_start: int | None = None,
   ) -> str:
     """Records metadata for a port self-loop stub materialized in SVG."""
     dom_id = f'psyre_{dot_name}'
@@ -2024,6 +2067,8 @@ class _DotBuilder:
     self.net_by_dom_id[dom_id] = net_key
     if fsm_pfx is not None:
       self.fsm_box_by_dom_id[dom_id] = fsm_pfx
+    if static_exp_start is not None:
+      self.static_seq_start_by_dom_id[dom_id] = static_exp_start
     self._max_grid_stub_chars = max(self._max_grid_stub_chars, len(label))
     return dot_name
 
@@ -2044,7 +2089,7 @@ class _DotBuilder:
     ctx = self.ctx
     dec_pfx = ctx.decoded_pfx_by_pfx[collapsed_pfx] if collapsed_pfx else None
     proj_idx = ctx.stream_proj_index.get(stream.id)
-    ref_label = _net_ref_label(
+    ref_label, static_exp_start = _net_ref_label(
         stream,
         prod,
         ctx.stream_names,
@@ -2052,6 +2097,7 @@ class _DotBuilder:
         dec_pfx,
         short=virtual,
         proj_idx=proj_idx,
+        static_seq_disp_nids=ctx.static_seq_disp_nids,
     )
     if prod is not None:
       src_key = collapsed_box_dot or f'n_{prod.id}'
@@ -2074,11 +2120,24 @@ class _DotBuilder:
     )
     if virtual:
       return self._register_virtual_stub(
-          ref_dot, ref_label, palette[2], info, net_key=net_key, fsm_pfx=fsm_pfx
+          ref_dot,
+          ref_label,
+          palette[2],
+          info,
+          net_key=net_key,
+          fsm_pfx=fsm_pfx,
+          static_exp_start=static_exp_start,
       )
     return self._add_terminal(
-        container, ref_dot, ref_label, palette, info,
-        compact=True, net_key=net_key, fsm_pfx=fsm_pfx,
+        container,
+        ref_dot,
+        ref_label,
+        palette,
+        info,
+        compact=True,
+        net_key=net_key,
+        fsm_pfx=fsm_pfx,
+        static_exp_start=static_exp_start,
     )
 
   def _add_inline_static_node(
@@ -2089,6 +2148,8 @@ class _DotBuilder:
       text_color: str,
       tip: str,
       net_key: str,
+      *,
+      static_exp_start: int | None = None,
   ) -> str:
     """Emits a boxless inline static-stream/constant node and its metadata."""
     c_dom = f'psyre_{c_dot}'
@@ -2111,6 +2172,8 @@ class _DotBuilder:
     )
     self.info_by_dom_id[c_dom] = tip
     self.net_by_dom_id[c_dom] = net_key
+    if static_exp_start is not None:
+      self.static_seq_start_by_dom_id[c_dom] = static_exp_start
     return c_dot
 
   def _resolve_source(
@@ -2133,6 +2196,9 @@ class _DotBuilder:
       s_name = ctx.stream_names.get(stream.id, '')
       seq_str = _format_static_stream(stream)
       c_label = s_name or seq_str
+      static_exp_start = (
+          0 if (not s_name and _has_static_seq_exp(stream)) else None
+      )
       if stream.id in ctx.unnamed_const_sids:
         c_tip = f'constant={c_label} | stream=S_{stream.id} | clock={s_clk}'
         text_color = gui.STYLE_CONST[2]
@@ -2145,10 +2211,21 @@ class _DotBuilder:
         text_color = gui.STYLE_INPUT[2]
       if virtual:
         return self._register_virtual_stub(
-            c_dot, c_label, text_color, c_tip, net_key=f'in_{stream.id}'
+            c_dot,
+            c_label,
+            text_color,
+            c_tip,
+            net_key=f'in_{stream.id}',
+            static_exp_start=static_exp_start,
         )
       return self._add_inline_static_node(
-          local_container, c_dot, c_label, text_color, c_tip, f'in_{stream.id}'
+          local_container,
+          c_dot,
+          c_label,
+          text_color,
+          c_tip,
+          f'in_{stream.id}',
+          static_exp_start=static_exp_start,
       )
     src_dot = f'in_{stream.id}'
     if stream.id not in self.ext_sources:
@@ -2622,6 +2699,8 @@ class _DotBuilder:
       p_node = self._node(f'n_{node.id}', **node_attrs)
       dom_id = f'psyre_n_{node.id}'
       self.shape_specs[dom_id] = spec
+      if node.id in ctx.static_seq_disp_nids:
+        self.static_seq_start_by_dom_id[dom_id] = 0
       self.info_by_dom_id[dom_id] = tooltip
       self.signature_by_dom_id[dom_id] = full_sig
       self.net_by_dom_id[dom_id] = f'n_{node.id}'
@@ -2977,11 +3056,17 @@ class _DotBuilder:
             else f' | stream=S_{val_s.id} | clock={ctx.stream_clock_str(val_s)}'
         )
         if is_inline:
+          key_prefix = f'[{key_lbl}]='
           if val_s is None:
             val_text = info.val_static_label
+            val_exp_start = None
           else:
-            val_text = (
-                ctx.stream_names.get(val_s.id) or _format_static_stream(val_s)
+            val_name = ctx.stream_names.get(val_s.id)
+            val_text = val_name or _format_static_stream(val_s)
+            val_exp_start = (
+                _static_seq_prefix_offset(key_prefix)
+                if (not val_name and _has_static_seq_exp(val_s))
+                else None
             )
           edge_tip = (
               f'write[{key_lbl}]={val_text} -> {label} | '
@@ -2990,10 +3075,11 @@ class _DotBuilder:
           src_ep = self._add_inline_static_node(
               self.dot,
               f'c_sw_{w.id}',
-              f'[{key_lbl}]={val_text}',
+              f'{key_prefix}{val_text}',
               text_color,
               edge_tip,
               f'in_{val_s.id}' if val_s is not None else f'c_sw_{w.id}',
+              static_exp_start=val_exp_start,
           )
           edge_label = ''
           is_back = is_self = False
@@ -3047,6 +3133,9 @@ class _DotBuilder:
           net_key=target_dot,
           peripheries='2',
           num_left_inputs=num_left_in,
+          static_exp_start=(
+              0 if (not s_name and _has_static_seq_exp(stream)) else None
+          ),
       )
 
       use_left_ports = self.opts.rankdir == 'LR' and num_left_in >= 2
@@ -3595,11 +3684,19 @@ class _DotBuilder:
       edge_color: str,
       penwidth: str,
       fsm_pfx: str | None = None,
+      static_exp_start: int | None = None,
   ) -> None:
     """Emits an outgoing net-reference badge attached to `src_key`."""
     self._add_terminal(
-        container, out_ref_dot, ref_label, palette, out_tip,
-        compact=True, net_key=src_key, fsm_pfx=fsm_pfx,
+        container,
+        out_ref_dot,
+        ref_label,
+        palette,
+        out_tip,
+        compact=True,
+        net_key=src_key,
+        fsm_pfx=fsm_pfx,
+        static_exp_start=static_exp_start,
     )
     self._add_edge(
         container,
@@ -3630,12 +3727,13 @@ class _DotBuilder:
         only_sid = next(iter(streams_dict))
         only_stream = ctx.stream_by_sid.get(only_sid, out_s)
         only_proj = ctx.stream_proj_index.get(only_sid)
-        base_label = _net_ref_label(
+        base_label, static_exp_start = _net_ref_label(
             only_stream,
             node,
             ctx.stream_names,
             ctx.disp_name_by_nid,
             proj_idx=only_proj,
+            static_seq_disp_nids=ctx.static_seq_disp_nids,
         )
         ref_label = (
             base_label if total_refs <= 1 else f'{base_label} (×{total_refs})'
@@ -3647,8 +3745,12 @@ class _DotBuilder:
             f'clock={ctx.stream_clock_str(only_stream)}'
         )
       else:
-        base_label = _net_ref_label(
-            out_s, node, ctx.stream_names, ctx.disp_name_by_nid
+        base_label, static_exp_start = _net_ref_label(
+            out_s,
+            node,
+            ctx.stream_names,
+            ctx.disp_name_by_nid,
+            static_seq_disp_nids=ctx.static_seq_disp_nids,
         )
         ref_label = f'{base_label} ({num_streams} outs, ×{total_refs})'
         out_tip = (
@@ -3666,6 +3768,7 @@ class _DotBuilder:
           out_tip=out_tip,
           edge_color='#7C3AED' if is_fby else '#475569',
           penwidth='1.3',
+          static_exp_start=static_exp_start,
       )
     for pfx in self.active_collapsed:
       box_dot = self.box_dot_by_prefix[pfx]

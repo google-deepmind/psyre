@@ -64,14 +64,14 @@ pass:
      `tick`, optional `max` or `%`, and `rst`) and the node's display name
      (`psyre-counter-label`) centered in the remaining space.
    - `static_stream`: Strips box `<polygon>`/`<path>` strokes on inline
-     producer-less static sources, leaving clean boxless label text with `*k`
-     and `*ω` repetitions rewritten as `<tspan>` superscripts (including
+     producer-less static sources, leaving clean boxless label text with `k`
+     and `*` repetitions rewritten as `<tspan>` superscripts (including
      virtual 2D-grid stubs).
    - `static_stream_node`: Materialized `static_stream` op nodes render as a
      single-bordered white rectangle (`STYLE_STATIC_STREAM`,
      `data-psyre-shape="static-stream-rect"`) with the node name left-aligned
-     at center-left (`*k`/`*ω` rendered as `<tspan>` superscripts when
-     showing a sequence) and a `u(v)ω` superscript badge (`psyre-static-badge`)
+     at center-left (`k`/`*` rendered as `<tspan>` superscripts when
+     showing a sequence) and a `u(v)*` superscript badge (`psyre-static-badge`)
      in the upper-right corner.
    - `other`: Ordinary/double-bordered nodes (shifting labels right of left-side
      reset pins when present).
@@ -207,7 +207,9 @@ class SchematicView:
     fsm_box_by_dom_id: Mapping[str, str] = ...
     fsm_cluster_by_dom_id: Mapping[str, str] = ...
     static_edge_to_node: Mapping[str, str] = ...
+    static_seq_start_by_dom_id: Mapping[str, int] = ...
     reversed_edge_ids: frozenset[str] = frozenset()
+    reset_edge_ids: frozenset[str] = frozenset()
     round_edge_corners: bool = False
 ```
 

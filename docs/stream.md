@@ -156,7 +156,7 @@ class Stream:
     non-`Stream` first-order value verbatim as a 1-periodic constant without
     unpacking `list` or `StaticWord` (`TypeError` on `Stream`).
   - `Stream.periodic(prefix: Any, period: Any, name: str = '') -> Stream`:
-    Constructs an eventually periodic static stream `prefix + period^ω`.
+    Constructs an eventually periodic static stream `u(v)*`.
   - `Stream.once(k: int, *, name: str = '') -> Stream`: `O(1)` symbolic boolean
     impulse stream (`True` at active tick `k >= 0`, `False` elsewhere; becomes a
     resettable `static_stream` node inside `with reset(...)`).

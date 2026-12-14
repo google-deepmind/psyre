@@ -2197,7 +2197,7 @@ class GraphTest(absltest.TestCase):
     big_k = 10**8
     huge_k = 10**9
 
-    # (v^k)^ω reduces to v^ω; trailing copies of 1-periodic period trim in O(1).
+    # (vk)* reduces to v*; trailing copies of 1-periodic period trim in O(1).
     seq_rep = StaticSequence(
         EMPTY_WORD, repeat(StaticWord([1, 2]), big_k)
     )
@@ -2229,8 +2229,26 @@ class GraphTest(absltest.TestCase):
         list(s_huge.prefix[huge_k - 2 : huge_k + 1]),
         [False, False, True],
     )
-    self.assertIn(str(huge_k), str(s_huge))
-    self.assertIn(str(huge_k), s_huge.static_sequence.format_compact())
+    self.assertEqual(
+        s_huge.static_sequence.format_compact(),
+        f'[False]{huge_k}[True][False]*',
+    )
+    self.assertIn(f'[False]{huge_k}[True][False]*', str(s_huge))
+    self.assertEqual(
+        str(StaticSequence.from_parts([10, 20], [30])), '[10, 20][30]*'
+    )
+    self.assertEqual(
+        str(StaticSequence.from_parts([], repeat(False, 2) + True)),
+        '([False]2[True])*',
+    )
+    self.assertEqual(
+        str(
+            StaticSequence.from_parts(
+                repeat(repeat(False, 2) + True, 3), [False]
+            )
+        ),
+        '([False]2[True])3[False]*',
+    )
     self.assertTrue(s_huge.static_sequence.is_bool())
 
     def big_once_prog():
@@ -2408,7 +2426,7 @@ class GraphTest(absltest.TestCase):
 
   def test_repeated_non_one_periodic_pattern_sync_kahn_and_reset(self):
     def pattern_prog():
-      # Periodic word built with grammar: ([False]*2 + [True])*ω
+      # Periodic word built with grammar: ([False]2[True])*
       cyc = Stream.periodic([], repeat(False, 2) + True)
       # Nested repetition prefix + periodic suffix inside reset scope.
       rst = Stream.periodic([], repeat(False, 4) + True)

@@ -118,16 +118,16 @@ visualization metadata all share one unified clock expression syntax:
 | Construct | Clock Syntax | Example |
 |---|---|---|
 | Base clock (`BASE_CLOCK`) | `base` | `base` (identity of `>>`, omitted when refined) |
-| Empty / never-active clock | `(f)*` | `(f)*` (absorbing zero of `>>`) |
+| Empty / never-active clock | `f*` | `f*` (absorbing zero of `>>`) |
 | Polymorphic clock variable | `?a`, `?b`, … | `?a` (renumbered locally per signature) |
 | Boolean dependent step | `clock(c)` / `clock(~c)` | `clock(c1)`, `clock(~valid)` |
 | Tagged / enum step | `clock(s == C)` / `clock(s != C)` / `clock(s in {…})` / `clock(s not in {…})` | `clock(train/pns == 'GRAD_DESCENT')` |
-| Anonymous boolean periodic word | Symbolic `u(v)*` in `O(\|DAG\|)` time | `(tf)*`, `f4t(f)*`, `f5(f4t)3(f)*` |
+| Anonymous boolean periodic word | Symbolic `u(v)*` in `O(\|DAG\|)` time | `(tf)*`, `f4tf*`, `f5(f4t)3f*` |
 | Nested subclock chaining | `>>` (associative right-chaining) | `clock(train/pns == 'GRAD_DESCENT') >> clock(c1)` |
 | DCE-pruned output port | `<pruned>` | `row_out: <pruned>` |
 
 Anonymous boolean periodic streams created inside `with reset(r):` (`static_stream`
-nodes) still format as periodic words (`(tf)*`, `f4t(f)*`)—understood as
+nodes) still format as periodic words (`(tf)*`, `f4tf*`)—understood as
 "periodic up to the next reset"—while clock unification continues to key on
 distinct selector stream IDs so differently-reset sequences never unify.
 
@@ -254,7 +254,7 @@ Immutable query table returned by `check_clocks(graph)`:
   in unified syntax (`clock(c)`, `clock(~c)`, `clock(s == C)`, or a symbolic
   periodic boolean word `u(v)*`).
 - `format_clock_expr(clk, *, graph=None, var_map=None) -> str`: Formats a full
-  `Clock` in unified syntax (`base`, `(f)*`, `?a`, or `>>`-chained steps).
+  `Clock` in unified syntax (`base`, `f*`, `?a`, or `>>`-chained steps).
 - `PortClock`: Frozen dataclass describing one port on a `@psyre_node` boundary
   (`name`, `stream`, `clock`, `clock_expr`, `is_live=True`, `static_repr=''`).
 - `SubgraphStreamInfo`: Frozen dataclass describing one stream in a subgraph

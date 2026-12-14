@@ -15,9 +15,10 @@
 
 Finite-word grammar: `S ::= w | S * k | S1 + S2` (`k >= 0` integer, total word
 length bounded by `MAX_WORD_LENGTH = 2**31 - 1`).
-Infinite sequences (`StaticSequence`): `prefix + period*ω` where both `prefix`
-and the non-empty `period` are `StaticWord` expressions evaluated symbolically
-without expanding `S * k` repetitions (`O(1)` for `once(k)` impulses).
+Infinite sequences (`StaticSequence`): `u(v)*` (prefix `u` juxtaposed with
+non-empty repeating `period` `v`) where both `prefix` and `period` are
+`StaticWord` expressions evaluated symbolically without expanding `Sk`
+repetitions (`O(1)` for `once(k)` impulses).
 `StaticWord.__eq__` and `StaticSequence.__eq__` compare normalized ASTs
 structurally in `O(|DAG|)` time.
 """
@@ -435,7 +436,7 @@ class RepeatWord(StaticWord):
     inner = self.inner.format_word(
         item_fmt=item_fmt, max_items=max_items, parenthesize_concat=True
     )
-    return f'{inner}*{self.count_n}'
+    return f'{inner}{self.count_n}'
 
 
 class ConcatWord(StaticWord):
@@ -481,11 +482,11 @@ class ConcatWord(StaticWord):
       parenthesize_concat: bool = False,
   ) -> str:
     shown_p = self.parts[:max_items] if max_items is not None else self.parts
-    body = '+'.join(
+    body = ''.join(
         p.format_word(item_fmt=item_fmt, max_items=max_items) for p in shown_p
     )
     if max_items is not None and len(self.parts) > max_items:
-      body = f'{body}+…'
+      body = f'{body}…'
     return f'({body})' if parenthesize_concat else body
 
 
@@ -643,7 +644,7 @@ def _trim_trailing(
 
 
 class StaticSequence:
-  """Eventually periodic infinite sequence `prefix + period*ω`."""
+  """Eventually periodic infinite sequence `u(v)*` (`prefix` + `period*`)."""
 
   __hash__ = None  # type: ignore[assignment]
   __slots__ = ('prefix', 'period', '_is_one_periodic', '_const_value')
@@ -675,7 +676,7 @@ class StaticSequence:
 
   @classmethod
   def from_parts(cls, prefix: Any, period: Any) -> StaticSequence:
-    """Builds `prefix + period*ω` validating both words."""
+    """Builds `prefix` followed by `period*`, validating both words."""
     # Validate `period` before `prefix` so `Stream(existing, period=thunk)`
     # reports the unresolved `LazyThunk` before rejecting the `Stream` prefix.
     per = _as_word(period, label='Static stream period')
@@ -710,7 +711,7 @@ class StaticSequence:
 
   @classmethod
   def constant(cls, value: Any) -> StaticSequence:
-    """Builds a 1-periodic constant sequence `[value]*ω` without unpacking."""
+    """Builds a 1-periodic constant sequence `[value]*` without unpacking."""
     _validate_atom(value, 'Stream value')
     return cls(EMPTY_WORD, LiteralWord((value,)))
 
@@ -725,7 +726,7 @@ class StaticSequence:
 
   @property
   def is_one_periodic(self) -> bool:
-    """True when this sequence repeats a single constant value (`[v]*ω`)."""
+    """True when this sequence repeats a single constant value (`[v]*`)."""
     return self._is_one_periodic
 
   @property
@@ -786,17 +787,16 @@ class StaticSequence:
       item_fmt: Callable[[Any], str] = _format_atom_str,
       max_items: int | None = None,
   ) -> str:
-    """Formats `prefix + period*ω` using `item_fmt` and optional `max_items`."""
-    pfx = ''
-    if self.prefix.length > 0:
-      pfx_str = self.prefix.format_word(
-          item_fmt=item_fmt, max_items=max_items
-      )
-      pfx = f'{pfx_str}+'
+    """Formats `prefix` + `period*` using `item_fmt` and optional `max_items`."""
+    pfx = (
+        self.prefix.format_word(item_fmt=item_fmt, max_items=max_items)
+        if self.prefix.length > 0
+        else ''
+    )
     per = self.period.format_word(
         item_fmt=item_fmt, max_items=max_items, parenthesize_concat=True
     )
-    return f'{pfx}{per}*ω'
+    return f'{pfx}{per}*'
 
   def format_compact(
       self, *, max_tag_len: int = 10, max_items: int = 4

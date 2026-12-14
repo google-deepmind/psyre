@@ -7,11 +7,12 @@ equivalence, and the resettable Stage-2 `static_stream` kernel.
 ## Overview & Role
 
 Static streams in Psyre represent infinite, eventually periodic sequences of the
-form `prefix + period^ω`. Naively expanding repeated patterns (such as
-`Stream.once(10**9)` or long padded testbench schedules) into Python lists would
-consume `O(k)` time and memory. `psyre.static_stream` backs every static
-[`Stream`](stream.md) with a compact symbolic grammar that keeps construction,
-indexing, slicing, and iteration efficient regardless of repetition counts.
+form `u(v)*` (`prefix` juxtaposed with repeating `period*`). Naively expanding
+repeated patterns (such as `Stream.once(10**9)` or long padded testbench
+schedules) into Python lists would consume `O(k)` time and memory.
+`psyre.static_stream` backs every static [`Stream`](stream.md) with a compact
+symbolic grammar that keeps construction, indexing, slicing, and iteration
+efficient regardless of repetition counts.
 
 This module also centralizes:
 
@@ -99,11 +100,11 @@ normalization or compiler folding:
 `StaticSequence(prefix, period)` requires `period.length > 0` (`ValueError`) and
 canonicalizes three invariants on construction:
 
-1. Unwraps outer `RepeatWord` wrappers on `period` (`(S * k)^ω = S^ω`).
+1. Unwraps outer `RepeatWord` wrappers on `period` (`(Sk)* = S*`).
 2. Collapses any uniform multi-element `period` to a length-1 `LiteralWord`.
 3. When `period.length == 1`, trims all trailing matching atoms from `prefix`
-   via DAG-memoized `_trim_trailing` so `[v, v] + [v]^ω` normalizes to
-   1-periodic `EMPTY_WORD + [v]^ω`.
+   via DAG-memoized `_trim_trailing` so `[v, v][v]*` normalizes to
+   1-periodic `[v]*`.
 
 `StaticSequence.once(k)` builds `word_concat(repeat(False, k), True)` followed by
 `LiteralWord((False,))` in **`O(1)`** time and space, even for `k = 10**9`.

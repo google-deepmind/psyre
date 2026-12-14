@@ -131,7 +131,7 @@ class ClockStep:
 
   def __str__(self) -> str:
     if not self.is_boolean and not self.values:
-      return 'base' if self.negated else '(f)*'
+      return 'base' if self.negated else 'f*'
     sel = self.selector_label or f'S_{self.selector.id}'
     if self.is_boolean and not self.negated and len(self.values) == 1:
       ((_, truth),) = tuple(self.values)
@@ -236,8 +236,8 @@ class Clock:
       parts.append(self.var)
     for step in self.steps:
       step_str = str(step)
-      if step_str == '(f)*':
-        return '(f)*'
+      if step_str == 'f*':
+        return 'f*'
       if step_str == 'base':
         continue
       parts.append(step_str)
@@ -300,9 +300,9 @@ def _render_bool_tokens(tokens: Sequence[tuple[str, int]]) -> str:
 def _format_bool_static_sequence(
     seq: StaticSequence, *, negated: bool = False
 ) -> str:
-  """Formats a boolean `StaticSequence` as `base`, `(f)*`, or `u(v)*`."""
+  """Formats a boolean `StaticSequence` as `base`, `f*`, or `u(v)*` / `uv*`."""
   if seq.is_one_periodic:
-    return 'base' if (bool(seq.const_value) != negated) else '(f)*'
+    return 'base' if (bool(seq.const_value) != negated) else 'f*'
   u_ok, u_val = seq.period.uniform_value()
   if u_ok:
     per_str = 't' if (bool(u_val) != negated) else 'f'
@@ -310,12 +310,13 @@ def _format_bool_static_sequence(
     per_tokens: list[tuple[str, int]] = []
     _collect_bool_word_tokens(seq.period, negated=negated, out=per_tokens)
     per_str = _render_bool_tokens(per_tokens)
+  per_fmt = f'{per_str}*' if len(per_str) == 1 else f'({per_str})*'
   if seq.prefix.length == 0:
-    return f'({per_str})*'
+    return per_fmt
   pfx_tokens: list[tuple[str, int]] = []
   _collect_bool_word_tokens(seq.prefix, negated=negated, out=pfx_tokens)
   pfx_str = _render_bool_tokens(pfx_tokens)
-  return f'{pfx_str}({per_str})*'
+  return f'{pfx_str}{per_fmt}'
 
 
 def _has_explicit_selector_name(graph: Graph, stream: Stream) -> bool:
@@ -355,8 +356,8 @@ def format_clock_step_expr(
     * Positive boolean stream `c`: `'clock(c)'`
     * Negated boolean stream `c`: `'clock(~c)'`
     * Tagged selector `s == Mode.WS`: `'clock(s == Mode.WS)'`
-    * Anonymous periodic boolean static stream: `'f5(f4t)3(f)*'`, `'(tf)*'`,
-      `'(f)*'`, `'base'`
+    * Anonymous periodic boolean static stream: `'f5(f4t)3f*'`, `'(tf)*'`,
+      `'f*'`, `'base'`
 
   Args:
     step: `ClockStep` refinement to format.
@@ -371,12 +372,12 @@ def format_clock_step_expr(
     Formatted clock step string.
   """
   if not step.is_boolean and not step.values:
-    return 'base' if step.negated else '(f)*'
+    return 'base' if step.negated else 'f*'
   if step.is_boolean and not step.negated and len(step.values) == 1:
     ((_, truth),) = tuple(step.values)
     raw_lbl = step.selector_label
     if raw_lbl.startswith(('False (S_', 'True (S_')):
-      return '(f)*'
+      return 'f*'
     if graph is not None:
       resolved = graph.resolve_stream(step.selector)
       static_src = graph.static_source(resolved)
@@ -413,11 +414,11 @@ def format_clock_expr(
 
   Follows the associative right-chaining spine notation:
     * Base clock `BASE_CLOCK` -> `'base'`
-    * Empty / never-active clock -> `'(f)*'`
+    * Empty / never-active clock -> `'f*'`
     * Polymorphic clock variable `?a` -> `'?a'` (locally renumbered via
       `var_map` when provided)
     * Chained refinements -> `'clock(c1)'`, `'clock(~c1)'`,
-      `'clock(s == Mode.WS) >> clock(c1)'`, `'f5(f4t)3(f)*'`,
+      `'clock(s == Mode.WS) >> clock(c1)'`, `'f5(f4t)3f*'`,
       `'?a >> clock(c1)'`
 
   Args:
@@ -442,8 +443,8 @@ def format_clock_expr(
       parts.append(clk.var)
   for step in clk.steps:
     step_str = format_clock_step_expr(step, graph=graph)
-    if step_str == '(f)*':
-      return '(f)*'
+    if step_str == 'f*':
+      return 'f*'
     if step_str == 'base':
       continue
     parts.append(step_str)

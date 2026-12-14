@@ -72,7 +72,7 @@ Post-run traces (list[Any] / PyTree) + trace helpers     [trace.py]
 | Lustre / Heptagon / Lucid Synchrone | Psyre (`Timing.SYNC` & `Timing.ASYNC`) | Key Notes & Semantic Deltas |
 |---|---|---|
 | Constant `c : ∀ ?a. ?a` | `Stream(c)` or `Stream.constant(c)` | Unpinned static streams are clock-polymorphic (`∀ ?a. ?a`). Bare literals in `@psyre_comb`, `@psyre_sequ`, and `Stream` operators default to `static_literals=True` (use explicit `Stream([...])` for temporal waveforms). |
-| Periodic waveform `u · (v)^ω` | `Stream(prefix, period=p)` / `Stream.periodic(prefix, p)` | `Stream([v0, ..., vk])` stutters `vk` forever. Symbolic `O(1)` words: `StaticWord`, `repeat(v, k)`, `word_concat(*parts)`, `EMPTY_WORD`, `Stream.once(k)`. Outside `reset(...)`, unpinned static streams are `∀ ?a. ?a`. |
+| Periodic waveform `u(v)*` | `Stream(prefix, period=p)` / `Stream.periodic(prefix, p)` | `Stream([v0, ..., vk])` stutters `vk` forever. Symbolic `O(1)` words: `StaticWord`, `repeat(v, k)`, `word_concat(*parts)`, `EMPTY_WORD`, `Stream.once(k)`. Outside `reset(...)`, unpinned static streams are `∀ ?a. ?a`. |
 | Monomorphic input stream (`base`) | `Stream()` (unbound) or `Stream.on_base(seq)` | `Stream.on_base(seq)` anchors a static waveform to `base` so `match`/`automaton` arms sample global ticks instead of pausing the cursor. |
 | Initialization `x -> y` | `morph(x, y, n=1)` | Emits `x` for `n` active ticks after start/reset (skipping `y`), then `y` (skipping `x`). **Instantaneous** on both inputs (does not break cycles). |
 | Uninitialized delay `pre x` | `pre(x, n=1)` | **Cycle-breaking.** Emits Python `None` (not `nil`/`Bottom`) for the first `n` active ticks; no static init analysis (`pre(x) + 1` fails at Stage 2 tick 0). |
@@ -93,7 +93,7 @@ Post-run traces (list[Any] / PyTree) + trace helpers     [trace.py]
 | Built-in accumulators | `counter(start=0, max_val=None, tick=True, mod_val=UNSET)`<br>`prefix_sum(data, start=0)` / `scan(data, op=operator.add)` | `counter` is strict in `tick` (cannot break cycles); `prefix_sum` and `scan` are **inclusive** (`start + data[0]` at tick 0). |
 | Recursive equations `x = 0 fby (x + 1)` | `x = fby(0, lambda: x + 1)` (or `with psyre_equations():`) | Core `lambda:` thunks must return a `Stream`; `psyre.equations` auto-wraps resolved literal forward refs. |
 | `function` / `node` / hierarchy | `@psyre_comb` / `@psyre_sequ` / `@psyre_node` | `@psyre_comb` is always pure (eligible for CSE); use `@psyre_sequ` for stateful/impure ops; `@psyre_node` (or `@psyre_node('name')`) records a lexical [`NodeScope`](graph.md#nodescope) for signatures, subgraph dumps, traces, and visualization (it does not introduce state or a clock boundary). |
-| Clocks `base`, `'a`, `ck on c` | `base` (`BASE_CLOCK`), `(f)*`, `?a`, `clock(c)`, `clock(~c)`, `clock(s == C)`, `u(v)*`, `>>` | Checked via `check_clocks(graph)` (mandatory under `SYNC`), formatted uniformly by `Clock.__str__`, `format_clock_expr`, and `ClockAnalysis.format_node_signatures()`. |
+| Clocks `base`, `'a`, `ck on c` | `base` (`BASE_CLOCK`), `f*`, `?a`, `clock(c)`, `clock(~c)`, `clock(s == C)`, `u(v)*`, `>>` | Checked via `check_clocks(graph)` (mandatory under `SYNC`), formatted uniformly by `Clock.__str__`, `format_clock_expr`, and `ClockAnalysis.format_node_signatures()`. |
 | Absence / `nil` / EOF / `None` | `Absent` (`'□'`), `Bottom` (`'⊥'`), `None` (present value) | `Absent == Absent` is `False`; use `is` or `is_present`/`is_absent`/`is_bottom`/`present_values`. |
 
 ## Top-Level `psyre` Package Exports

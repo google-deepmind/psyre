@@ -22,7 +22,7 @@ A `Stream` is either:
 * **Static** (`Stream(v)`, `Stream([v0, ...])`, `Stream(word)`,
   `Stream(prefix, period=p)`, or `Stream.periodic(prefix, period)`): an
   eventually periodic infinite sequence consisting of a finite `prefix` followed
-  by a repeating non-empty `period` (`prefix + period*ω`), both backed by
+  by a repeating non-empty `period` (`u(v)*`), both backed by
   symbolic `psyre.static_stream.StaticWord` expressions. Neither `prefix` nor
   `period` may contain `Absent` or `Bottom`.
 
@@ -185,12 +185,12 @@ class Stream:
   (`@psyre_sequ`), with ordering determined by the dataflow schedule.
 
   Static streams (`static == True`) represent infinite, eventually periodic
-  sequences of present values (`prefix + period*ω`) with no `Absent` or
+  sequences of present values (`u(v)*`) with no `Absent` or
   `Bottom` sentinels. In `psyre.clock`, every unpinned static stream is
   **clock-polymorphic** (`?a`, `?b`, ...): it is instantiated independently at
   each consumer port's clock (`input_clock`) and each `with reset(r):` scope's
   enclosing arm clock (`reset_clock`), always starting from index `0` of its
-  dense sequence `prefix + period*ω`:
+  dense sequence `u(v)*`:
 
   * In `Timing.SYNC`, a subclocked consumer reads the static stream as a
     gated emitter that produces `prefix`/`period` values on active ticks of
@@ -198,7 +198,7 @@ class Stream:
   * In `Timing.ASYNC`, each consumer owns an independent `StreamPort` cursor
     that pulls from the static stream only on its own active ticks.
   * Unlike a dynamic stream produced by a `Node`, sharing one static `Stream`
-    across multiple clocks (e.g. both `s + 1` on `.` and `merge(c, s, s)`) is
+    across multiple clocks (e.g. both `s + 1` on `base` and `merge(c, s, s)`) is
     valid: each distinct `(stream, clock)` site gets its own independent dense
     sequence starting from index `0`. When a single global base-clock timed
     waveform must be *sampled* across `match`/`automaton` arms (skipping values
@@ -254,7 +254,7 @@ class Stream:
 
     With no positional arguments and no `period`, creates a dynamic stream
     (`static=False`). Otherwise, creates a **static** stream backed by a
-    `StaticSequence` (`prefix + period*ω`):
+    `StaticSequence` (`u(v)*`):
 
     * `Stream(v)` → 1-periodic constant `prefix=EMPTY_WORD`, `period=[v]`.
     * `Stream([v0, ..., vk])` → finite list stuttering `vk` forever.
@@ -401,7 +401,7 @@ class Stream:
 
   @property
   def is_one_periodic(self) -> bool:
-    """True when this static stream repeats a single constant value (`[v]*ω`).
+    """True when this static stream repeats a single constant value (`[v]*`).
 
     Used for Stage-1 constant checks and avoiding redundant `static_stream`
     nodes; clock inference treats all unpinned static streams uniformly as
@@ -618,7 +618,7 @@ class Stream:
     Unlike `Stream([v0, v1])` (which constructs a temporal sequence), this wraps
     any first-order Python object verbatim—including a `list`, `StaticWord`,
     `StaticSequence`, `np.ndarray`, or `jax.Array`—as a single constant payload
-    repeated at every active tick (`[value]*ω`).
+    repeated at every active tick (`[value]*`).
 
     Args:
       value: First-order constant payload (must not be a `Stream`, `LazyThunk`,
@@ -653,7 +653,7 @@ class Stream:
     """Returns an `O(1)` static impulse stream emitting `True` once at `k`.
 
     Symbolically represented as `StaticWord(False) * k + True` followed by
-    `[False]*ω` (independent of `k` in both memory and construction time).
+    `[False]*` (independent of `k` in both memory and construction time).
     Outside any `with reset(...)` / `automaton` state scope this yields a
     clock-polymorphic static `Stream`; inside a reset scope it yields a
     resettable `static_stream` node that rewinds to index `0` on reset.

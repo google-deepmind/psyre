@@ -119,7 +119,9 @@ _PATH_COORD_RE = re.compile(rf'({_NUM}),({_NUM})')
 _PATH_TOKEN_RE = re.compile(rf'([A-Za-z])|({_NUM})')
 _TRANSLATE_RE = re.compile(rf'translate\(\s*({_NUM})[,\s]+({_NUM})\s*\)')
 _SVG_ANCHOR_RE = re.compile(r'<(?:[A-Za-z_][\w.-]*:)?a\b')
-_STATIC_EXP_RE = re.compile(r'(?<=[)\]])\*(\d+|ω)|(?<=\d)\*(ω)')
+_STATIC_EXP_RE = re.compile(
+    r"'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"|(?<=[)\]])(\d+|\*)"
+)
 
 _TEMP_EXPORT_LOCK = threading.Lock()
 _TEMP_EXPORT_DIR: tempfile.TemporaryDirectory[str] | None = None
@@ -136,7 +138,7 @@ _LEGEND_ITEMS: tuple[tuple[str, str], ...] = (
     (f'background:{STYLE_STATEFUL[0]};border:1px solid {STYLE_STATEFUL[1]}',
      'morph · Σ · FIFO'),
     (f'background:{STYLE_STATIC_STREAM[0]};'
-     f'border:1px solid {STYLE_STATIC_STREAM[1]}', 'u(v)<sup>ω</sup> static'),
+     f'border:1px solid {STYLE_STATIC_STREAM[1]}', 'u(v)<sup>*</sup> static'),
     (
         (
             'background:#F8FAFC;border:1px dashed #94A3B8;'
@@ -811,6 +813,9 @@ class SchematicView:
   static_edge_to_node: Mapping[str, str] = dataclasses.field(
       default_factory=dict
   )
+  static_seq_start_by_dom_id: Mapping[str, int] = dataclasses.field(
+      default_factory=dict
+  )
   reversed_edge_ids: frozenset[str] = frozenset()
   reset_edge_ids: frozenset[str] = frozenset()
   round_edge_corners: bool = False
@@ -940,17 +945,23 @@ def _svg_text(
   return el
 
 
-def _format_static_stream_text(text_el: ET.Element) -> None:
-  """Rewrites `*k` and `*ω` repetitions in `text_el` as superscript tspans."""
+def _format_static_stream_text(text_el: ET.Element, start: int = 0) -> None:
+  """Rewrites `k` and `*` repetitions from `start` on as superscript tspans."""
   raw = ''.join(text_el.itertext())
-  matches = list(_STATIC_EXP_RE.finditer(raw))
+  if start < 0 or start >= len(raw):
+    return
+  matches = [
+      m
+      for m in _STATIC_EXP_RE.finditer(raw, start)
+      if m.group(1) is not None and m.start() > start
+  ]
   if not matches:
     return
   text_el[:] = ()
   text_el.text = raw[: matches[0].start()]
   in_sup = False
   for idx, match in enumerate(matches):
-    exp = match.group(1) or match.group(2)
+    exp = match.group(1)
     attrs = {'font-size': '0.75em'}
     if not in_sup:
       attrs['dy'] = '-0.36em'
@@ -1181,8 +1192,6 @@ def _apply_custom_glyph(
       for child in list(parent):
         if child.tag in _STATIC_DROP_TAGS:
           parent.remove(child)
-        elif child.tag == _TAG_TEXT:
-          _format_static_stream_text(child)
     return None
 
   has_pins = any(spec.port_labels)
@@ -1241,7 +1250,6 @@ def _apply_custom_glyph(
     orig_ys = [float(t.get('y')) for t in text_els if t.get('y') is not None]
     dy = (cy + 5.0) - (0.5 * (min(orig_ys) + max(orig_ys)) if orig_ys else cy)
     for text_el in text_els:
-      _format_static_stream_text(text_el)
       text_el.set('text-anchor', 'start')
       text_el.set('x', f'{text_x:.2f}')
       old_y = text_el.get('y')
@@ -1258,7 +1266,7 @@ def _apply_custom_glyph(
     sup = ET.SubElement(
         badge, _TAG_TSPAN, {'dy': '-0.35em', 'font-size': '0.78em'}
     )
-    sup.text = 'ω'
+    sup.text = '*'
     elems = [badge, *pin_elems]
   elif spec.kind in ('fby', 'post'):
     side = max(width, height)
@@ -1627,7 +1635,10 @@ def _shorten_static_stream_edges(
           },
       )
       stub_text.text = spec.label
-      _format_static_stream_text(stub_text)
+      if (
+          static_start := view.static_seq_start_by_dom_id.get(c_dom)
+      ) is not None:
+        _format_static_stream_text(stub_text, static_start)
       group_by_id[c_dom] = node_g
     path_el = edge_g.find(f'.//{_TAG_PATH}')
     poly_el = edge_g.find(f'.//{_TAG_POLYGON}')
@@ -2046,14 +2057,17 @@ def render_view_svg(view: SchematicView) -> str:
       group.set('data-psyre-info', info)
       if title_el is not None:
         title_el.text = info
+    if group_cls == 'node' and (
+        static_start := view.static_seq_start_by_dom_id.get(dom_id)
+    ) is not None:
+      text_els = group.findall(f'.//{_TAG_TEXT}')
+      if text_els:
+        _format_static_stream_text(text_els[-1], static_start)
     if (spec := view.shape_specs.get(dom_id)) is not None:
       group.set('data-psyre-kind', spec.kind)
       anchor = _apply_custom_glyph(group, spec, view.rankdir)
       if anchor is not None and (g_key := group.get('data-psyre-key')):
         out_anchors[g_key] = anchor
-    elif group_cls == 'node' and dom_id in view.net_by_dom_id:
-      for text_el in group.findall(f'.//{_TAG_TEXT}'):
-        _format_static_stream_text(text_el)
   if out_anchors:
     for e_dom_id, edge_g, src_port in edge_groups:
       anchor = out_anchors.get(edge_g.get('data-psyre-src', ''))
