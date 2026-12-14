@@ -153,10 +153,16 @@ without a live Python kernel:
   multi-stream-value, and dynamic-producer-target writes remain explicit nodes
   labeled `[k] ←` / `[k] ← v` / `[·] ←` with `obj`/`key`/`val` LR pin labels.
   Dynamic external inputs remain shared top-level input nodes.
-- **Same-name collinear chains**: Visible nodes in the same cluster sharing a
-  custom non-default local name are linked with high-weight invisible DOT edges
-  (`group="same_name_..."`, `weight=20`) to align successive stages of the same
-  signal horizontally.
+- **Same-name collinear chains**: Causally ordered visible nodes in the same
+  cluster sharing a custom non-default local name are linked into disjoint
+  maximal chains with high-weight invisible DOT edges (`group="same_name_..."`,
+  `weight=20`) to align successive stages of the same signal horizontally,
+  without serializing independent parallel operations that happen to share an
+  operator name. For very large non-grid views (`> 200` visible nodes),
+  Graphviz `mclimit` (and `nslimit` above `400`) are bounded conservatively to
+  keep crossing minimization and coordinate assignment fast, and wide-interface
+  `@psyre_node` signatures (`> 240` characters) are summarized in hover
+  tooltips while preserving the full exact signature in `data-psyre-signature`.
 - **2D `<stem>_<row>_<col>` grid alignment**: Collapsed hierarchy boxes and
   visible primitive nodes in the same container whose local names match
   `<stem>_<row>_<col>` across ≥ 2 distinct rows and ≥ 2 distinct columns (with

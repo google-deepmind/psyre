@@ -338,8 +338,7 @@ def _selector_expr_label(
     return raw_label
   if graph is not None:
     resolved = graph.resolve_stream(step.selector)
-    explicit = graph.explicit_stream_names()
-    if (exp_nm := explicit.get(resolved.id)) is not None:
+    if (exp_nm := graph.explicit_stream_name(resolved)) is not None:
       return exp_nm
     prod = graph.producer(resolved)
     if prod is not None:
@@ -830,12 +829,12 @@ class ClockAnalysis:
   ) -> str:
     """Returns a deterministic, human-readable stream label within `graph`."""
     s = self._graph.resolve_stream(stream)
-    exp = (
-        self._graph.explicit_stream_names()
+    nm = (
+        self._graph.explicit_stream_name(s)
         if explicit_names is None
-        else explicit_names
+        else explicit_names.get(s.id)
     )
-    if (nm := exp.get(s.id)) is not None:
+    if nm is not None:
       if scope_prefix and nm.startswith(f'{scope_prefix}/'):
         return nm[len(scope_prefix) + 1 :]
       return nm
@@ -959,6 +958,114 @@ class ClockAnalysis:
         static_repr=self._static_repr(resolved) if resolved.static else '',
     )
 
+  def _build_scope_index(
+      self,
+  ) -> tuple[
+      dict[int, tuple[Node, ...]],
+      dict[int, tuple[Node, ...]],
+      dict[int, tuple[str, ...]],
+      dict[int, int],
+  ]:
+    """Indexes per-scope nodes, child paths, and input positions in O(N + S)."""
+    rec_lists: dict[int, list[Node]] = {}
+    dir_lists: dict[int, list[Node]] = {}
+    for node in self._graph.nodes:
+      if not node.node_scopes:
+        continue
+      for sid, _ in node.node_scopes:
+        rec_lists.setdefault(sid, []).append(node)
+      dir_lists.setdefault(node.node_scopes[-1][0], []).append(node)
+    child_lists: dict[int, list[str]] = {}
+    for sc in self._graph.node_scopes:
+      if sc.parent_id is not None:
+        child_lists.setdefault(sc.parent_id, []).append(sc.path)
+    input_idx = {s.id: i for i, s in enumerate(self._graph.input_streams())}
+    return (
+        {sid: tuple(ns) for sid, ns in rec_lists.items()},
+        {sid: tuple(ns) for sid, ns in dir_lists.items()},
+        {pid: tuple(ps) for pid, ps in child_lists.items()},
+        input_idx,
+    )
+
+  def _node_signature_with_index(
+      self,
+      target: NodeScope,
+      *,
+      var_map: dict[str, str] | None = None,
+      all_nodes: tuple[Node, ...] | None = None,
+      direct_nodes: tuple[Node, ...] | None = None,
+      children: tuple[str, ...] | None = None,
+      input_idx: Mapping[int, int] | None = None,
+  ) -> NodeSignature:
+    """Computes `NodeSignature` reusing pre-indexed scope membership."""
+    local_vars: dict[str, str] = {} if var_map is None else var_map
+    if all_nodes is None:
+      all_nodes = self._graph.scope_nodes(target, recursive=True)
+    if direct_nodes is None:
+      direct_nodes = tuple(
+          n
+          for n in all_nodes
+          if n.node_scopes and n.node_scopes[-1][0] == target.id
+      )
+    member_ids = {n.id for n in all_nodes}
+    # pylint: disable=protected-access
+    raw_resets = self._graph._scope_resets_from_members(
+        target, all_nodes, member_ids, include_const_false=False
+    )
+    raw_captured = self._graph._scope_captured_inputs_from_members(
+        target, all_nodes, member_ids
+    )
+    # pylint: enable=protected-access
+    if input_idx is None and (raw_resets or raw_captured):
+      input_idx = {s.id: i for i, s in enumerate(self._graph.input_streams())}
+
+    inputs = tuple(
+        self._make_port_clock(p_name, s, local_vars)
+        for p_name, s in target.inputs
+    )
+    resets = tuple(
+        self._make_port_clock(
+            self._deterministic_stream_label(r, input_indices=input_idx),
+            r,
+            local_vars,
+        )
+        for r in raw_resets
+    )
+    captured = tuple(
+        self._make_port_clock(
+            self._deterministic_stream_label(c, input_indices=input_idx),
+            c,
+            local_vars,
+        )
+        for c in raw_captured
+    )
+    outputs = tuple(
+        self._make_port_clock(p_name, s, local_vars)
+        for p_name, s in target.outputs
+    )
+    base_clk = self._common_clock(all_nodes)
+    base_expr = (
+        format_clock_expr(base_clk, graph=self._graph, var_map=local_vars)
+        if base_clk is not None
+        else 'base'
+    )
+    if children is None:
+      children = tuple(
+          s.path for s in self._graph.node_scopes if s.parent_id == target.id
+      )
+    return NodeSignature(
+        scope=target,
+        inputs=inputs,
+        outputs=outputs,
+        resets=resets,
+        captured=captured,
+        base_clock=base_clk,
+        base_clock_expr=base_expr,
+        node_count=len(all_nodes),
+        direct_node_count=len(direct_nodes),
+        child_scopes=children,
+    )
+
   def node_signature(
       self,
       scope: NodeScope | str,
@@ -976,61 +1083,7 @@ class ClockAnalysis:
       inputs, outputs, base clock, and nested scope summary.
     """
     target = self._graph.resolve_node_scope(scope)
-    local_vars: dict[str, str] = {} if var_map is None else var_map
-    explicit = self._graph.explicit_stream_names()
-    input_idx = {s.id: i for i, s in enumerate(self._graph.input_streams())}
-
-    inputs = tuple(
-        self._make_port_clock(p_name, s, local_vars)
-        for p_name, s in target.inputs
-    )
-    resets = tuple(
-        self._make_port_clock(
-            self._deterministic_stream_label(
-                r, explicit_names=explicit, input_indices=input_idx
-            ),
-            r,
-            local_vars,
-        )
-        for r in self._graph.scope_resets(target, include_const_false=False)
-    )
-    captured = tuple(
-        self._make_port_clock(
-            self._deterministic_stream_label(
-                c, explicit_names=explicit, input_indices=input_idx
-            ),
-            c,
-            local_vars,
-        )
-        for c in self._graph.scope_captured_inputs(target)
-    )
-    outputs = tuple(
-        self._make_port_clock(p_name, s, local_vars)
-        for p_name, s in target.outputs
-    )
-    all_nodes = self._graph.scope_nodes(target, recursive=True)
-    direct_nodes = self._graph.scope_nodes(target, recursive=False)
-    base_clk = self._common_clock(all_nodes)
-    base_expr = (
-        format_clock_expr(base_clk, graph=self._graph, var_map=local_vars)
-        if base_clk is not None
-        else 'base'
-    )
-    children = tuple(
-        s.path for s in self._graph.node_scopes if s.parent_id == target.id
-    )
-    return NodeSignature(
-        scope=target,
-        inputs=inputs,
-        outputs=outputs,
-        resets=resets,
-        captured=captured,
-        base_clock=base_clk,
-        base_clock_expr=base_expr,
-        node_count=len(all_nodes),
-        direct_node_count=len(direct_nodes),
-        child_scopes=children,
-    )
+    return self._node_signature_with_index(target, var_map=var_map)
 
   def node_signatures(
       self,
@@ -1038,8 +1091,28 @@ class ClockAnalysis:
   ) -> tuple[NodeSignature, ...]:
     """Returns clocked `NodeSignature`s for all (or selected) `@psyre_node`s."""
     self._graph.require_finalized()
-    targets = self._graph.node_scopes if scopes is None else tuple(scopes)
-    return tuple(self.node_signature(sc) for sc in targets)
+    targets = (
+        self._graph.node_scopes
+        if scopes is None
+        else tuple(self._graph.resolve_node_scope(sc) for sc in scopes)
+    )
+    if not targets:
+      return ()
+    if len(targets) == 1:
+      return (self._node_signature_with_index(targets[0]),)
+    rec_by_sid, dir_by_sid, children_by_pid, input_idx = (
+        self._build_scope_index()
+    )
+    return tuple(
+        self._node_signature_with_index(
+            sc,
+            all_nodes=rec_by_sid.get(sc.id, ()),
+            direct_nodes=dir_by_sid.get(sc.id, ()),
+            children=children_by_pid.get(sc.id, ()),
+            input_idx=input_idx,
+        )
+        for sc in targets
+    )
 
   def _build_subgraph_entries(
       self,

@@ -3215,6 +3215,75 @@ class ClockTest(absltest.TestCase):
     with self.assertRaisesRegex(ClockError, 'incompatible input clocks'):
       check_clocks(build_graph(mismatched_reset_periodic))
 
+  def test_indexed_node_signatures_match_individual_queries_and_explicit_name(
+      self,
+  ):
+    def nested_cse_prog():
+      rst = Stream.on_base([False, True, False, False], name='rst')
+      x = Stream.on_base([1, 2, 3, 4], name='x')
+      ext = Stream.on_base([10, 20, 30, 40], name='ext')
+
+      @psyre_node('outer')
+      def outer(a):
+        @psyre_node('inner_a')
+        def inner_a(v):
+          shared = v + ext
+          return fby(0, shared, name='acc_a')
+
+        @psyre_node('inner_b')
+        def inner_b(v):
+          shared = v + ext
+          return fby(0, shared, name='acc_b')
+
+        return inner_a(a), inner_b(a)
+
+      with reset(rst):
+        return outer(x)
+
+    g = build_graph(nested_cse_prog, timing=Timing.SYNC, optimize=True)
+    clks = check_clocks(g)
+    batched = clks.node_signatures()
+    individual = tuple(clks.node_signature(sc) for sc in g.node_scopes)
+    self.assertLen(batched, 3)
+    self.assertEqual(
+        [s.format_compact() for s in batched],
+        [s.format_compact() for s in individual],
+    )
+    self.assertEqual(
+        [
+            (
+                s.scope.id,
+                s.base_clock_expr,
+                s.node_count,
+                s.direct_node_count,
+                s.child_scopes,
+                tuple((p.name, p.stream.id, p.clock_expr) for p in s.inputs),
+                tuple((p.name, p.stream.id, p.clock_expr) for p in s.resets),
+                tuple((p.name, p.stream.id, p.clock_expr) for p in s.captured),
+                tuple((p.name, p.stream.id, p.clock_expr) for p in s.outputs),
+            )
+            for s in batched
+        ],
+        [
+            (
+                s.scope.id,
+                s.base_clock_expr,
+                s.node_count,
+                s.direct_node_count,
+                s.child_scopes,
+                tuple((p.name, p.stream.id, p.clock_expr) for p in s.inputs),
+                tuple((p.name, p.stream.id, p.clock_expr) for p in s.resets),
+                tuple((p.name, p.stream.id, p.clock_expr) for p in s.captured),
+                tuple((p.name, p.stream.id, p.clock_expr) for p in s.outputs),
+            )
+            for s in individual
+        ],
+    )
+
+    explicit_map = g.explicit_stream_names()
+    for s in g.streams:
+      self.assertEqual(g.explicit_stream_name(s), explicit_map.get(s.id))
+
 
 if __name__ == '__main__':
   absltest.main()

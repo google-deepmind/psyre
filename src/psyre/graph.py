@@ -535,6 +535,7 @@ class Graph:
     self._output: Any = None
     self._nodes: list[Node] = []
     self._node_scopes: list[NodeScope] = []
+    self._node_scope_by_id: dict[int, NodeScope] = {}
     self._streams: dict[int, Stream] = {}
     self._stream_node_scopes: dict[int, tuple[int, ...]] = {}
     self._extra_names: dict[int, list[str]] = {}
@@ -571,6 +572,7 @@ class Graph:
     if not isinstance(scope, NodeScope):
       raise TypeError(f'Expected NodeScope, got {type(scope).__name__}.')
     self._node_scopes.append(scope)
+    self._node_scope_by_id[scope.id] = scope
     return scope
 
   def find_node_scopes(
@@ -604,7 +606,7 @@ class Graph:
     """Validates a `NodeScope` or resolves a unique `@psyre_node` scope name."""
     self.require_finalized()
     if isinstance(scope, NodeScope):
-      if any(existing is scope for existing in self._node_scopes):
+      if self._node_scope_by_id.get(scope.id) is scope:
         return scope
       raise ValueError(f'NodeScope {scope.path!r} does not belong to Graph.')
     if not isinstance(scope, str) or not scope:
@@ -713,6 +715,9 @@ class Graph:
   ) -> tuple[Stream | None, bool]:
     """Unwraps `lower_resets()` synthetic nodes back to their origin stream."""
     curr = self.resolve_stream(stream)
+    prod = self._producer.get(curr.id)
+    if prod is None or not prod.is_lowered_synth:
+      return curr, False
     seen: set[int] = set()
     unwrapped = False
     while curr.id not in seen:
@@ -726,16 +731,15 @@ class Graph:
       curr = self.resolve_stream(prod.lowered_origin)
     return curr, unwrapped
 
-  def scope_resets(
+  def _scope_resets_from_members(
       self,
-      scope: NodeScope | str,
+      target: NodeScope,
+      members: Sequence[Node],
+      member_ids: AbstractSet[int],
       *,
       include_const_false: bool = False,
   ) -> tuple[Stream, ...]:
-    """Returns unique live enclosing reset `Stream`s active on entry to `scope`."""
-    target = self.resolve_node_scope(scope)
-    members = self.scope_nodes(target, recursive=True)
-    member_ids = {n.id for n in members}
+    """Computes entry reset streams for `target` from precomputed `members`."""
     seen: set[int] = set()
     resets: list[Stream] = []
 
@@ -766,6 +770,23 @@ class Graph:
         else:
           add_reset(raw_r)
     return tuple(resets)
+
+  def scope_resets(
+      self,
+      scope: NodeScope | str,
+      *,
+      include_const_false: bool = False,
+  ) -> tuple[Stream, ...]:
+    """Returns unique live enclosing reset `Stream`s active on entry to `scope`."""
+    target = self.resolve_node_scope(scope)
+    members = self.scope_nodes(target, recursive=True)
+    member_ids = {n.id for n in members}
+    return self._scope_resets_from_members(
+        target,
+        members,
+        member_ids,
+        include_const_false=include_const_false,
+    )
 
   def _is_arm_projection_of(
       self,
@@ -799,23 +820,26 @@ class Graph:
         return True
     return unwrapped and curr.id in known_ids
 
-  def scope_captured_inputs(
+  def _scope_captured_inputs_from_members(
       self,
-      scope: NodeScope | str,
+      target: NodeScope,
+      members: Sequence[Node],
+      member_ids: AbstractSet[int],
   ) -> tuple[Stream, ...]:
-    """Returns live external streams read inside `scope` not passed as args."""
-    target = self.resolve_node_scope(scope)
-    members = self.scope_nodes(target, recursive=True)
+    """Computes live captured external streams from precomputed `members`."""
     if not members:
       return ()
-    member_ids = {n.id for n in members}
     known_ids = {s.id for _, s in self.scope_inputs(target, live_only=True)}
     known_ids.update(
-        r.id for r in self.scope_resets(target, include_const_false=True)
+        r.id
+        for r in self._scope_resets_from_members(
+            target, members, member_ids, include_const_false=True
+        )
     )
-    explicit_names = self.explicit_stream_names()
     captured: list[Stream] = []
     seen: set[int] = set()
+    visited_cse_no_arms: set[int] = set()
+
     def check_stream(
         raw_s: Stream,
         arm_cond_ids: AbstractSet[int],
@@ -832,18 +856,20 @@ class Graph:
         return
       if self._is_arm_projection_of(s, arm_cond_ids, known_ids, member_ids):
         return
-      if (
-          prod is not None
-          and target.id in prod.cse_scope_ids
-          and prod.id not in visited_cse
-      ):
+      if prod is not None and target.id in prod.cse_scope_ids:
+        if prod.id in visited_cse:
+          return
         visited_cse.add(prod.id)
         for inp in prod.inputs:
           check_stream(inp, arm_cond_ids, visited_cse)
         return
-      if prod is None and s.static and (
-          s.id not in explicit_names
-          or target.id in self._stream_node_scopes.get(s.id, ())
+      if (
+          prod is None
+          and s.static
+          and (
+              self.explicit_stream_name(s) is None
+              or target.id in self._stream_node_scopes.get(s.id, ())
+          )
       ):
         return
       seen.add(s.id)
@@ -852,21 +878,36 @@ class Graph:
     for node in members:
       if node.is_lowered_synth:
         continue
-      arm_cond_ids = {
-          self.resolve_stream(arm.cond).id
-          for arm in node.arms
-          if isinstance(arm.cond, Stream)
-      }
+      if node.arms:
+        arm_cond_ids: AbstractSet[int] = {
+            self.resolve_stream(arm.cond).id
+            for arm in node.arms
+            if isinstance(arm.cond, Stream)
+        }
+      else:
+        arm_cond_ids = frozenset()
       ext_streams: list[Stream] = list(node.inputs)
       if node.is_stateful and node.resets:
         entry_depth = self._scope_entry_reset_depth(node, target.id) or 0
         for r in node.resets[entry_depth:]:
           if not self.is_const_false_reset(r):
             ext_streams.append(r)
-      visited_cse: set[int] = set()
+      visited_cse = set() if arm_cond_ids else visited_cse_no_arms
       for raw_s in ext_streams:
         check_stream(raw_s, arm_cond_ids, visited_cse)
     return tuple(captured)
+
+  def scope_captured_inputs(
+      self,
+      scope: NodeScope | str,
+  ) -> tuple[Stream, ...]:
+    """Returns live external streams read inside `scope` not passed as args."""
+    target = self.resolve_node_scope(scope)
+    members = self.scope_nodes(target, recursive=True)
+    if not members:
+      return ()
+    member_ids = {n.id for n in members}
+    return self._scope_captured_inputs_from_members(target, members, member_ids)
 
   def scope_streams(
       self,
@@ -1057,14 +1098,19 @@ class Graph:
     prod = self._producer.get(stream.id)
     return prod is None or name.rsplit('/', 1)[-1] != prod.op
 
+  def explicit_stream_name(self, stream: Stream) -> str | None:
+    """Returns the first explicit user-assigned name for `stream`, or `None`."""
+    for s_name in self.stream_names(stream):
+      if self.is_explicit_stream_name(stream, s_name):
+        return s_name
+    return None
+
   def explicit_stream_names(self) -> dict[int, str]:
     """Maps stream IDs to explicit user-assigned names (ignoring op names)."""
     names: dict[int, str] = {}
     for stream in self._streams.values():
-      for s_name in self.stream_names(stream):
-        if self.is_explicit_stream_name(stream, s_name):
-          names[stream.id] = s_name
-          break
+      if (exp_name := self.explicit_stream_name(stream)) is not None:
+        names[stream.id] = exp_name
     return names
 
   def static_source(self, stream: Stream) -> Stream | None:
@@ -1965,6 +2011,7 @@ class Graph:
     self._node_scopes = [
         scope for scope in self._node_scopes if scope.id in live_scope_ids
     ]
+    self._node_scope_by_id = {scope.id: scope for scope in self._node_scopes}
 
   def producer(self, stream: Stream) -> Node | None:
     """Returns the Node producing stream, or None for static/input streams."""

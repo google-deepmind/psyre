@@ -207,6 +207,16 @@ class _ReachDAG:
       self._rev.append([])
     return idx
 
+  def bit_of(self, key: str) -> int:
+    """Returns the bitmask bit for `key`, or `0` if untracked."""
+    idx = self._ids.get(key)
+    return 0 if idx is None else (1 << idx)
+
+  def reach_mask(self, key: str) -> int:
+    """Returns the reachable-node bitmask from `key`, or `0` if untracked."""
+    idx = self._ids.get(key)
+    return 0 if idx is None else self._reach[idx]
+
   def can_reach(self, start: str, target: str) -> bool:
     if start == target:
       return True
@@ -359,6 +369,47 @@ def _ancestor_prefixes(pfx: str) -> tuple[str, ...]:
     return ()
   parts = [part for part in pfx.split('/') if part]
   return tuple('/'.join(parts[:depth]) for depth in range(1, len(parts) + 1))
+
+
+_SCOPE_SIG_TOOLTIP_MAX_CHARS = 240
+_SCOPE_SIG_TOOLTIP_MAX_PORTS = 3
+
+
+def _format_port_list_summary(
+    ports: Sequence[clock.PortClock], *, max_ports: int
+) -> str:
+  """Formats a port list concisely when a scope has many ports."""
+  items = [f'{p.name}: {p.clock_expr}' for p in ports[:max_ports]]
+  remaining = len(ports) - len(items)
+  if remaining > 0:
+    items.append(f'… +{remaining} more')
+  return ', '.join(items)
+
+
+def _format_scope_sig_tooltip(sig: clock.NodeSignature) -> str:
+  """Returns concise tooltip signature text (full signature stays in data attr)."""
+  body = sig.format_compact(include_header=False)
+  if len(body) <= _SCOPE_SIG_TOOLTIP_MAX_CHARS:
+    return body
+  in_str = _format_port_list_summary(
+      sig.inputs, max_ports=_SCOPE_SIG_TOOLTIP_MAX_PORTS
+  )
+  out_str = _format_port_list_summary(
+      sig.outputs, max_ports=_SCOPE_SIG_TOOLTIP_MAX_PORTS
+  )
+  clauses: list[str] = []
+  if sig.resets:
+    rst_str = _format_port_list_summary(
+        sig.resets, max_ports=_SCOPE_SIG_TOOLTIP_MAX_PORTS
+    )
+    clauses.append(f'[reset: {rst_str}]')
+  if sig.captured:
+    cap_str = _format_port_list_summary(
+        sig.captured, max_ports=_SCOPE_SIG_TOOLTIP_MAX_PORTS
+    )
+    clauses.append(f'[captured: {cap_str}]')
+  extra = f" {' '.join(clauses)}" if clauses else ''
+  return f'({in_str}){extra} -> ({out_str})'
 
 
 def _format_act_clock(
@@ -1453,7 +1504,7 @@ class _GraphVizContext:
         for s_pfx, sigs in sigs_by_pfx.items()
     }
     self.scope_sig_body_by_pfx: dict[str, str] = {
-        s_pfx: ' ; '.join(s.format_compact(include_header=False) for s in sigs)
+        s_pfx: ' ; '.join(_format_scope_sig_tooltip(s) for s in sigs)
         for s_pfx, sigs in sigs_by_pfx.items()
     }
 
@@ -1932,10 +1983,16 @@ class _DotBuilder:
     self._add_visible_nodes()
     self._prepare_collapsed_boxes()
     self._identify_2d_grids()
+    if not self.valid_grids:
+      vis_count = len(self.visible_nodes) + len(self.active_collapsed)
+      if vis_count > 200:
+        self.dot.set('mclimit', '0.25')
+      if vis_count > 400:
+        self.dot.set('nslimit', '2')
     self._add_collapsed_boxes()
-    self._add_same_name_chains()
     self._compute_fby_primary_consumers()
     self._prepopulate_constrained_adj()
+    self._add_same_name_chains()
     self._emit_2d_grid_constraints()
     self._add_mutable_containers_and_writes()
     for node in self.visible_nodes:
@@ -2719,18 +2776,123 @@ class _DotBuilder:
       container.add_node(p_node)
 
   def _add_same_name_chains(self) -> None:
-    """Aligns same-named stateful/operator nodes within each cluster."""
+    """Aligns causally ordered same-named stages within each cluster."""
     for (cont_id, same_name), group in self.same_name_groups.items():
       if len(group) < 2:
         continue
-      group_attr = _quote_dot(f'same_name_{cont_id}_{same_name}')
-      for _, p_node in group:
-        p_node.set('group', group_attr)
+      keys = [f'n_{u.id}' for u, _ in group]
+      key_to_idx = {k: idx for idx, k in enumerate(keys)}
+      direct_group_bits = 0
+      bit_to_group_idx: dict[int, int] = {}
+      delayed_pred_bits = 0
+      delayed_targets_by_bit: dict[int, list[int]] = {}
+      delayed_targets_by_idx: dict[int, list[int]] = {}
+
+      for idx, (u, _) in enumerate(group):
+        if (bit := self.reach.bit_of(keys[idx])) != 0:
+          direct_group_bits |= bit
+          bit_to_group_idx[bit] = idx
+        for port_idx, _ in self.visible_inputs_by_id[u.id]:
+          info = self._edge_infos[(u.id, port_idx)]
+          if (
+              info.is_delayed
+              and not info.is_fby_immediate
+              and not info.use_net_ref
+              and not info.on_cycle
+              and info.prod_key is not None
+              and info.prod_key != keys[idx]
+          ):
+            if (p_bit := self.reach.bit_of(info.prod_key)) != 0:
+              delayed_pred_bits |= p_bit
+              delayed_targets_by_bit.setdefault(p_bit, []).append(idx)
+            elif (p_idx := key_to_idx.get(info.prod_key)) is not None:
+              delayed_targets_by_idx.setdefault(p_idx, []).append(idx)
+
+      if (
+          not direct_group_bits
+          and not delayed_pred_bits
+          and not delayed_targets_by_idx
+      ):
+        continue
+
+      succs: list[list[int]] = [[] for _ in group]
+      succ_sets: list[set[int]] = [set() for _ in group]
+      has_pred = [False] * len(group)
+      for idx, k_u in enumerate(keys):
+        u_bit = self.reach.bit_of(k_u)
+        r_mask = self.reach.reach_mask(k_u)
+        cands: set[int] = set()
+        rem = r_mask & direct_group_bits & ~u_bit
+        while rem:
+          lsb = rem & -rem
+          rem ^= lsb
+          cands.add(bit_to_group_idx[lsb])
+        rem_d = (r_mask | u_bit) & delayed_pred_bits
+        while rem_d:
+          lsb = rem_d & -rem_d
+          rem_d ^= lsb
+          for target_idx in delayed_targets_by_bit[lsb]:
+            if target_idx != idx:
+              cands.add(target_idx)
+        for target_idx in delayed_targets_by_idx.get(idx, ()):
+          if target_idx != idx:
+            cands.add(target_idx)
+        if not cands:
+          continue
+        for target_idx in sorted(cands):
+          if not self.reach.can_reach(keys[target_idx], k_u):
+            succs[idx].append(target_idx)
+            succ_sets[idx].add(target_idx)
+            has_pred[target_idx] = True
+
+      used = [False] * len(group)
+      chains: list[list[int]] = []
+      starts = [i for i in range(len(group)) if not has_pred[i] and succs[i]]
+      starts.extend(i for i in range(len(group)) if has_pred[i] and succs[i])
+      for start in starts:
+        if used[start]:
+          continue
+        chain = [start]
+        used[start] = True
+        curr = start
+        while True:
+          unused_succs = [
+              t
+              for t in succs[curr]
+              if not used[t] and not self.reach.can_reach(keys[t], keys[curr])
+          ]
+          if not unused_succs:
+            break
+          active_others = [o for o in unused_succs if succ_sets[o]]
+          nxt = next(
+              (
+                  t
+                  for t in unused_succs
+                  if not any(
+                      t != o and t in succ_sets[o] for o in active_others
+                  )
+              ),
+              unused_succs[0],
+          )
+          used[nxt] = True
+          chain.append(nxt)
+          curr = nxt
+        if len(chain) >= 2:
+          chains.append(chain)
+
+      if not chains:
+        continue
       container = self.node_containers[group[0][0].id]
-      for (u_prev, _), (u_curr, _) in zip(group, group[1:]):
-        prev_k, curr_k = f'n_{u_prev.id}', f'n_{u_curr.id}'
-        self.reach.add_edge(prev_k, curr_k)
-        self._add_invis_edge(container, prev_k, curr_k, weight='20')
+      for chain_idx, chain in enumerate(chains):
+        suffix = f'_{chain_idx}' if len(chains) > 1 else ''
+        group_attr = _quote_dot(f'same_name_{cont_id}_{same_name}{suffix}')
+        for idx in chain:
+          group[idx][1].set('group', group_attr)
+        for prev_i, curr_i in zip(chain, chain[1:]):
+          prev_k, curr_k = keys[prev_i], keys[curr_i]
+          if not self.reach.can_reach(curr_k, prev_k):
+            self.reach.add_edge(prev_k, curr_k)
+            self._add_invis_edge(container, prev_k, curr_k, weight='20')
 
   def _identify_2d_grids(self) -> None:
     """Validates `<stem>_<row>_<col>` groups and populates `grid_coords`."""

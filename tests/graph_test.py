@@ -31,6 +31,7 @@ from psyre import clock
 from psyre import common
 from psyre import math as psyre_math
 from psyre import optimization
+from psyre import payload
 from psyre import static_stream as static_stream_lib
 from psyre import sync_primitives
 from psyre.builder import GraphBuilder, build_graph, lower_resets
@@ -3769,6 +3770,90 @@ class GraphTest(absltest.TestCase):
         Scheduler.run_graph(low_sl, horizon=5, clocks=low_clks_sl),
         ([1, 1, 2, 31, 42], [7, 7, 7, 7, 7]),
     )
+
+  def test_cse_bucketing_separates_kwargs_and_merges_equivalent_call_plans(
+      self,
+  ):
+    class Coord(NamedTuple):
+      row: int
+      col: int
+
+    class OpaqueArrayLike:
+      pass
+
+    pred = lambda v: isinstance(v, OpaqueArrayLike)
+    payload.register_array_like_predicate(pred)
+    self.addCleanup(payload.unregister_array_like_predicate, pred)
+    arr_a = OpaqueArrayLike()
+    arr_b = OpaqueArrayLike()
+
+    @psyre_comb
+    def tag_op(v, key):
+      del key
+      return v + 1
+
+    def prog():
+      x = Stream([1, 2, 3], name='x')
+      # Identical static `CombCallPlan` kwargs CSE cleanly.
+      s1 = tag_op(x, key=slice(0, 4, 2))
+      s2 = tag_op(x, key=slice(0, 4, 2))
+      s3 = tag_op(x, key=slice(0, 4, 1))
+      c1 = tag_op(x, key=Coord(1, 2))
+      c2 = tag_op(x, key=Coord(1, 2))
+      c3 = tag_op(x, key=(1, 2))
+      # Signed zeros and distinct mutable lists stay separate; identical NaNs
+      # share a bucket and CSE.
+      z_pos = tag_op(x, key=0.0)
+      z_neg = tag_op(x, key=-0.0)
+      n1 = tag_op(x, key=float('nan'))
+      n2 = tag_op(x, key=float('nan'))
+      m1 = tag_op(x, key=[1, 2])
+      m2 = tag_op(x, key=[1, 2])
+      # Registered array-like objects lacking `.shape`/`.dtype` bucket by
+      # identity without raising AttributeError.
+      a1 = tag_op(x, key=Stream(arr_a))
+      a2 = tag_op(x, key=Stream(arr_a))
+      a3 = tag_op(x, key=Stream(arr_b))
+      return (
+          s1, s2, s3, c1, c2, c3, z_pos, z_neg, n1, n2, m1, m2, a1, a2, a3
+      )
+
+    g = build_graph(prog, optimize=True)
+    (
+        s1, s2, s3, c1, c2, c3, z_pos, z_neg, n1, n2, m1, m2, a1, a2, a3
+    ) = g.output
+    self.assertIs(s1, s2)
+    self.assertIsNot(s1, s3)
+    self.assertIs(c1, c2)
+    self.assertIsNot(c1, c3)
+    self.assertIsNot(z_pos, z_neg)
+    self.assertIs(n1, n2)
+    self.assertIsNot(m1, m2)
+    self.assertIs(a1, a2)
+    self.assertIsNot(a1, a3)
+
+  def test_prune_node_scopes_invalidates_scope_lookup(self):
+    @psyre_node('live_box')
+    def live_box(x):
+      return x + 1
+
+    @psyre_node('dead_box')
+    def dead_box(x):
+      return x + 2
+
+    def prog():
+      x = Stream([1, 2, 3], name='x')
+      _ = dead_box(x)
+      return live_box(x)
+
+    g = build_graph(prog, optimize=False)
+    live_scope = g.resolve_node_scope('live_box')
+    dead_scope = g.resolve_node_scope('dead_box')
+    g.retain_nodes(g.scope_nodes(live_scope))
+
+    self.assertIs(g.resolve_node_scope(live_scope), live_scope)
+    with self.assertRaisesRegex(ValueError, 'does not belong to Graph'):
+      g.resolve_node_scope(dead_scope)
 
 
 if __name__ == '__main__':

@@ -21,7 +21,7 @@ clock polymorphism and synchronous/asynchronous equivalence (Halbwachs et al.,
 """
 
 import collections
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 import dataclasses
 import types
 from typing import Any
@@ -63,7 +63,19 @@ def _same_kwarg_value(a: Any, b: Any) -> bool:
     # `WhenSelector` and `MergeSelector` are frozen value dataclasses whose
     # `__call__` should still compare structurally via `same_const_value`.
     return False
-  if isinstance(a, (payload.CombCallPlan, payload.PlanNode)):
+  if isinstance(a, payload.DynamicSlot):
+    return a.index == b.index
+  if isinstance(a, payload.CombCallPlan):
+    return _same_kwarg_value(
+        a.args_template, b.args_template
+    ) and _same_kwarg_value(a.kwargs_template, b.kwargs_template)
+  if isinstance(a, payload.ContainerTemplate):
+    return (
+        a.rebuild is b.rebuild
+        and _same_kwarg_value(a.aux, b.aux)
+        and _same_kwarg_value(a.children, b.children)
+    )
+  if isinstance(a, payload.PlanNode):
     return all(
         _same_kwarg_value(getattr(a, field.name), getattr(b, field.name))
         for field in dataclasses.fields(a)
@@ -1252,7 +1264,84 @@ def _simplify_mux(
   return None, False, False
 
 
-_CseBucketKey = tuple[str, int | None]
+_CseBucketKey = tuple[Any, ...]
+
+
+def _cse_value_key(val: Any) -> Any:
+  """Returns a hashable coarsening key consistent with `_same_kwarg_value`."""
+  val_type = type(val)
+  if (
+      val is None
+      or val_type is bool
+      or val_type is int
+      or val_type is str
+      or val_type is bytes
+  ):
+    return (val_type, val)
+  if val_type is float or val_type is complex:
+    return (val_type, 'nan') if val != val else (val_type, val)  # pylint: disable=comparison-with-itself
+  if payload.is_nan_scalar(val):
+    return (val_type, 'nan')
+  if isinstance(val, tuple):
+    return (val_type, tuple(_cse_value_key(x) for x in val))
+  if isinstance(val, frozenset):
+    return (val_type, frozenset(_cse_value_key(x) for x in val))
+  if val_type is slice:
+    return (
+        val_type,
+        _cse_value_key(val.start),
+        _cse_value_key(val.stop),
+        _cse_value_key(val.step),
+    )
+  if isinstance(val, payload.DynamicSlot):
+    return (val_type, val.index)
+  if isinstance(val, payload.CombCallPlan):
+    return (
+        val_type,
+        _cse_value_key(val.args_template),
+        _cse_value_key(val.kwargs_template),
+    )
+  if isinstance(val, payload.ContainerTemplate):
+    return (
+        val_type,
+        id(val.rebuild),
+        _cse_value_key(val.aux),
+        _cse_value_key(val.children),
+    )
+  if val_type is types.MappingProxyType:
+    return (
+        val_type,
+        frozenset(
+            (_cse_value_key(k), _cse_value_key(v)) for k, v in val.items()
+        ),
+    )
+  if isinstance(val, (common.WhenSelector, common.MergeSelector)):
+    return val_type
+  if callable(val):
+    return (val_type, id(val))
+  if payload.is_array_object(val):
+    try:
+      shape = getattr(val, 'shape', None)
+      dtype = getattr(val, 'dtype', None)
+    except (AttributeError, TypeError, ValueError, RuntimeError):
+      shape, dtype = None, None
+    if (
+        isinstance(shape, tuple)
+        and not shape
+        and val_type.__module__ == 'numpy'
+        and dtype is not None
+        and getattr(dtype, 'kind', None) != 'O'
+    ):
+      return (val_type, dtype, _cse_value_key(val.item()))
+    return (val_type, id(val))
+  if isinstance(
+      val, (list, set, Mapping, bytearray, collections.deque)
+  ) or hasattr(val_type, '__setitem__'):
+    return (val_type, id(val))
+  try:
+    return (val_type, hash(val))
+  except TypeError:
+    return val_type
 
 
 def _cse_bucket(node: Node) -> _CseBucketKey | None:
@@ -1267,18 +1356,36 @@ def _cse_bucket(node: Node) -> _CseBucketKey | None:
       and len(node.inputs) < 2
   ):
     return None
-  op_group = (
-      'when' if node.is_primitive('when', 'whennot') else node.op
-  )
+  if node.is_primitive('when', 'whennot'):
+    s0, s1 = node.inputs[0], node.inputs[1]
+    return (
+        'when',
+        None if s0.is_one_periodic else s0.id,
+        None if s1.is_one_periodic else s1.id,
+    )
   if node.is_primitive('merge', 'switch'):
     sel_s = node.inputs[0]
     key_stream_id = None if sel_s.is_one_periodic else sel_s.id
-  else:
+    return (node.op, key_stream_id)
+  if node.is_primitive('is_', 'is_not'):
     key_stream_id = next(
         (h.id for h in node.inputs if not h.is_one_periodic),
         None,
     )
-  return (op_group, key_stream_id)
+    return (node.op, key_stream_id)
+  inputs_key = tuple(
+      ('c', _cse_value_key(h.const_value)) if h.is_one_periodic else h.id
+      for h in node.inputs
+  )
+  kw = node.kwargs
+  if not kw:
+    kwargs_key = ()
+  elif len(kw) == 1:
+    k, v = next(iter(kw.items()))
+    kwargs_key = ((k, _cse_value_key(v)),)
+  else:
+    kwargs_key = tuple((k, _cse_value_key(kw[k])) for k in sorted(kw))
+  return (node.op, inputs_key, kwargs_key)
 
 
 def _common_scoped_prefix(

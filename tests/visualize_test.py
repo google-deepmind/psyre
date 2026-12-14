@@ -2958,5 +2958,115 @@ class VisualizeTest(absltest.TestCase):
         centers_inner['mesh/cell_1_1'][0],
     )
 
+  def test_same_name_chains_link_causal_stages_not_parallel_ops(self):
+    @psyre_comb
+    def slice_op(v, idx):
+      return v + idx
+
+    def prog():
+      x = Stream([1, 2, 3], name='x')
+      # 1. Parallel independent ops sharing one custom local name must NOT be
+      #    serialized into a rank staircase.
+      par = tuple(slice_op(x, i, name='slice_op') for i in range(8))
+      # 2. Genuine 3-stage causal pipeline (including `fby -> comb -> fby`)
+      #    sharing custom name `'pipe'` stays collinear.
+      p0 = fby(0, x, name='pipe')
+      mid = p0 + 1
+      p1 = fby(0, mid, name='pipe')
+      p2 = fby(0, p1, name='pipe')
+      # 3. Two independent 2-stage pipelines sharing `'lane'` get distinct
+      #    DOT groups and no cross-lane invisible edge.
+      a0 = fby(0, x, name='lane')
+      a1 = fby(0, a0, name='lane')
+      b0 = fby(0, x, name='lane')
+      b1 = fby(0, b0, name='lane')
+      return par, p2, a1, b1
+
+    g = build_graph(prog, optimize=False)
+    dot_src = visualize.build_pydot(g, rankdir='LR').to_string()
+
+    # No `same_name` group or invisible serialization edges for parallel ops.
+    self.assertNotIn('_slice_op"', dot_src)
+    slice_ids = [n.id for n in g.nodes if n.name == 'slice_op']
+    self.assertLen(slice_ids, 8)
+    for sid in slice_ids:
+      self.assertNotRegex(
+          dot_src, rf'\bn_{sid}\b[^\n]*group="same_name_'
+      )
+
+    # All 3 `'pipe'` stages share one group and have 2 invisible edges.
+    pipe_ids = [n.id for n in g.nodes if n.name == 'pipe']
+    self.assertLen(pipe_ids, 3)
+    pipe_groups = set()
+    for pid in pipe_ids:
+      m = re.search(rf'\bn_{pid}\b[^\n]*group="([^"]+)"', dot_src)
+      self.assertIsNotNone(m)
+      pipe_groups.add(m.group(1))
+    self.assertLen(pipe_groups, 1)
+    for u_id, v_id in zip(pipe_ids, pipe_ids[1:]):
+      self.assertRegex(
+          dot_src, rf'\bn_{u_id}\s*->\s*n_{v_id}\b[^\n]*invis'
+      )
+
+    # The two independent `'lane'` pipelines get 2 distinct groups and no
+    # cross-lane link between `a1` and `b0`.
+    lane_ids = [n.id for n in g.nodes if n.name == 'lane']
+    self.assertLen(lane_ids, 4)
+    lane_groups = []
+    for lid in lane_ids:
+      m = re.search(rf'\bn_{lid}\b[^\n]*group="([^"]+)"', dot_src)
+      self.assertIsNotNone(m)
+      lane_groups.append(m.group(1))
+    self.assertEqual(lane_groups[0], lane_groups[1])
+    self.assertEqual(lane_groups[2], lane_groups[3])
+    self.assertNotEqual(lane_groups[0], lane_groups[2])
+    self.assertNotRegex(
+        dot_src, rf'\bn_{lane_ids[1]}\s*->\s*n_{lane_ids[2]}\b[^\n]*invis'
+    )
+
+  def test_wide_scope_signature_tooltip_summarized_and_large_view_bounds(self):
+    def wide_prog():
+      ins = tuple(Stream(name=f'port_in_{i:02d}') for i in range(20))
+
+      @psyre_node('wide_block')
+      def wide_block(*xs):
+        return tuple(x + 1 for x in xs)
+
+      return wide_block(*ins)
+
+    g_wide = build_graph(wide_prog, optimize=False)
+    svg = visualize.render_svg(g_wide, collapse_automata=True)
+    root = ET.fromstring(svg)
+    box_el = next(
+        el
+        for el in root.iter(f'{_SVG_NS}g')
+        if el.get('data-psyre-fsm-box') == 'wide_block'
+        and el.get('id', '').startswith('psyre_fsm_box_')
+    )
+    full_sig = box_el.get('data-psyre-signature', '')
+    box_info = box_el.get('data-psyre-info', '')
+    # Full signature stays intact on `data-psyre-signature`.
+    self.assertIn('xs[0]: base', full_sig)
+    self.assertIn('xs[19]: base', full_sig)
+    self.assertIn('out[19]: base', full_sig)
+    # Tooltip summarizes wide port lists concisely.
+    self.assertIn('… +17 more', box_info)
+    self.assertLess(len(box_info), len(full_sig))
+
+    # Non-grid views exceeding 200 visible nodes apply conservative `mclimit`.
+    @psyre_comb
+    def tap(v, idx):
+      return v + idx
+
+    def big_flat_prog():
+      x = Stream([1], name='x')
+      return tuple(tap(x, i, name='tap') for i in range(210))
+
+    g_big = build_graph(big_flat_prog, optimize=False)
+    dot_big = visualize.build_pydot(g_big, rankdir='LR').to_string()
+    self.assertIn('mclimit=0.25', dot_big)
+    self.assertNotIn('_tap"', dot_big)
+
+
 if __name__ == '__main__':
   absltest.main()
