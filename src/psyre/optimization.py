@@ -1344,7 +1344,11 @@ def _cse_value_key(val: Any) -> Any:
     return val_type
 
 
-def _cse_bucket(node: Node) -> _CseBucketKey | None:
+def _cse_bucket(
+    node: Node,
+    *,
+    cross_scope_cse: bool = True,
+) -> _CseBucketKey | None:
   """Returns a lightweight identity bucket for pure CSE, or `None`."""
   if node.is_stateful or not (
       node.is_primitive('when', 'whennot', 'merge', 'switch')
@@ -1356,23 +1360,31 @@ def _cse_bucket(node: Node) -> _CseBucketKey | None:
       and len(node.inputs) < 2
   ):
     return None
+  if cross_scope_cse:
+    scope_key = None
+  else:
+    scope_key = (
+        tuple(p for p, _ in node.prefixes),
+        tuple(sid for sid, _ in node.node_scopes),
+    )
   if node.is_primitive('when', 'whennot'):
     s0, s1 = node.inputs[0], node.inputs[1]
     return (
         'when',
+        scope_key,
         None if s0.is_one_periodic else s0.id,
         None if s1.is_one_periodic else s1.id,
     )
   if node.is_primitive('merge', 'switch'):
     sel_s = node.inputs[0]
     key_stream_id = None if sel_s.is_one_periodic else sel_s.id
-    return (node.op, key_stream_id)
+    return (node.op, scope_key, key_stream_id)
   if node.is_primitive('is_', 'is_not'):
     key_stream_id = next(
         (h.id for h in node.inputs if not h.is_one_periodic),
         None,
     )
-    return (node.op, key_stream_id)
+    return (node.op, scope_key, key_stream_id)
   inputs_key = tuple(
       ('c', _cse_value_key(h.const_value)) if h.is_one_periodic else h.id
       for h in node.inputs
@@ -1385,7 +1397,7 @@ def _cse_bucket(node: Node) -> _CseBucketKey | None:
     kwargs_key = ((k, _cse_value_key(v)),)
   else:
     kwargs_key = tuple((k, _cse_value_key(kw[k])) for k in sorted(kw))
-  return (node.op, inputs_key, kwargs_key)
+  return (node.op, scope_key, inputs_key, kwargs_key)
 
 
 def _common_scoped_prefix(
@@ -1561,6 +1573,8 @@ def _simplify_once(
     clocks: clock.ClockAnalysis,
     protected_nodes: frozenset[Node],
     root_ids: frozenset[int] = frozenset(),
+    *,
+    cross_scope_cse: bool = True,
 ) -> bool:
   """Runs one pass of algebraic simplification and combinational CSE."""
   changed = False
@@ -1576,7 +1590,7 @@ def _simplify_once(
   order = analysis.causal_node_order(graph, domain=common.Domain.KAHN)
   for node in order:
     if node in protected_nodes:
-      bucket_key = _cse_bucket(node)
+      bucket_key = _cse_bucket(node, cross_scope_cse=cross_scope_cse)
       if bucket_key is not None:
         cse_buckets.setdefault(bucket_key, []).append(node)
       continue
@@ -1628,7 +1642,7 @@ def _simplify_once(
       changed = True
       continue
 
-    bucket_key = _cse_bucket(node)
+    bucket_key = _cse_bucket(node, cross_scope_cse=cross_scope_cse)
     if bucket_key is not None:
       bucket = cse_buckets.setdefault(bucket_key, [])
       node_clk = clocks.node_clock(node)
@@ -1655,6 +1669,7 @@ def optimize_graph(
     graph: Graph,
     *,
     extra_roots: Iterable[Any] | None = None,
+    cross_scope_cse: bool = True,
 ) -> Graph:
   """Optimizes a finalized Graph in place (algebraic folding, CSE, and DCE).
 
@@ -1676,6 +1691,12 @@ def optimize_graph(
     graph: Finalized Psyre `Graph` to optimize.
     extra_roots: Optional iterable of additional root streams, nodes, or names
       to keep alive. Explicit `Node` objects in `extra_roots` are not replaced.
+    cross_scope_cse: When `True` (default), CSE merges equivalent pure nodes
+      across `@psyre_node` / `push_prefix` boundaries and hoists the retained
+      node to their common enclosing scope and prefix. When `False`, CSE is
+      restricted to nodes sharing the same prefix and `NodeScope` stack so
+      hierarchical scope boundaries stay intact (for example, in schematic
+      visualization).
 
   Returns:
     The optimized `graph`.
@@ -1714,7 +1735,13 @@ def optimize_graph(
     root_ids = frozenset(
         s.id for s in graph.collect_root_streams(extra_list)
     )
-    if not _simplify_once(graph, clocks, protected_nodes, root_ids):
+    if not _simplify_once(
+        graph,
+        clocks,
+        protected_nodes,
+        root_ids,
+        cross_scope_cse=cross_scope_cse,
+    ):
       return graph
     # Re-attach explicit `extra_roots` names whose stream matched a default
     # `prod.op` (skipped by `replace_stream`'s `is_explicit_stream_name` filter)

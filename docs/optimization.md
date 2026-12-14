@@ -152,9 +152,11 @@ where `common.is_pure_step_func(node.step_func)` is `True` (including built-in
 `Stream` ops, `psyre.math.{axpy,exp,sumprod,tanh,top2_softmax,grad_top2_softmax}`,
 `@psyre_comb`, and pure NumPy/JAX lifted ops)—are deduplicated when:
 
-1. Hierarchy decorations (`@psyre_node` / `push_prefix`) are ignored so CSE
-   breaks through `@psyre_node` boundaries, hoisting the retained node to the
-   common enclosing prefix and `NodeScope`.
+1. By default (`cross_scope_cse=True`), hierarchy decorations (`@psyre_node` /
+   `push_prefix`) are ignored so CSE breaks through `@psyre_node` boundaries,
+   hoisting the retained node to the common enclosing prefix and `NodeScope`.
+   When `cross_scope_cse=False`, CSE requires matching prefix and `NodeScope`
+   stacks so pure ops stay confined to their authored scopes without hoisting.
 2. They share the same operator identity via
    [`common.same_step_func(a.step_func, b.step_func)`](common.md#node-decorators--cache-free-structural-cse-same_step_func)
    (with `when`/`whennot` unified under `normalize_when_selector` and
@@ -218,11 +220,14 @@ def optimize_graph(
     graph: Graph,
     *,
     extra_roots: Iterable[Any] | None = None,
+    cross_scope_cse: bool = True,
 ) -> Graph
 ```
 
 Runs fixed-point algebraic/boolean/mux folding, pure combinational CSE, and DCE
-in place on a finalized `Graph` and returns `graph`.
+in place on a finalized `Graph` and returns `graph`. Passing
+`cross_scope_cse=False` keeps CSE intra-scope while preserving all other
+simplifications and DCE.
 
 ## See Also
 

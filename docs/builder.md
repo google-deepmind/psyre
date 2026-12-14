@@ -176,16 +176,20 @@ def build_graph(
     domain: Domain = Domain.KAHN,
     optimize: bool = True,
     extra_roots: Iterable[Any] | None = None,
+    cross_scope_cse: bool = True,
     **kwargs: Any,
 ) -> Graph
 ```
 
 Executes Stage 1 to construct, finalize, and optionally optimize a `Graph` from
-`main_func(*args, **kwargs)`. Defaults to `Timing.SYNC`, `Domain.KAHN`, and
-`optimize=True` (`timing=None` leaves the graph's timing unspecified). `timing`
-and `domain` are type-checked (`TypeError`) and never forwarded to `main_func`,
-so a program parameter named `timing` or `domain` cannot be passed through
-`**kwargs`. `Domain.SCOTT` raises `NotImplementedError` under `Timing.ASYNC`.
+`main_func(*args, **kwargs)`. Defaults to `Timing.SYNC`, `Domain.KAHN`,
+`optimize=True`, and `cross_scope_cse=True` (`timing=None` leaves the graph's
+timing unspecified; set `cross_scope_cse=False` to disable cross-scope CSE
+hoisting while keeping algebraic folding, intra-scope CSE, and DCE active).
+`timing` and `domain` are type-checked (`TypeError`) and never forwarded to
+`main_func`, so a program parameter named `timing` or `domain` cannot be passed
+through `**kwargs`. `Domain.SCOTT` raises `NotImplementedError` under
+`Timing.ASYNC`.
 
 ### `lower_resets`
 

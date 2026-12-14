@@ -3855,6 +3855,91 @@ class GraphTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, 'does not belong to Graph'):
       g.resolve_node_scope(dead_scope)
 
+  def test_cross_scope_cse_disabled_preserves_node_scopes_and_prefixes(self):
+    def scoped_prog():
+      x = counter(1, name='x')
+
+      @psyre_node('left')
+      def left(v):
+        # Duplicate `v + 1` inside the same scope still merges via intra-scope
+        # CSE, while `ifthenelse(True, ...)` folds and dead ops are eliminated.
+        _ = v + 99
+        a = v + 1
+        b = v + 1
+        return ifthenelse(True, a + b, 0)
+
+      @psyre_node('right')
+      def right(v):
+        return (v + 1) * 3
+
+      @psyre_node('dup')
+      def dup(v):
+        return v + 7
+
+      return left(x), right(x), dup(x), dup(x)
+
+    g_raw = build_graph(scoped_prog, optimize=False)
+    g_cross = build_graph(scoped_prog, optimize=True, cross_scope_cse=True)
+    g_scoped = build_graph(scoped_prog, optimize=True, cross_scope_cse=False)
+
+    # Default cross-scope CSE merges `v + 1` across `left`/`right` and `v + 7`
+    # across both `dup` calls, hoisting them to root prefixes/scopes.
+    cross_add1 = [
+        n
+        for n in g_cross.nodes
+        if n.op == '__add__'
+        and any(s.is_one_periodic and s.const_value == 1 for s in n.inputs)
+    ]
+    self.assertLen(cross_add1, 1)
+    self.assertEqual(cross_add1[0].prefixes, ())
+    self.assertNotEmpty(cross_add1[0].cse_scope_ids)
+
+    # With `cross_scope_cse=False`, sibling scopes (`left`, `right`) and
+    # distinct invocations of `dup` stay separate without hoisting, while
+    # intra-scope CSE (`a` vs `b` in `left`), folding (`ifthenelse`), and DCE
+    # (`v + 99`) still run.
+    scoped_add1 = [
+        n
+        for n in g_scoped.nodes
+        if n.op == '__add__'
+        and any(s.is_one_periodic and s.const_value == 1 for s in n.inputs)
+    ]
+    self.assertLen(scoped_add1, 2)
+    self.assertCountEqual(
+        [n.prefixes for n in scoped_add1],
+        [(('left', 0),), (('right', 0),)],
+    )
+    scoped_add7 = [
+        n
+        for n in g_scoped.nodes
+        if n.op == '__add__'
+        and any(s.is_one_periodic and s.const_value == 7 for s in n.inputs)
+    ]
+    self.assertLen(scoped_add7, 2)
+    self.assertLen({n.node_scopes for n in scoped_add7}, 2)
+    for nd in g_scoped.nodes:
+      self.assertEmpty(nd.cse_scope_ids)
+    self.assertEmpty([n for n in g_scoped.nodes if n.op == 'ifthenelse'])
+    self.assertEmpty([
+        n
+        for n in g_scoped.nodes
+        if n.op == '__add__'
+        and any(s.is_one_periodic and s.const_value == 99 for s in n.inputs)
+    ])
+
+    # Direct `optimize_graph(..., cross_scope_cse=False)` matches `build_graph`.
+    g_direct = psyre.optimize_graph(
+        build_graph(scoped_prog, optimize=False), cross_scope_cse=False
+    )
+    self.assertEqual(
+        [n.name for n in g_direct.nodes], [n.name for n in g_scoped.nodes]
+    )
+
+    expected = Scheduler.run_graph(g_raw, horizon=4)
+    self.assertEqual(Scheduler.run_graph(g_cross, horizon=4), expected)
+    self.assertEqual(Scheduler.run_graph(g_scoped, horizon=4), expected)
+    self.assertEqual(Scheduler.run_graph(g_direct, horizon=4), expected)
+
 
 if __name__ == '__main__':
   absltest.main()

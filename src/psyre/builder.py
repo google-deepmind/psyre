@@ -1529,6 +1529,7 @@ def build_graph(
     domain: Domain = Domain.KAHN,
     optimize: bool = True,
     extra_roots: Iterable[Any] | None = None,
+    cross_scope_cse: bool = True,
     **kwargs: Any,
 ) -> Graph:
   """Executes Stage 1 to construct, finalize, and optionally optimize a Graph.
@@ -1542,6 +1543,9 @@ def build_graph(
     optimize: When `True` (default), runs `optimize_graph` after finalization.
     extra_roots: Optional iterable of additional root streams, nodes, or names
       to retain during optimization / dead-code elimination.
+    cross_scope_cse: Forwarded to `optimize_graph` when `optimize=True`. Set to
+      `False` to confine pure CSE within each `@psyre_node` / `push_prefix`
+      scope instead of hoisting shared ops to common ancestor scopes.
     **kwargs: Keyword arguments forwarded to `main_func`; `timing` and
       `domain` are arguments of `build_graph` and are not forwarded.
 
@@ -1582,5 +1586,9 @@ def build_graph(
   finally:
     active_builder.reset(token)
   if optimize:
-    optimize_graph(graph, extra_roots=extra_roots)
+    optimize_graph(
+        graph,
+        extra_roots=extra_roots,
+        cross_scope_cse=cross_scope_cse,
+    )
   return graph
