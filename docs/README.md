@@ -170,7 +170,8 @@ their respective submodules.)*
 | Module | Document | Summary |
 |---|---|---|
 | `psyre.numpy` | [numpy.md](numpy.md) | *(Optional)* NumPy stream-lifting proxy, multi-output unpacking, `batch_streams`, eager `vmap` |
-| `psyre.jax` & `psyre.jax.ops` | [jax.md](jax.md) | *(Optional)* JAX package entry point, `jnp`/`nn`/`random`/`scipy`, `lift`, `to_jax`/`to_numpy`, `register_jax_pytree` |
+| `psyre.jax` & `psyre.jax.ops` | [jax.md](jax.md) | *(Optional)* JAX package entry point, `jnp`/`nn`/`random`/`scipy`, `lift`, `make_hijax_namespace`, `to_jax`/`to_numpy`, `register_jax_pytree` |
+| `psyre.jax.hijax` | [jax_hijax.md](jax_hijax.md) | *(Optional)* Generic HiJAX (`HiType`/`HiPrim`) interop, `HiTypeAdapter`, `to_host`, `block_until_ready` |
 | `psyre.jax.lax` | [jax_lax.md](jax_lax.md) | *(Optional)* Lifted `jax.lax` & `jax.lax.linalg` with canonical JAX `Primitive` metadata |
 | `psyre.jax.transforms` | [jax_transforms.md](jax_transforms.md) | *(Optional)* Pointwise `lift_transform`, `vmap`, `grad`, `value_and_grad`, `pack_stream`/`unpack_stream`, `batch_streams`, `rewrite_dtype` |
 | `psyre.jax.jit` | [jax_jit.md](jax_jit.md) | *(Optional)* Lazy `jit` and convex same-clock `fuse_jit_islands`/`jit_graph` |

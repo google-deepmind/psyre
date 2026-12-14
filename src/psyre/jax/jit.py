@@ -46,6 +46,7 @@ from psyre.common import (
     validate_positive_int,
 )
 from psyre.graph import Graph, Node, iter_output_leaves, map_output_leaves
+from psyre.jax.hijax import is_hival
 from psyre.jax.ops import (
     NON_TRACED_STREAM_OPS,
     is_jax_step_func,
@@ -186,10 +187,17 @@ def _host_scalar_stream_ids(graph: Graph) -> frozenset[int]:
 
 
 def _is_jax_leaf(leaf: Any) -> bool:
-  if type(leaf) in (bool, int, float, complex) or isinstance(leaf, jax.Array):
+  """Returns True when `leaf` can be traced across a `jax.jit` boundary."""
+  if (
+      type(leaf) in (bool, int, float, complex)
+      or isinstance(leaf, jax.Array)
+      or is_hival(leaf)
+  ):
     return True
   if is_array_object(leaf) or is_numpy_scalar(leaf):
-    dtype = leaf.dtype
+    dtype = getattr(leaf, 'dtype', None)
+    if dtype is None:
+      return False
     return dtype.kind in ('b', 'i', 'u', 'f', 'c') or (
         dtype.kind == 'V'
         and dtype.names is None

@@ -342,8 +342,16 @@ def format_tag(value: Any, max_len: int | None = None) -> str:
   if isinstance(value, enum.Enum):
     text = f'{type(value).__name__}.{value.name}'
   elif is_array_object(value):
-    dims = ','.join(str(d) for d in value.shape)
-    text = f'{value.dtype}[{dims}]'
+    shape = getattr(value, 'shape', None)
+    dtype = getattr(value, 'dtype', None)
+    if isinstance(shape, tuple) and dtype is not None:
+      dims = ','.join(str(d) for d in shape)
+      text = f'{dtype}[{dims}]'
+    elif isinstance(shape, tuple):
+      dims = ','.join(str(d) for d in shape)
+      text = f'{type(value).__name__}[{dims}]'
+    else:
+      text = type(value).__name__
   else:
     text = repr(value)
   if max_len is not None and len(text) > max_len:

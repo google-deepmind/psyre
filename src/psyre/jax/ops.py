@@ -46,6 +46,11 @@ from psyre.common import (
     unwrap_inst_func,
     validate_positive_int,
 )
+from psyre.jax.hijax import (
+    is_hiprim,
+    is_hival,
+    to_host,
+)
 from psyre.payload import (
     ARRAY_ELEMWISE_NOUT,
     ARRAY_LINALG_NOUT,
@@ -366,9 +371,13 @@ def lift_with_nout_spec(
   """Internal `lift` variant accepting an int or argument-aware `NoutSpec`."""
   if not is_callable_target(fn):
     raise TypeError(f'psyre.jax.lift expects a callable, got {type(fn)}.')
-  if primitive is not None and not isinstance(primitive, PRIMITIVE_TYPE):
+  if (
+      primitive is not None
+      and not isinstance(primitive, PRIMITIVE_TYPE)
+      and not is_hiprim(primitive)
+  ):
     raise TypeError(
-        f'primitive must be a JAX Primitive or None, got '
+        f'primitive must be a JAX Primitive, HiPrim, or None, got '
         f'{type(primitive).__name__}.'
     )
   raw_fn = unwrap_inst_func(fn)
@@ -377,23 +386,32 @@ def lift_with_nout_spec(
       primitive = get_primitive(fn)
     if nout_spec is None:
       nout_spec = read_wrapper_nout_spec(fn)
+  raw_is_hiprim = is_hiprim(raw_fn)
+  if raw_is_hiprim and primitive is None:
+    primitive = raw_fn
   argnums = normalize_static_argnums(static_argnums)
   argnames = normalize_static_argnames(static_argnames)
   if raw_fn is not fn:
     argnums = argnums | getattr(fn, '_psyre_static_argnums', frozenset())
     argnames = argnames | getattr(fn, '_psyre_static_argnames', frozenset())
-  op_name = name or getattr(raw_fn, '__name__', 'jax_op')
+  op_name = (
+      name
+      or getattr(raw_fn, '__name__', '')
+      or (type(raw_fn).__name__ if raw_is_hiprim else 'jax_op')
+  )
   is_coercion = id(raw_fn) in _JNP_COERCION_IDS
   is_jax_fn = is_from_package(raw_fn, 'jax')
   is_impure_op = is_impure_jax_op(raw_fn)
-  is_pure = resolve_wrapper_purity(
-      fn, pure, default=is_jax_fn and not is_impure_op
+  default_pure = (
+      not bool(getattr(raw_fn, 'effects', ()))
+      if raw_is_hiprim
+      else (is_jax_fn and not is_impure_op)
   )
+  is_pure = resolve_wrapper_purity(fn, pure, default=default_pure)
   step_func = make_jax_step_func(
       raw_fn, name=op_name, pure=is_pure, primitive=primitive
   )
 
-  @functools.wraps(raw_fn)
   def wrapper(*args: Any, **kwargs: Any) -> Any:
     if is_impure_op:
       raise TypeError(
@@ -424,6 +442,12 @@ def lift_with_nout_spec(
         step_func, dyn_inputs, node_kwargs, name=op_name, nout=out_arity
     )
 
+  if hasattr(raw_fn, '__name__'):
+    functools.update_wrapper(wrapper, raw_fn)
+  else:
+    wrapper.__name__ = op_name
+    wrapper.__doc__ = getattr(type(raw_fn), '__doc__', None)
+
   return attach_wrapper_meta(
       wrapper,
       inst_func=raw_fn,
@@ -447,6 +471,7 @@ def make_jax_namespace(
     ] | None = None,
     submodules: Mapping[str, LiftedNamespace] | None = None,
     rejected: frozenset[str] = _REJECTED_IMPURE_NAMES,
+    pure: bool | None = True,
 ) -> LiftedNamespace:
   """Constructs a lazy `LiftedNamespace` lifting a JAX module/submodule."""
   prim_map = dict(primitives or {})
@@ -456,9 +481,12 @@ def make_jax_namespace(
   def _wrap(name: str, attr: Any) -> Any:
     if callable(attr) and not isinstance(attr, type):
       argnums, argnames = ho_map.get(name, ((), ()))
+      attr_pure = (
+          False if is_hiprim(attr) and getattr(attr, 'effects', ()) else pure
+      )
       return lift_with_nout_spec(
           attr,
-          pure=True,
+          pure=attr_pure,
           nout_spec=nout_map.get(name),
           static_argnums=argnums,
           static_argnames=argnames,
@@ -477,6 +505,52 @@ def make_jax_namespace(
           'Impure/IO JAX operation {label}.{name} is not supported on pure '
           'Psyre streams.'
       ),
+  )
+
+
+def make_hijax_namespace(
+    module: types.ModuleType,
+    label: str = '',
+    *,
+    pure: bool = True,
+    primitives: Mapping[str, Any] | None = None,
+    multi_output: Mapping[str, NoutSpec] | None = None,
+    higher_order: Mapping[
+        str, tuple[tuple[int, ...], tuple[str, ...]]
+    ] | None = None,
+    submodules: Mapping[str, LiftedNamespace] | None = None,
+    rejected: frozenset[str] = _REJECTED_IMPURE_NAMES,
+) -> LiftedNamespace:
+  """Lifts an external HiJAX module (functions & `HiPrim`s) onto `Stream`s.
+
+  Preserves classes/types (such as `HiType` subclasses and record schemas)
+  verbatim for annotations while lifting module functions and `HiPrim`
+  instances into JAX-tagged nodes eligible for `optimize_graph` CSE and
+  `fuse_jit_islands`.
+
+  Args:
+    module: Python module (or object) exposing HiJAX functions, `HiPrim`s,
+      and/or `HiType` classes.
+    label: Optional display label for the lifted namespace.
+    pure: Default purity for lifted callables without `HiPrim.effects`.
+    primitives: Optional mapping of attribute names to primitive objects.
+    multi_output: Optional mapping of attribute names to output-arity specs.
+    higher_order: Optional higher-order argument specifications.
+    submodules: Optional pre-lifted child namespaces.
+    rejected: Attribute names rejected as impure or unsupported.
+
+  Returns:
+    A `LiftedNamespace` proxying `module` onto Psyre `Stream`s.
+  """
+  return make_jax_namespace(
+      module,
+      label or getattr(module, '__name__', 'hijax'),
+      primitives=primitives,
+      multi_output=multi_output,
+      higher_order=higher_order,
+      submodules=submodules,
+      rejected=rejected,
+      pure=pure,
   )
 
 
@@ -514,22 +588,45 @@ def _make_converter(
   return _convert_stream
 
 
+def _to_jax_value(val: Any, dtype: Any = None) -> Any:
+  if is_hival(val):
+    if dtype is not None:
+      raise TypeError(
+          f'Cannot pass dtype={dtype!r} to to_jax() for HiType value '
+          f'{type(val).__name__}; use the HiType conversion/dequantize op.'
+      )
+    return val
+  return jnp.asarray(val, dtype=dtype)
+
+
+def _to_numpy_value(val: Any, dtype: Any = None) -> Any:
+  if is_hival(val):
+    if dtype is not None:
+      raise TypeError(
+          f'Cannot pass dtype={dtype!r} to to_numpy() for HiType value '
+          f'{type(val).__name__}; convert after to_numpy() or via the HiType.'
+      )
+    return to_host(val)
+  return np.asarray(val, dtype=dtype)
+
+
 to_jax = _make_converter(
-    jnp.asarray,
+    _to_jax_value,
     'to_jax',
     make_jax_step_func,
-    'Explicitly converts a `Stream` (or eager value) to `jax.Array`.',
+    'Explicitly converts a `Stream` (or eager value) to `jax.Array` '
+    '(passing `HiType` values through unchanged).',
 )
 setattr(to_jax, BACKEND_ATTR, True)
 
 # Intentionally emits plain (non-JAX-tagged) `make_comb_step_func` so host
 # NumPy outputs terminate `jax.jit` compilation islands cleanly.
 to_numpy = _make_converter(
-    np.asarray,
+    _to_numpy_value,
     'to_numpy',
     make_comb_step_func,
-    'Explicitly converts a `Stream` (or eager `jax.Array`) to host '
-    '`np.ndarray`.',
+    'Explicitly converts a `Stream` (or eager `jax.Array` / `HiType`) to host '
+    '`np.ndarray` (or host buffer tuple for multi-buffer `HiType`s).',
 )
 setattr(to_numpy, '_psyre_host_numpy', True)
 

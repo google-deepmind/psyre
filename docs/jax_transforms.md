@@ -98,11 +98,19 @@ All symbols below are re-exported from `psyre.jax`.
 - `batch_streams(fn, *streams, size, in_axes=0, out_axis=0, name='') -> Any`
 - `pack_stream(tree, *, name='') -> Any`
 - `unpack_stream(stream, spec, *, name='') -> Any`
+- `field(stream, attr, *, name='') -> Any`: Pure JAX-tagged projection reading
+  attribute/field `attr` from a `HiType` or struct `Stream`.
+- `unpack_struct(stream, fields, *, name='') -> tuple[Any, ...]`: Projects
+  multiple named fields from a `HiType` or struct `Stream`.
 - `lift_transform(jax_transform, fn, *t_args, name='', nout=None, require_pure=True, inherit_nout=True, **t_kwargs) -> Callable[..., Any]`
 - `vmap(fn, in_axes=0, out_axes=0, *, axis_name=None, axis_size=None, spmd_axis_name=None, nout=None, name='') -> Callable[..., Any]`
 - `grad(fun, argnums=0, has_aux=False, holomorphic=False, allow_int=False, *, nout=None, name='') -> Callable[..., Any]`
 - `value_and_grad(fun, argnums=0, has_aux=False, holomorphic=False, allow_int=False, *, nout=None, name='') -> Callable[..., Any]`
 - `rewrite_dtype(graph, *, target_dtype, source_dtype=None, ops=None, primitives=None, preferred_element_type=None, include_stream_ops=False) -> Graph`
+- `rewrite_types(graph, converter, *, ops=None, primitives=None,`
+  `include_stream_ops=False) -> Graph`: Non-destructively applies `converter` to
+  matching node leaves (generalizing `rewrite_dtype` to custom `HiType`
+  conversions).
 
 ## See Also
 

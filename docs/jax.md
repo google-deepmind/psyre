@@ -12,7 +12,7 @@ and XLA compilation to Psyre without adding a hard `jax` or `numpy` dependency
 to core `psyre`. Importing `psyre.jax` without JAX installed raises an
 actionable `ImportError` pointing to `pip install "psyre[jax]"`.
 
-The package is organized into four focused implementation modules re-exported
+The package is organized into five focused implementation modules re-exported
 from `psyre.jax`:
 
 - **`psyre.jax.ops`** *(documented on this page)*: Core JAX lifting engine
@@ -20,13 +20,16 @@ from `psyre.jax`:
   `is_jax_step_func`), explicit boundary adapters (`to_jax`, `to_numpy`),
   `register_jax_pytree`, and lifted namespaces `numpy` (`jnp`), `nn`, `random`,
   and `scipy`.
+- **[`psyre.jax.hijax`](jax_hijax.md)**: Generic HiJAX (`HiType` / `HiPrim`)
+  predicates, `HiTypeAdapter` hooks, host synchronization, and stream interop.
 - **[`psyre.jax.lax`](jax_lax.md)**: Lifted `jax.lax` and `jax.lax.linalg` with
   auto-discovered canonical JAX `Primitive` metadata, higher-order intra-tick
   control flow, and multi-output unpacking.
 - **[`psyre.jax.transforms`](jax_transforms.md)**: Pointwise lifting-time
   transformations without Stage-1 `Jaxpr` tracing (`lift_transform`, `vmap`,
-  `grad`, `value_and_grad`, `pack_stream`, `unpack_stream`, `stack_streams`,
-  `unstack_stream`, `batch_streams`, and `rewrite_dtype`).
+  `grad`, `value_and_grad`, `pack_stream`, `unpack_stream`, `field`,
+  `unpack_struct`, `stack_streams`, `unstack_stream`, `batch_streams`,
+  `rewrite_dtype`, and `rewrite_types`).
 - **[`psyre.jax.jit`](jax_jit.md)**: Lazy `jax.jit` lifting and maximal
   same-clock convex island fusion (`fuse_jit_islands`, `jit_graph`).
 
@@ -119,14 +122,18 @@ bridge raises `TypeError` instead of recursing infinitely.
 ### `psyre.jax` Package Exports (`__all__`)
 
 - **From `psyre.jax.ops`**: `get_primitive`, `is_jax_step_func`, `lift`,
-  `numpy` (and alias `jnp`), `nn`, `random`, `scipy`, `register_jax_pytree`,
-  `to_jax`, `to_numpy`.
+  `make_hijax_namespace`, `numpy` (and alias `jnp`), `nn`, `random`, `scipy`,
+  `register_jax_pytree`, `to_jax`, `to_numpy`.
 - **From `psyre.payload`**: `LiftedNamespace`.
+- **From [`psyre.jax.hijax`](jax_hijax.md)**: `hijax` submodule, `HAS_HIJAX`,
+  `HiTypeAdapter`, `is_hitype`, `is_hiprim`, `is_hival`,
+  `register_hitype_adapter`, `unregister_hitype_adapter`, `get_hitype_adapter`,
+  `to_host`, `block_until_ready`.
 - **From [`psyre.jax.lax`](jax_lax.md)**: `lax` submodule.
 - **From [`psyre.jax.transforms`](jax_transforms.md)**: `BatchError`,
   `lift_transform`, `vmap`, `grad`, `value_and_grad`, `pack_stream`,
-  `unpack_stream`, `stack_streams`, `unstack_stream`, `batch_streams`,
-  `rewrite_dtype`.
+  `unpack_stream`, `field`, `unpack_struct`, `stack_streams`, `unstack_stream`,
+  `batch_streams`, `rewrite_dtype`, `rewrite_types`.
 - **From [`psyre.jax.jit`](jax_jit.md)**: `JitIslandInfo`, `jit`,
   `fuse_jit_islands`, `jit_graph`.
 

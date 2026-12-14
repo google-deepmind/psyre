@@ -124,12 +124,23 @@ def same_const_value(av: Any, bv: Any) -> bool:
     except (TypeError, ValueError, RuntimeError):
       return False
   if is_array_object(av):
-    if av.shape != bv.shape or av.dtype != bv.dtype:
+    av_shape = getattr(av, 'shape', None)
+    bv_shape = getattr(bv, 'shape', None)
+    av_dtype = getattr(av, 'dtype', None)
+    bv_dtype = getattr(bv, 'dtype', None)
+    if (
+        not isinstance(av_shape, tuple)
+        or not isinstance(bv_shape, tuple)
+        or av_dtype is None
+        or bv_dtype is None
+    ):
+      return av is bv
+    if av_shape != bv_shape or av_dtype != bv_dtype:
       return False
     if (
-        not av.shape
+        not av_shape
         and type(av).__module__ == 'numpy'
-        and getattr(av.dtype, 'kind', None) != 'O'
+        and getattr(av_dtype, 'kind', None) != 'O'
     ):
       return same_const_value(av.item(), bv.item())
     return av is bv

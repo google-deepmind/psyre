@@ -51,6 +51,12 @@ from psyre.common import (
     validate_positive_int,
 )
 from psyre.graph import Graph, Node, map_output_leaves
+from psyre.jax.hijax import (
+    get_field as _get_hifield,
+    is_hival,
+    slice_hival_axis,
+    stack_hivals,
+)
 from psyre.jax.ops import (
     NON_TRACED_STREAM_OPS,
     emit_jax_comb_node,
@@ -65,6 +71,7 @@ from psyre.jax.ops import (
 )
 from psyre.payload import (
     is_array_object,
+    is_callable_target,
     is_dynamic_leaf,
     is_int_axis,
     is_numpy_scalar,
@@ -89,20 +96,36 @@ class BatchError(ValueError):
   """Raised when `psyre.jax.batch_streams` receives invalid batch axes."""
 
 
+def _jax_stack(vals: Sequence[Any], axis: int = 0) -> Any:
+  if any(is_hival(v) for v in vals):
+    return stack_hivals(vals, axis=axis)
+  return jnp.stack(vals, axis=axis)
+
+
 stack_streams = make_stack_streams(
-    jnp.stack,
+    _jax_stack,
     make_jax_step_func,
     emit_comb_node,
-    doc='Stacks one or more array `Stream`s along `axis` via `jnp.stack`.',
+    doc=(
+        'Stacks one or more `jax.Array` or `HiType` `Stream`s along `axis` '
+        '(via `jnp.stack` or registered/generic HiJAX stacking).'
+    ),
 )
+
 
 unstack_stream = make_unstack_stream(
     jnp.asarray,
     jnp.moveaxis,
     make_jax_step_func,
     emit_comb_node,
-    doc='Unstacks an array `Stream` into a `size`-tuple of `Stream`s.',
+    is_custom_fn=is_hival,
+    custom_slice_fn=slice_hival_axis,
+    doc=(
+        'Unstacks a `jax.Array` or `HiType` `Stream` into a `size`-tuple '
+        'of lane `Stream`s along `axis`.'
+    ),
 )
+
 
 batch_streams = make_batch_streams(
     unstack_stream,
@@ -112,10 +135,82 @@ batch_streams = make_batch_streams(
     error_cls=BatchError,
     doc=(
         'Structural Stage-1 lane expansion instantiating `size` independent '
-        'copies of `fn` on unstacked `jax.Array` `Stream` lanes. Supports '
-        'arbitrary heterogeneous per-lane clocks, automata, and state machines.'
+        'copies of `fn` on unstacked `jax.Array` or `HiType` `Stream` lanes. '
+        'Supports arbitrary heterogeneous per-lane clocks, automata, and '
+        'state machines.'
     ),
 )
+
+
+@functools.lru_cache(maxsize=256)
+def _make_field_step(attr: str) -> Callable[..., Any]:
+  def _read_field(val: Any) -> Any:
+    return _get_hifield(val, attr)
+
+  label = f'field({attr})'
+  _read_field.__name__ = label
+  return make_jax_step_func(_read_field, name=label, pure=True)
+
+
+def field(stream: Any, attr: str, *, name: str = '') -> Any:
+  """Reads attribute/property `attr` from a `Stream` carrying a `HiType`/struct.
+
+  Emits a pure JAX-tagged combinational projection that fuses cleanly inside
+  `fuse_jit_islands` / `jit_graph`, and executes eagerly on non-stream values.
+
+  Args:
+    stream: Input `Stream` (or eager value) carrying a `HiType` or struct.
+    attr: Non-empty attribute/field name to read.
+    name: Optional node/stream name override.
+
+  Returns:
+    A `Stream` (or eager value) carrying the extracted attribute.
+  """
+  if not isinstance(attr, str) or not attr:
+    raise ValueError(f'field attr must be a non-empty str, got {attr!r}.')
+  if not is_dynamic_leaf(stream):
+    return _get_hifield(stream, attr)
+  return emit_jax_comb_node(
+      _make_field_step(attr),
+      (stream,),
+      {},
+      name=name or f'field_{attr}',
+  )
+
+
+def unpack_struct(
+    stream: Any, fields: Sequence[str], *, name: str = ''
+) -> tuple[Any, ...]:
+  """Projects named `fields` of a `Stream` carrying a `HiType`/struct.
+
+  Each projected field is a pure JAX-tagged `Stream` eligible for CSE and
+  `fuse_jit_islands`.
+
+  Args:
+    stream: Input `Stream` (or eager value) carrying a `HiType` or struct.
+    fields: Non-empty sequence of attribute/field names to project.
+    name: Optional prefix for emitted field stream names.
+
+  Returns:
+    A tuple of projected `Stream`s (or eager values) matching `fields`.
+  """
+  if isinstance(fields, (str, bytes)) or not isinstance(fields, Sequence):
+    raise TypeError(
+        'unpack_struct fields must be a sequence of field names, got '
+        f'{type(fields).__name__}.'
+    )
+  field_names = tuple(fields)
+  if not field_names or any(
+      not isinstance(f, str) or not f for f in field_names
+  ):
+    raise ValueError(
+        f'unpack_struct fields must be non-empty strings, got {fields!r}.'
+    )
+  if not is_dynamic_leaf(stream):
+    return tuple(_get_hifield(stream, f) for f in field_names)
+  target = _memoize_thunk(stream)
+  prefix = f'{name}.' if name else ''
+  return tuple(field(target, f, name=f'{prefix}{f}') for f in field_names)
 
 
 @functools.lru_cache(maxsize=128)
@@ -457,6 +552,8 @@ def value_and_grad(
 
 
 def _matches_dtype(val: Any, source_dtype: Any) -> bool:
+  if is_hival(val):
+    return False
   if not is_array_object(val) and not is_numpy_scalar(val):
     return source_dtype is None and isinstance(val, float)
   try:
@@ -470,31 +567,18 @@ def _matches_dtype(val: Any, source_dtype: Any) -> bool:
   )
 
 
-def _cast_tree(val: Any, target_dtype: Any, source_dtype: Any) -> Any:
-  return jax.tree_util.tree_map(
-      lambda leaf: (
-          jnp.asarray(leaf, dtype=target_dtype)
-          if _matches_dtype(leaf, source_dtype)
-          else leaf
-      ),
-      val,
-  )
-
-
-def rewrite_dtype(
+def _rewrite_graph_nodes(
     graph: Graph,
+    leaf_fn: Callable[[Any], Any],
     *,
-    target_dtype: Any,
-    source_dtype: Any = None,
     ops: Iterable[str] | None = None,
     primitives: Iterable[Any] | None = None,
     preferred_element_type: Any = None,
     include_stream_ops: bool = False,
+    fallback_name: str = 'rewrite_op',
 ) -> Graph:
-  """Returns a cloned `Graph` casting inputs of matching JAX/lax nodes."""
+  """Clones `graph`, rewriting matching node input leaves with `leaf_fn`."""
   graph.require_finalized()
-  target_dt = jnp.dtype(target_dtype)
-  src_dt = None if source_dtype is None else jnp.dtype(source_dtype)
   pref_dt = (
       None
       if preferred_element_type is None
@@ -525,7 +609,7 @@ def rewrite_dtype(
         and (prim in prim_objs or getattr(prim, 'name', '') in prim_names)
     )
 
-  def _wrap_cast_step(node: Node) -> Callable[..., Any]:
+  def _wrap_step(node: Node) -> Callable[..., Any]:
     raw_fn = getattr(node.step_func, '_psyre_inst_func')
     node_kwargs = node.kwargs
     prim = get_primitive(node)
@@ -541,15 +625,15 @@ def rewrite_dtype(
         and node.op in NON_TRACED_STREAM_OPS
     )
 
-    def _cast_inst(*vals: Any) -> Any:
+    def _rewritten_inst(*vals: Any) -> Any:
       c_args, c_kw = materialize_comb_call(node_kwargs, vals)
-      c_args = tuple(_cast_tree(a, target_dt, src_dt) for a in c_args)
+      c_args = tuple(jax.tree_util.tree_map(leaf_fn, a) for a in c_args)
       if c_kw:
         c_kw = {
             k: (
                 v
                 if k in ('preferred_element_type', 'dtype')
-                else _cast_tree(v, target_dt, src_dt)
+                else jax.tree_util.tree_map(leaf_fn, v)
             )
             for k, v in c_kw.items()
         }
@@ -566,16 +650,16 @@ def rewrite_dtype(
           c_kw = {**c_kw, 'preferred_element_type': pref_dt}
       return raw_fn(*c_args, **c_kw) if c_kw else raw_fn(*c_args)
 
-    _cast_inst.__name__ = callable_name(raw_fn, 'cast_op')
+    _rewritten_inst.__name__ = callable_name(raw_fn, fallback_name)
     if keep_non_jax:
-      return make_comb_step_func(_cast_inst, name=node.op)
-    return make_jax_step_func(_cast_inst, name=node.op, primitive=prim)
+      return make_comb_step_func(_rewritten_inst, name=node.op)
+    return make_jax_step_func(_rewritten_inst, name=node.op, primitive=prim)
 
   new_graph, stream_map = graph.clone_streams()
   for node in graph.nodes:
     if _should_rewrite(node):
       new_graph.copy_node_into(
-          node, stream_map, step_func=_wrap_cast_step(node), kwargs={}
+          node, stream_map, step_func=_wrap_step(node), kwargs={}
       )
     else:
       new_graph.copy_node_into(node, stream_map)
@@ -585,3 +669,69 @@ def rewrite_dtype(
     )
   new_graph.mark_finalized()
   return new_graph
+
+
+def rewrite_dtype(
+    graph: Graph,
+    *,
+    target_dtype: Any,
+    source_dtype: Any = None,
+    ops: Iterable[str] | None = None,
+    primitives: Iterable[Any] | None = None,
+    preferred_element_type: Any = None,
+    include_stream_ops: bool = False,
+) -> Graph:
+  """Returns a cloned `Graph` casting inputs of matching JAX/lax nodes."""
+  target_dt = jnp.dtype(target_dtype)
+  src_dt = None if source_dtype is None else jnp.dtype(source_dtype)
+  return _rewrite_graph_nodes(
+      graph,
+      lambda leaf: (
+          jnp.asarray(leaf, dtype=target_dt)
+          if _matches_dtype(leaf, src_dt)
+          else leaf
+      ),
+      ops=ops,
+      primitives=primitives,
+      preferred_element_type=preferred_element_type,
+      include_stream_ops=include_stream_ops,
+      fallback_name='cast_op',
+  )
+
+
+def rewrite_types(
+    graph: Graph,
+    converter: Callable[[Any], Any],
+    *,
+    ops: Iterable[str] | None = None,
+    primitives: Iterable[Any] | None = None,
+    include_stream_ops: bool = False,
+) -> Graph:
+  """Returns a cloned `Graph` applying `converter` to leaves of matching nodes.
+
+  Generalizes `rewrite_dtype` to custom `HiType` conversions (e.g. quantizing
+  floating leaves into a block-floating-point or fixed-point `HiType`).
+
+  Args:
+    graph: Finalized source `Graph` to clone and rewrite.
+    converter: Callable applied to each PyTree leaf of matching node inputs
+      (skipping `dtype` and `preferred_element_type` kwargs).
+    ops: Optional filter of node op names to rewrite.
+    primitives: Optional filter of primitive objects or names to rewrite.
+    include_stream_ops: Whether to also rewrite non-JAX stream operator nodes.
+
+  Returns:
+    A new finalized `Graph` with `converter` applied to matching nodes.
+  """
+  if not is_callable_target(converter):
+    raise TypeError(
+        f'rewrite_types converter must be callable, got {type(converter)}.'
+    )
+  return _rewrite_graph_nodes(
+      graph,
+      converter,
+      ops=ops,
+      primitives=primitives,
+      include_stream_ops=include_stream_ops,
+      fallback_name='convert_op',
+  )

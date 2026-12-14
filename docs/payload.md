@@ -140,6 +140,12 @@ custom registered PyTrees mixing `Stream` leaves with static data:
 - `is_numpy_bool(value: Any) -> bool`, `is_numpy_bool_array_scalar(value: Any) -> bool`,
   `is_numpy_scalar(value: Any) -> bool`, `is_array_object(value: Any) -> bool`,
   `is_nan_scalar(value: Any) -> bool`, `is_builtin_scalar_value(value: Any) -> bool`
+- `register_array_like_predicate(pred: Callable[[Any], bool]) -> None`,
+  `unregister_array_like_predicate(pred: Callable[[Any], bool]) -> None`,
+  `is_registered_array_like(value: Any) -> bool`: Extensible hook letting
+  optional backends (such as [`psyre.jax.hijax`](jax_hijax.md)) mark custom
+  array-like payloads (e.g. JAX `HiType` values without `.shape`/`.dtype`) as
+  opaque array leaves without adding dependencies to core `psyre`.
 - `contains_stream_or_thunk(value: Any, seen: set[int] | None = None, *, include_zero_arg_fn: bool = False) -> bool`
 - `zero_sign_key(value: Any) -> Any`, `exact_value_key(value: Any) -> Any | None`,
   `safe_scalar_eq(av: Any, bv: Any) -> bool`

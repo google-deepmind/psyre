@@ -95,6 +95,36 @@ NoutSpec = int | Callable[[tuple[Any, ...], Mapping[str, Any]], int]
 _pytree_registry: dict[
     type[Any], tuple[PyTreeFlattenFn, PyTreeUnflattenFn]
 ] = {}
+_array_like_predicates: list[Callable[[Any], bool]] = []
+
+
+def register_array_like_predicate(pred: Callable[[Any], bool]) -> None:
+  """Registers a predicate recognizing custom array-like objects."""
+  if not is_callable_target(pred):
+    raise TypeError('pred must be callable.')
+  if pred not in _array_like_predicates:
+    _array_like_predicates.append(pred)
+
+
+def unregister_array_like_predicate(pred: Callable[[Any], bool]) -> None:
+  """Unregisters a previously registered custom array-like predicate."""
+  try:
+    _array_like_predicates.remove(pred)
+  except ValueError:
+    pass
+
+
+def is_registered_array_like(value: Any) -> bool:
+  """Returns True when any registered array-like predicate accepts `value`."""
+  if not _array_like_predicates:
+    return False
+  for pred in _array_like_predicates:
+    try:
+      if pred(value):
+        return True
+    except Exception:  # pylint: disable=broad-exception-caught
+      continue
+  return False
 
 
 def get_pytree_node(
@@ -192,10 +222,10 @@ def is_numpy_bool(value: Any) -> bool:
 def is_numpy_bool_array_scalar(value: Any) -> bool:
   """Returns True for 0-D boolean `np.ndarray` without importing `numpy`."""
   return (
-      is_array_object(value)
-      and not value.shape
-      and type(value).__module__ == 'numpy'
-      and getattr(value.dtype, 'kind', None) == 'b'
+      type(value).__module__ == 'numpy'
+      and is_array_object(value)
+      and not getattr(value, 'shape', (1,))
+      and getattr(getattr(value, 'dtype', None), 'kind', None) == 'b'
   )
 
 
@@ -223,6 +253,8 @@ def is_array_object(value: Any) -> bool:
       or isinstance(value, (enum.Enum, tuple, list, set, frozenset, Mapping))
   ):
     return False
+  if is_registered_array_like(value):
+    return True
   if (
       getattr(cls, 'shape', None) is None
       and getattr(cls, 'dtype', None) is None
@@ -333,9 +365,11 @@ def contains_stream_or_thunk(
 
 
 def _is_non_scalar_array(value: Any) -> bool:
-  return is_array_object(value) and (
-      bool(value.shape) or type(value).__module__ != 'numpy'
-  )
+  if not is_array_object(value):
+    return False
+  if type(value).__module__ != 'numpy':
+    return True
+  return bool(getattr(value, 'shape', ()))
 
 
 def safe_scalar_eq(av: Any, bv: Any) -> bool:
@@ -1233,6 +1267,8 @@ def make_unstack_stream(
     make_step_fn: Callable[..., Any],
     emit_fn: Callable[..., Any],
     *,
+    is_custom_fn: Callable[[Any], bool] | None = None,
+    custom_slice_fn: Callable[[Any, int, int, int], Any] | None = None,
     doc: str = '',
 ) -> Callable[..., tuple[Any, ...]]:
   """Builds a backend-parameterized `unstack_stream(stream, size, axis=0)`."""
@@ -1240,6 +1276,12 @@ def make_unstack_stream(
   @functools.lru_cache(maxsize=256)
   def _cached_slice_step(axis: int, size: int, idx: int) -> Callable[..., Any]:
     def _slice_axis(arr: Any) -> Any:
+      if (
+          is_custom_fn is not None
+          and custom_slice_fn is not None
+          and is_custom_fn(arr)
+      ):
+        return custom_slice_fn(arr, size, axis, idx)
       arr_v = asarray_fn(arr)
       moved = moveaxis_fn(arr_v, axis, 0)
       if moved.shape[0] != size:
