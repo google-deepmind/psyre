@@ -57,6 +57,8 @@ All symbols below are re-exported from `psyre.jax`:
 
 ## See Also
 
+- `psyre.jax.examples.hijax_block_fp` — End-to-end `BlockFloat` and
+  `PackedPacket` HiJAX reactive stream examples
 - [`psyre.jax`](jax.md) — Core JAX lifting and backend boundary adapters
 - [`psyre.jax.transforms`](jax_transforms.md) — `vmap`, `grad`, `value_and_grad`, `batch_streams`, `rewrite_types`
 - [`psyre.jax.jit`](jax_jit.md) — Maximal same-clock convex `jax.jit` island fusion
