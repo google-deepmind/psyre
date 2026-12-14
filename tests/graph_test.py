@@ -2940,8 +2940,19 @@ class GraphTest(absltest.TestCase):
         (psyre.when, ['c', 'i', 'values', 'negated', 'selector', 'name']),
         (
             psyre.buffer,
-            ['i_stream', 'i_p_stream', 'o_p_stream', 'size', 'name'],
+            [
+                'i_stream',
+                'i_p_stream',
+                'o_p_stream',
+                'size',
+                'to',
+                'delay',
+                'max_size',
+                'ordering',
+                'name',
+            ],
         ),
+        (psyre.shift_reg, ['i_stream', 'stages', 'name']),
         (psyre.current, ['b', 'i', 'default', 'name']),
     ):
       self.assertEqual(list(inspect.signature(fn).parameters), params)

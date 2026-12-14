@@ -432,7 +432,13 @@ def _lower_arms(builder: GraphBuilder) -> None:
           new_inputs[port] = lower_stream(
               new_inputs[port], arm_stack_entry, raw_pfxs, raw_scopes
           )
-    elif node_arms and not node.is_primitive('pre'):
+    elif node_arms and not (
+        node.is_primitive('pre')
+        or (
+            node.is_primitive('shift_reg')
+            and int(node.kwargs.get('stages', 1)) >= 1
+        )
+    ):
       inst_len = 1 if node.is_primitive('fby') else len(new_inputs)
       for i in range(min(inst_len, len(new_inputs))):
         new_inputs[i] = lower_stream(
@@ -477,11 +483,19 @@ def _lower_arms(builder: GraphBuilder) -> None:
   for node in initial_nodes:
     visit(node)
 
-  # Pass 2: lower delayed inputs of `fby` and `pre`:
+  # Pass 2: lower delayed inputs of `fby`, `pre`, and `shift_reg(stages >= 1)`:
   for node in initial_nodes:
-    if not node.is_primitive('fby', 'pre') or not node.arms:
+    if not node.arms:
       continue
-    delayed_port = 0 if node.is_primitive('pre') else 1
+    if node.is_primitive('fby'):
+      delayed_port = 1
+    elif node.is_primitive('pre') or (
+        node.is_primitive('shift_reg')
+        and int(node.kwargs.get('stages', 1)) >= 1
+    ):
+      delayed_port = 0
+    else:
+      continue
     if delayed_port >= len(node.inputs):
       continue
     delayed_s = node.inputs[delayed_port]

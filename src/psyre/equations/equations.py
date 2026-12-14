@@ -58,6 +58,10 @@ from typing import Any, override
 
 # pylint: disable=g-importing-member,g-multiple-import
 from psyre.builder import GraphBuilder
+from psyre.clock_expr import (
+    is_clock_expr_like,
+    with_clock,
+)
 from psyre.common import (
     BlockHandle,
     CapturedEnv,
@@ -477,7 +481,7 @@ class EquationScope(dict):
     self._auto_name = auto_name
     self._assigned_names: frozenset[str] | None = None
     self._forward_refs: dict[str, Thunk] = {}
-    self._binding_prefixes: dict[str, tuple[tuple[str, int], ...]] = {}
+    self._binding_envs: dict[str, CapturedEnv] = {}
     if initial:
       for key, val in initial.items():
         if isinstance(val, BlockHandle):
@@ -567,10 +571,10 @@ class EquationScope(dict):
           )
       if isinstance(value, BlockHandle):
         value = _LazyBlockHandle(value)
-      elif isinstance(value, Thunk):
-        self._binding_prefixes[key] = prefix_stack.get()
       elif self._auto_name and isinstance(value, Stream):
         self.name_stream(key, value)
+      if is_building():
+        self._binding_envs[key] = CapturedEnv.capture()
     super().__setitem__(key, value)
 
   def __delitem__(self, key: str) -> None:
@@ -642,7 +646,13 @@ def _build_class_hook() -> Iterator[None]:
 
 
 class Equations(type):
-  """Metaclass turning a class body into a lambda-free Psyre equation block."""
+  """Metaclass turning a class body into a lambda-free Psyre equation block.
+
+  PEP 526 clock annotations (`x: P('(ft)*') = expr`) are translated to
+  `with_clock(x, ...)` when live annotation objects are present. Modules using
+  `from __future__ import annotations` stringify annotations (which are left
+  untouched as typing metadata); use explicit `with_clock(x, ...)` there.
+  """
 
   @classmethod
   def __prepare__(
@@ -680,10 +690,10 @@ class Equations(type):
       if resolved is not val:
         resolved = _resolve_tree(resolved, namespace)
         if auto_name and isinstance(resolved, Stream):
-          bind_pfx = namespace._binding_prefixes.get(key)  # pylint: disable=protected-access
+          bind_env = namespace._binding_envs.get(key)  # pylint: disable=protected-access
           env = (
-              dataclasses.replace(val._env, prefixes=bind_pfx)  # pylint: disable=protected-access
-              if bind_pfx is not None
+              dataclasses.replace(val._env, prefixes=bind_env.prefixes)  # pylint: disable=protected-access
+              if bind_env is not None
               else val._env  # pylint: disable=protected-access
           )
           with env.restore():
@@ -715,6 +725,59 @@ class Equations(type):
       _resolve_binding(key, val)
     for key, val in container_bindings:
       dict.__setitem__(namespace, key, _resolve_tree(val, namespace))
+
+    # Turn PEP 526 `ClockExpr` / `PeriodicWord` / `Clock` annotations on bound
+    # streams (e.g. `x: delay(3) >> b = expr`) into `with_clock(x, ck)` while
+    # leaving ordinary Python typing annotations untouched.
+    raw_anns: Mapping[str, Any] = {}
+    if '__annotations__' in namespace:
+      maybe_anns = dict.__getitem__(namespace, '__annotations__')
+      if isinstance(maybe_anns, Mapping):
+        raw_anns = maybe_anns
+    elif '__annotate_func__' in namespace:
+      ann_fn = dict.__getitem__(namespace, '__annotate_func__')
+      if callable(ann_fn):
+        try:
+          maybe_anns = ann_fn(1)
+          if isinstance(maybe_anns, Mapping):
+            raw_anns = maybe_anns
+        except (NameError, AttributeError):
+          # Preserve sibling clock annotations even when an unrelated PEP 649
+          # typing annotation references an undefined forward type.
+          try:
+            import annotationlib  # pylint: disable=g-import-not-at-top
+
+            maybe_anns = annotationlib.call_annotate_function(
+                ann_fn, annotationlib.Format.FORWARDREF
+            )
+            if isinstance(maybe_anns, Mapping):
+              raw_anns = maybe_anns
+          except (ImportError, NameError, AttributeError, TypeError):
+            raw_anns = {}
+    if raw_anns and active_builder.get() is not None:
+      for ann_key, raw_ann in raw_anns.items():
+        if _is_dunder(ann_key):
+          continue
+        resolved_ann = _resolve_tree(raw_ann, namespace)
+        if not is_clock_expr_like(resolved_ann):
+          continue
+        if ann_key not in namespace:
+          raise NameError(
+              f'Clock annotation on unbound name {ann_key!r}.'
+          )
+        bound = dict.__getitem__(namespace, ann_key)
+        if not isinstance(bound, (Stream, LazyThunk)):
+          raise TypeError(
+              f'Clock annotation on {ann_key!r} expects a Stream, got '
+              f'{type(bound).__name__}.'
+          )
+        bind_env = namespace._binding_envs.get(ann_key)  # pylint: disable=protected-access
+        with (
+            bind_env.restore()
+            if bind_env is not None
+            else contextlib.nullcontext()
+        ):
+          with_clock(bound, resolved_ann)
 
     has_output = '__output__' in namespace
     if has_output:

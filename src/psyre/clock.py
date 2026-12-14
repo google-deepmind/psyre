@@ -83,6 +83,14 @@ import dataclasses
 from psyre.analysis import (
     causal_node_order,
 )
+from psyre.clock_expr import (
+    BASE_CLOCK_EXPR,
+    ClockExpr,
+    ClockVar,
+    StreamStepExpr,
+    as_clock_expr,
+    chain_clocks,
+)
 from psyre.common import (
     ArmScope,
     MergeSelector,
@@ -97,6 +105,11 @@ from psyre.graph import (
     Node,
     NodeScope,
     iter_output_leaves,
+)
+from psyre.periodic_clock import (
+    PeriodicWord,
+    format_periodic_tokens,
+    format_periodic_word_str,
 )
 from psyre.static_stream import (
     ConcatWord,
@@ -128,6 +141,25 @@ class ClockStep:
       if is_b and isinstance(truth, bool):
         object.__setattr__(self, 'values', frozenset({(True, not truth)}))
         object.__setattr__(self, 'negated', False)
+
+  def _to_clock_expr(self) -> ClockExpr:
+    """Converts this `ClockStep` into a `StreamStepExpr`."""
+    return StreamStepExpr(
+        self.selector,
+        self.values,
+        negated=self.negated,
+        is_boolean=self.is_boolean,
+    )
+
+  def __rshift__(self, other: object) -> ClockExpr:
+    if isinstance(other, (ClockExpr, PeriodicWord, Clock, ClockStep)):
+      return chain_clocks(self._to_clock_expr(), as_clock_expr(other))
+    return NotImplemented
+
+  def __rrshift__(self, other: object) -> ClockExpr:
+    if isinstance(other, (ClockExpr, PeriodicWord, Clock, ClockStep)):
+      return chain_clocks(as_clock_expr(other), self._to_clock_expr())
+    return NotImplemented
 
   def __str__(self) -> str:
     if not self.is_boolean and not self.values:
@@ -230,6 +262,32 @@ class Clock:
     # Keep BASE_CLOCK truthy even though len(BASE_CLOCK) == 0.
     return True
 
+  def _to_clock_expr(self) -> ClockExpr:
+    """Converts this concrete/polymorphic `Clock` into a `ClockExpr`."""
+    parts: list[ClockExpr] = []
+    if self.var is not None:
+      parts.append(ClockVar(self.var))
+    for step in self.steps:
+      parts.append(
+          StreamStepExpr(
+              step.selector,
+              step.values,
+              negated=step.negated,
+              is_boolean=step.is_boolean,
+          )
+      )
+    return chain_clocks(*parts) if parts else BASE_CLOCK_EXPR
+
+  def __rshift__(self, other: object) -> ClockExpr:
+    if isinstance(other, (ClockExpr, PeriodicWord, Clock, ClockStep)):
+      return chain_clocks(self._to_clock_expr(), as_clock_expr(other))
+    return NotImplemented
+
+  def __rrshift__(self, other: object) -> ClockExpr:
+    if isinstance(other, (ClockExpr, PeriodicWord, Clock, ClockStep)):
+      return chain_clocks(as_clock_expr(other), self._to_clock_expr())
+    return NotImplemented
+
   def __str__(self) -> str:
     parts: list[str] = []
     if self.var is not None:
@@ -291,10 +349,7 @@ def _collect_bool_word_tokens(
 
 def _render_bool_tokens(tokens: Sequence[tuple[str, int]]) -> str:
   """Renders `(token, count)` entries in compact periodic word notation."""
-  parts: list[str] = []
-  for tok, count in tokens:
-    parts.append(tok if count == 1 else f'{tok}{count}')
-  return ''.join(parts)
+  return format_periodic_tokens(tokens)
 
 
 def _format_bool_static_sequence(
@@ -310,13 +365,12 @@ def _format_bool_static_sequence(
     per_tokens: list[tuple[str, int]] = []
     _collect_bool_word_tokens(seq.period, negated=negated, out=per_tokens)
     per_str = _render_bool_tokens(per_tokens)
-  per_fmt = f'{per_str}*' if len(per_str) == 1 else f'({per_str})*'
   if seq.prefix.length == 0:
-    return per_fmt
+    return format_periodic_word_str('', per_str)
   pfx_tokens: list[tuple[str, int]] = []
   _collect_bool_word_tokens(seq.prefix, negated=negated, out=pfx_tokens)
   pfx_str = _render_bool_tokens(pfx_tokens)
-  return f'{pfx_str}{per_fmt}'
+  return format_periodic_word_str(pfx_str, per_str)
 
 
 def _has_explicit_selector_name(graph: Graph, stream: Stream) -> bool:
@@ -2009,6 +2063,12 @@ class _ClockAnalyzer:
     for node in order:
       node_term = self._node_terms[node.id]
       if node.is_primitive('buffer'):
+        if node.is_abstract_buffer():
+          raise ClockError(
+              'Abstract clock-adapting buffer requires extended clock '
+              'inference.',
+              node=node,
+          )
         buffer_nodes.append(node)
         self._buffer_pred_term(node, 1)
         op_term = self._buffer_pred_term(node, 2)

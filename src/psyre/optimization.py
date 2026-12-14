@@ -28,6 +28,7 @@ from typing import Any
 
 from psyre import analysis
 from psyre import clock
+from psyre import clock_expr
 from psyre import common
 from psyre import graph as graph_lib
 from psyre import payload
@@ -159,14 +160,27 @@ def find_live_nodes(
   for node in graph.nodes:
     if common.is_side_effect_step_func(node.step_func):
       root_streams.append(node.output)
-  visited_ids: set[int] = {s.id for s in root_streams}
-  queue: collections.deque[Stream] = collections.deque(root_streams)
+  anns_by_stream: dict[int, list[clock_expr.ClockAnnotation]] = {}
+  for ann in graph.clock_annotations:
+    sid = graph.resolve_stream(ann.stream).id
+    anns_by_stream.setdefault(sid, []).append(ann)
+  visited_ids: set[int] = set()
+  queue: collections.deque[Stream] = collections.deque()
   live_ids: set[int] = set()
 
   def enqueue(stream: Stream) -> None:
-    if stream.id not in visited_ids:
-      visited_ids.add(stream.id)
-      queue.append(stream)
+    resolved = graph.resolve_stream(stream)
+    if resolved.id not in visited_ids:
+      visited_ids.add(resolved.id)
+      queue.append(resolved)
+      for ann in anns_by_stream.get(resolved.id, ()):
+        for ref in clock_expr.iter_clock_expr_streams(ann.expr):
+          enqueue(ref)
+        for rst in ann.resets:
+          enqueue(rst)
+
+  for root in root_streams:
+    enqueue(root)
 
   while queue:
     stream = queue.popleft()
@@ -178,7 +192,10 @@ def find_live_nodes(
       enqueue(in_stream)
     for scope in prod.arms:
       if isinstance(scope.cond, Stream):
-        enqueue(graph.resolve_stream(scope.cond))
+        enqueue(scope.cond)
+    if prod.is_abstract_buffer() and 'to' in prod.kwargs:
+      for ref in clock_expr.iter_clock_expr_streams(prod.kwargs['to']):
+        enqueue(ref)
 
   return tuple(node for node in graph.nodes if node.id in live_ids)
 

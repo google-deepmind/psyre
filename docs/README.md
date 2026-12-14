@@ -104,24 +104,31 @@ facade:
 - **Streams & static words**: `Stream`, `resolve_stream`, `StaticWord`,
   `StaticSequence`, `EMPTY_WORD`, `repeat`, `word_concat`, `Absent`, `Bottom`,
   `LazyThunk`, `is_thunk`, `force_thunk`, `__version__`
-- **Primitives & math**: `fby`, `fby_pytree`, `pre`, `post`, `morph`, `when`,
-  `whennot`, `merge`, `switch`, `ifthenelse`, `mux_pytree`, `is_`, `is_not`,
-  `to_bool`, `to_float`, `to_int`, `pack_stream`, `unpack_stream`, `current`,
-  `buffer`, `counter`, `prefix_sum`, `scan`, `tree_reduce`, `reset`, `axpy`,
-  `exp`, `sumprod`, `tanh`, `random_stream`, `top2_softmax`, `grad_top2_softmax`
+- **Primitives & math**: `fby`, `fby_pytree`, `pre`, `post`, `morph`,
+  `shift_reg`, `when`, `whennot`, `merge`, `switch`, `ifthenelse`, `mux_pytree`,
+  `is_`, `is_not`, `to_bool`, `to_float`, `to_int`, `pack_stream`,
+  `unpack_stream`, `current`, `buffer`, `counter`, `prefix_sum`, `scan`,
+  `tree_reduce`, `reset`, `axpy`, `exp`, `sumprod`, `tanh`, `random_stream`,
+  `top2_softmax`, `grad_top2_softmax`
 - **Control submodules, helpers & decorators**: `match`, `automaton` (kept as
   submodules), `case`, `default`, `last`, `state`, `unless`, `until`,
   `psyre_comb`, `psyre_sequ`, `psyre_loop`, `psyre_node`, `is_pure_step_func`,
   `register_pytree_node`, `unregister_pytree_node`
 - **Stage-1 IR, analysis & optimization**: `Graph`, `Node`, `NodeScope`,
   `GraphBuilder`, `build_graph`, `lower_resets`, `is_building`, `Timing`,
-  `Domain`, `register_primitives`, `require_sync_semantics`,
-  `CausalityError`, `check_causality`, `find_instantaneous_cycle`,
-  `causal_node_order`, `topological_sort`, `BASE_CLOCK`, `Clock`, `ClockStep`,
-  `ClockAnalysis`, `ClockError`, `PortClock`, `NodeSignature`, `SubgraphInfo`,
-  `SubgraphStreamInfo`, `SubgraphNodeInfo`, `format_clock_step_expr`,
-  `format_clock_expr`, `check_clocks`, `optimize_graph`, `eliminate_dead_code`,
-  `find_live_nodes`, `find_dead_nodes`
+  `Domain`, `register_primitives`, `require_sync_semantics`, `CausalityError`,
+  `check_causality`, `find_instantaneous_cycle`, `causal_node_order`,
+  `topological_sort`, `BASE_CLOCK`, `BASE_CLOCK_EXPR`, `ALWAYS_TRUE`,
+  `ALWAYS_FALSE`, `P`, `PeriodicWord`, `always`, `never`, `every`, `burst`,
+  `delay`, `Clock`, `ClockStep`, `ClockExpr`, `ClockVar`, `ClockSym`,
+  `ClockAnnotation`, `ClockConstraint`, `ClockEqConstraint`,
+  `ExclusiveConstraint`, `PartitionConstraint`, `ClockAnalysis`, `ClockError`,
+  `PortClock`, `NodeSignature`, `SubgraphInfo`, `SubgraphStreamInfo`,
+  `SubgraphNodeInfo`, `clk`, `clock` (submodule), `clock_on`, `with_clock`,
+  `check_clock`, `clock_eq`, `assume_exclusive`, `check_exclusive`,
+  `check_partition`, `format_clock_step_expr`, `format_clock_expr`,
+  `check_clocks`, `optimize_graph`, `eliminate_dead_code`, `find_live_nodes`,
+  `find_dead_nodes`
 - **Stage-2 execution & trace inspection**: `Scheduler`, `is_present`,
   `is_absent`, `is_bottom`, `present_values`, `format_cell`,
   `format_chronogram`, `print_chronogram`, `slice_trace_at`, `logger`

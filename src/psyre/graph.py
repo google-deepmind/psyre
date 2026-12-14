@@ -33,6 +33,13 @@ import functools
 from typing import Any
 
 # pylint: disable=g-importing-member,g-multiple-import
+from psyre.clock_expr import (
+    ClockAnnotation,
+    ClockConstraint,
+    remap_clock_annotation,
+    remap_clock_constraint,
+    resolve_clock_expr,
+)
 from psyre.common import (
     ArmScope,
     BOOL_BINARY_OPS,
@@ -84,6 +91,7 @@ _SCALAR_STREAM_OPS = (
 # propagation share this table).
 _VALUE_FORWARD_PORTS: dict[str, tuple[slice, int]] = {
     'buffer': (slice(0, 1), 1),
+    'shift_reg': (slice(0, 1), 1),
     'when': (slice(1, 2), 2),
     'whennot': (slice(1, 2), 2),
     'post': (slice(0, 1), 1),
@@ -354,7 +362,7 @@ class Node:
     if self.is_primitive('merge'):
       return self.inputs[:1]
     if self.is_primitive('buffer'):
-      return self.inputs[1:3]
+      return self.inputs if self.is_abstract_buffer() else self.inputs[1:3]
     if self.is_primitive('current') and len(self.inputs) >= 3:
       return (self.inputs[0], self.inputs[2])
     return self.inputs
@@ -460,6 +468,17 @@ class Node:
       return (seq[0],) if meta is None or meta.is_boolean else ()
     return ()
 
+  def is_abstract_buffer(self) -> bool:
+    """Returns True when this node is an explicit clock-adapting `buffer`."""
+    return self.is_primitive('buffer') and bool(self.kwargs.get('abstract'))
+
+  def is_positive_shift_reg(self) -> bool:
+    """Returns True for a stateful `shift_reg(..., stages >= 1)` node."""
+    return (
+        self.is_primitive('shift_reg')
+        and int(self.kwargs.get('stages', 1)) >= 1
+    )
+
   def instantaneous_input_streams(
       self, domain: Domain = Domain.KAHN
   ) -> tuple[Stream, ...]:
@@ -469,17 +488,20 @@ class Node:
     (`inputs[0]`) and enclosing `resets` are needed before the node emits its
     current output; the next-state stream `j_stream` (`inputs[1]`) is buffered
     for the following step and breaks instantaneous cycles. Similarly,
-    `pre(i_stream)` emits its held state (`None` on start) before reading
-    `i_stream`, so only its enclosing `resets` are instantaneous. Under
-    `Domain.SCOTT`, the data input of `post(i_stream)` breaks instantaneous
-    cycles too; its `resets` do not. All other primitives (including `buffer`
-    for now) treat every input and reset stream as instantaneous.
+    `pre(i_stream)` and `shift_reg(i_stream, stages >= 1)` emit their held
+    state before reading `i_stream`, so only their enclosing `resets` are
+    instantaneous. Under `Domain.SCOTT`, the data input of `post(i_stream)`
+    breaks instantaneous cycles too; its `resets` do not. All other primitives
+    (including `buffer` for now) treat every input and reset stream as
+    instantaneous.
 
     Args:
       domain: Domain whose order of computation the classification follows.
     """
     self._require_resolved()
     if self.is_stateful and self.is_primitive('pre'):
+      inst_inputs = ()
+    elif self.is_stateful and self.is_positive_shift_reg():
       inst_inputs = ()
     elif self.is_stateful and self.is_primitive('fby'):
       inst_inputs = self.inputs[:1]
@@ -497,6 +519,8 @@ class Node:
     """Returns unique Streams connected to unit-delayed input ports."""
     self._require_resolved()
     if self.is_stateful and self.is_primitive('pre'):
+      return self.inputs[:1]
+    if self.is_stateful and self.is_positive_shift_reg():
       return self.inputs[:1]
     if self.is_stateful and self.is_primitive('fby'):
       return _unique_streams(self.inputs[1:])
@@ -546,6 +570,8 @@ class Graph:
     self._lifted_bool_merge_streams: set[int] = set()
     self._lowered_timings: set[Timing] = set()
     self._arm_remap_cache: dict[int, ArmScope] = {}
+    self._clock_annotations: list[ClockAnnotation] = []
+    self._clock_constraints: list[ClockConstraint] = []
     self._finalized = False
 
   @property
@@ -1042,6 +1068,26 @@ class Graph:
     """Returns True if `stream` is registered in this Graph."""
     return stream.id in self._streams
 
+  @property
+  def clock_annotations(self) -> tuple[ClockAnnotation, ...]:
+    """Stream-level clock annotations recorded on this Graph."""
+    return tuple(self._clock_annotations)
+
+  @property
+  def clock_constraints(self) -> tuple[ClockConstraint, ...]:
+    """Clock equality, exclusivity, and partition constraints on this Graph."""
+    return tuple(self._clock_constraints)
+
+  def add_clock_annotation(self, annotation: ClockAnnotation) -> None:
+    """Records a resolved `ClockAnnotation` on this Graph."""
+    self._clock_annotations.append(annotation)
+    self._lowered_timings.clear()
+
+  def add_clock_constraint(self, constraint: ClockConstraint) -> None:
+    """Records a resolved `ClockConstraint` on this Graph."""
+    self._clock_constraints.append(constraint)
+    self._lowered_timings.clear()
+
   def pin_base_clock(self, stream: Stream) -> None:
     """Marks a synthetic static stream (e.g., `base_false`) as base-clocked."""
     self._base_clock_streams.add(stream.id)
@@ -1400,6 +1446,8 @@ class Graph:
     cloned._stream_aliases.update(self._stream_aliases)  # pylint: disable=protected-access
     cloned._base_clock_streams.update(self._base_clock_streams)  # pylint: disable=protected-access
     cloned._lifted_bool_merge_streams.update(self._lifted_bool_merge_streams)  # pylint: disable=protected-access
+    cloned._clock_annotations.extend(self._clock_annotations)  # pylint: disable=protected-access
+    cloned._clock_constraints.extend(self._clock_constraints)  # pylint: disable=protected-access
     if self._output is not None:
       cloned.set_output(self._output)
     return cloned
@@ -1487,6 +1535,23 @@ class Graph:
               resets=remapped_resets,
           )
       )
+
+    def _remap_stream(s: Stream) -> Stream:
+      res = self.resolve_stream(s)
+      return stream_map.get(res.id, res)
+
+    for ann in self._clock_annotations:
+      remapped = remap_clock_annotation(
+          ann, _remap_stream, is_live=new_graph.has_stream
+      )
+      if remapped is not None:
+        new_graph.add_clock_annotation(remapped)
+    for con in self._clock_constraints:
+      remapped = remap_clock_constraint(
+          con, _remap_stream, is_live=new_graph.has_stream
+      )
+      if remapped is not None:
+        new_graph.add_clock_constraint(remapped)
     return new_graph, stream_map
 
   def collect_root_streams(
@@ -1554,12 +1619,17 @@ class Graph:
         if node.lowered_origin is not None
         else None
     )
+    node_kwargs = dict(node.kwargs if kwargs is None else kwargs)
+    if node.is_abstract_buffer() and 'to' in node_kwargs:
+      node_kwargs['to'] = resolve_clock_expr(
+          node_kwargs['to'], lambda s: stream_map.get(s.id, s)
+      )
     copy_nd = self.add_node(
         op=node.op,
         name=node.name,
         output=stream_map[node.output.id],
         step_func=node.step_func if step_func is None else step_func,
-        kwargs=dict(node.kwargs if kwargs is None else kwargs),
+        kwargs=node_kwargs,
         is_stateful=node.is_stateful,
         arms=remapped_arms,
         prefixes=node.prefixes,
@@ -1989,8 +2059,39 @@ class Graph:
       node.id = new_id
     self._nodes = retained
     self.prune_node_scopes()
+    self.prune_clock_metadata()
     self._lowered_timings.clear()
     return removed_count
+
+  def prune_clock_metadata(self) -> None:
+    """Resolves aliases and drops clock metadata referencing pruned streams."""
+    if self._clock_annotations:
+      self._clock_annotations = [
+          remapped
+          for ann in self._clock_annotations
+          if (
+              remapped := remap_clock_annotation(
+                  ann, self.resolve_stream, is_live=self.has_stream
+              )
+          )
+          is not None
+      ]
+    if self._clock_constraints:
+      self._clock_constraints = [
+          remapped
+          for con in self._clock_constraints
+          if (
+              remapped := remap_clock_constraint(
+                  con, self.resolve_stream, is_live=self.has_stream
+              )
+          )
+          is not None
+      ]
+    for node in self._nodes:
+      if node.is_abstract_buffer() and 'to' in node.kwargs:
+        node.kwargs['to'] = resolve_clock_expr(
+            node.kwargs['to'], self.resolve_stream
+        )
 
   def prune_node_scopes(self) -> None:
     """Drops `@psyre_node` scopes with no surviving nodes, outputs, or kids."""

@@ -26,21 +26,27 @@ stream may be defined through `post` of itself.
 
 Top-level export tiers (see `__all__`):
 - **Core DSL & Streams:** `Stream`, `Absent`, `Bottom`, `Timing`, `Domain`,
-  `EMPTY_WORD`, `StaticWord`, `StaticSequence`, `repeat`, `word_concat`, 21 built-in
-  primitives, and scalar/tuple math helpers (`axpy`, `exp`, `sumprod`, `tanh`,
-  `random_stream`, `top2_softmax`, `grad_top2_softmax`).
+  `EMPTY_WORD`, `StaticWord`, `StaticSequence`, `repeat`, `word_concat`, 22
+  built-in primitives, and scalar/tuple math helpers (`axpy`, `exp`, `sumprod`,
+  `tanh`, `random_stream`, `top2_softmax`, `grad_top2_softmax`).
 - **Control:** `match` / `automaton` submodules (kept as submodules so
   `from psyre import match` never shadows `psyre.match`), plus top-level
   `reset`, `case`, `default`, `last`, `state`, `unless`, `until`.
 - **Decorators:** `psyre_comb`, `psyre_sequ`, `psyre_loop`, `psyre_node`.
 - **Build & Run:** `Graph`, `Node`, `NodeScope`, `GraphBuilder`, `build_graph`,
   `lower_resets`, `Scheduler`.
-- **Analysis & Optimization:** `BASE_CLOCK`, `Clock`, `ClockStep`,
-  `ClockAnalysis`, `ClockError`, `NodeSignature`, `PortClock`, `SubgraphInfo`,
-  `SubgraphNodeInfo`, `SubgraphStreamInfo`, `check_clocks`,
-  `format_clock_expr`, `format_clock_step_expr`, `CausalityError`,
-  `check_causality`, `find_instantaneous_cycle`, `causal_node_order`,
-  `optimize_graph`, `eliminate_dead_code`, `find_live_nodes`, `find_dead_nodes`.
+- **Analysis & Optimization:** `BASE_CLOCK`, `BASE_CLOCK_EXPR`, `Clock`,
+  `ClockAnalysis`, `ClockAnnotation`, `ClockConstraint`, `ClockEqConstraint`,
+  `ClockError`, `ClockExpr`, `ClockStep`, `ClockSym`, `ClockVar`,
+  `ExclusiveConstraint`, `NodeSignature`, `P`, `PartitionConstraint`,
+  `PeriodicWord`, `PortClock`, `SubgraphInfo`, `SubgraphNodeInfo`,
+  `SubgraphStreamInfo`, `ALWAYS_TRUE`, `ALWAYS_FALSE`, `always`, `never`,
+  `every`, `burst`, `delay`, `clk`, `clock` (submodule), `clock_on`,
+  `with_clock`, `check_clock`, `clock_eq`, `assume_exclusive`,
+  `check_exclusive`, `check_partition`, `check_clocks`, `format_clock_expr`,
+  `format_clock_step_expr`, `CausalityError`, `check_causality`,
+  `find_instantaneous_cycle`, `causal_node_order`, `optimize_graph`,
+  `eliminate_dead_code`, `find_live_nodes`, `find_dead_nodes`.
 - **Trace Formatting:** `is_present`, `is_absent`, `is_bottom`,
   `present_values`, `format_cell`, `format_chronogram`, `print_chronogram`.
 - **Extension Hooks:** `LazyThunk`, `is_thunk`, `force_thunk`, `resolve_stream`,
@@ -54,6 +60,7 @@ __version__ = '0.1.0'
 # pylint: disable=g-importing-member,g-multiple-import
 from psyre import async_primitives as _async_primitives  # pylint: disable=unused-import
 from psyre import automaton
+from psyre import clock
 from psyre import match
 from psyre import sync_primitives as _sync_primitives  # pylint: disable=unused-import
 from psyre import sync_scott_primitives as _sync_scott_primitives  # pylint: disable=unused-import
@@ -80,6 +87,25 @@ from psyre.clock import (
     check_clocks,
     format_clock_expr,
     format_clock_step_expr,
+)
+from psyre.clock_expr import (
+    BASE_CLOCK_EXPR,
+    ClockAnnotation,
+    ClockConstraint,
+    ClockEqConstraint,
+    ClockExpr,
+    ClockSym,
+    ClockVar,
+    ExclusiveConstraint,
+    PartitionConstraint,
+    assume_exclusive,
+    check_clock,
+    check_exclusive,
+    check_partition,
+    clk,
+    clock_eq,
+    clock_on,
+    with_clock,
 )
 from psyre.common import (
     Absent,
@@ -115,6 +141,7 @@ from psyre.common import (
     require_sync_semantics,
     reset,
     scan,
+    shift_reg,
     switch,
     to_bool,
     to_float,
@@ -144,6 +171,17 @@ from psyre.optimization import (
 from psyre.payload import (
     register_pytree_node,
     unregister_pytree_node,
+)
+from psyre.periodic_clock import (
+    ALWAYS_FALSE,
+    ALWAYS_TRUE,
+    P,
+    PeriodicWord,
+    always,
+    burst,
+    delay,
+    every,
+    never,
 )
 from psyre.scheduler import Scheduler
 from psyre.static_stream import (
@@ -201,6 +239,7 @@ __all__ = (
     'random_stream',
     'repeat',
     'scan',
+    'shift_reg',
     'sumprod',
     'switch',
     'tanh',
@@ -237,28 +276,55 @@ __all__ = (
     'build_graph',
     'lower_resets',
     # Analysis & Optimization
+    'ALWAYS_FALSE',
+    'ALWAYS_TRUE',
     'BASE_CLOCK',
+    'BASE_CLOCK_EXPR',
     'CausalityError',
     'Clock',
     'ClockAnalysis',
+    'ClockAnnotation',
+    'ClockConstraint',
+    'ClockEqConstraint',
     'ClockError',
+    'ClockExpr',
     'ClockStep',
+    'ClockSym',
+    'ClockVar',
+    'ExclusiveConstraint',
     'NodeSignature',
+    'P',
+    'PartitionConstraint',
+    'PeriodicWord',
     'PortClock',
     'SubgraphInfo',
     'SubgraphNodeInfo',
     'SubgraphStreamInfo',
+    'always',
+    'assume_exclusive',
+    'burst',
     'causal_node_order',
     'check_causality',
+    'check_clock',
     'check_clocks',
+    'check_exclusive',
+    'check_partition',
+    'clk',
+    'clock',
+    'clock_eq',
+    'clock_on',
+    'delay',
     'eliminate_dead_code',
+    'every',
     'find_dead_nodes',
     'find_instantaneous_cycle',
     'find_live_nodes',
     'format_clock_expr',
     'format_clock_step_expr',
+    'never',
     'optimize_graph',
     'topological_sort',
+    'with_clock',
     # Trace Formatting
     'format_cell',
     'format_chronogram',

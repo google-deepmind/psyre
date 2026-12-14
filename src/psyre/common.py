@@ -729,28 +729,121 @@ def prepare_post(
   return (i,), {'n': prepare_iterated_n(n, 'post')}
 
 
+_VALID_BUFFER_ORDERINGS = frozenset({'auto', 'legacy', 'moore', 'mealy'})
+
+
 def prepare_buffer(
     i_stream: Any,
-    i_p_stream: Any,
-    o_p_stream: Any,
-    size: int = 1,
+    i_p_stream: Any = UNSET,
+    o_p_stream: Any = UNSET,
+    size: Any = UNSET,
+    *,
+    to: Any = UNSET,
+    delay: Any = UNSET,
+    max_size: int | None = None,
+    ordering: str = 'auto',
 ) -> tuple[tuple[Any, ...], dict[str, Any]]:
-  """Validates `buffer` arguments and returns positional stream ports.
+  """Validates concrete 3-arg or explicit clock-adapting `buffer` arguments.
+
+  Supports two modes:
+    * Concrete 3-arg: `buffer(i_stream, i_p_stream, o_p_stream, size=1, *,
+      ordering='auto')` (with `'auto'` normalizing to `'legacy'`).
+    * Explicit clock-adapting: `buffer(i_stream, *, to=..., delay=...,
+      max_size=None, ordering='auto')` emitting an abstract `buffer` node whose
+      exact capacity and Moore/Mealy mode are inferred by `check_clocks`.
 
   Args:
-    i_stream: Input data stream clocked on `clk(i_p_stream) on i_p_stream`.
-    i_p_stream: Write/enqueue predicate stream; when truthy, pulls from
-      `i_stream` and writes into the ring buffer.
-    o_p_stream: Read/dequeue predicate stream; when truthy, reads from the ring
-      buffer and pushes onto the output stream `o_stream`.
-    size: Positive fixed capacity of the ring buffer (`size >= 1`).
+    i_stream: Input data stream.
+    i_p_stream: Optional concrete write/enqueue predicate stream.
+    o_p_stream: Optional concrete read/dequeue predicate stream.
+    size: Fixed ring-buffer capacity for concrete 3-arg buffers (`>= 1`).
+    to: Target `ClockExpr`, `PeriodicWord`, or Stage-1 thunk for abstract
+      clock-adapting buffers.
+    delay: Non-negative base-cycle shift (`delay(d) >> clk(i_stream)`) for
+      abstract clock-adapting buffers.
+    max_size: Optional upper bound (`>= 0`) on inferred abstract buffer size.
+    ordering: `'auto'`, `'legacy'`, `'moore'`, or `'mealy'`.
 
   Returns:
-    `((i_stream, i_p_stream, o_p_stream), {'size': size})`.
+    `(input_streams, kwargs)` for `GraphBuilder.add_loop_node`.
   """
-  if not is_int_ge(size, 1):
-    raise ValueError(f'buffer size must be >= 1, got {size!r}.')
-  return (i_stream, i_p_stream, o_p_stream), {'size': size}
+  if not isinstance(ordering, str) or ordering not in _VALID_BUFFER_ORDERINGS:
+    raise ValueError(
+        'buffer ordering must be one of "auto", "legacy", "moore", or '
+        f'"mealy", got {ordering!r}.'
+    )
+  has_ip = i_p_stream is not UNSET
+  has_op = o_p_stream is not UNSET
+  if has_ip or has_op:
+    if not (has_ip and has_op):
+      raise TypeError(
+          'Concrete buffer() requires both i_p_stream and o_p_stream.'
+      )
+    if to is not UNSET or delay is not UNSET or max_size is not None:
+      raise ValueError(
+          'Concrete 3-arg buffer() cannot specify to=, delay=, or max_size=.'
+      )
+    resolved_size = 1 if size is UNSET else size
+    if not is_int_ge(resolved_size, 1):
+      raise ValueError(f'buffer size must be >= 1, got {resolved_size!r}.')
+    eff_ordering = 'legacy' if ordering == 'auto' else ordering
+    kwargs: dict[str, Any] = {'size': resolved_size}
+    if eff_ordering != 'legacy':
+      kwargs['ordering'] = eff_ordering
+    return (i_stream, i_p_stream, o_p_stream), kwargs
+
+  if size is not UNSET:
+    raise ValueError(
+        'Abstract clock-adapting buffer() does not accept size=; use '
+        'max_size= to bound the inferred capacity.'
+    )
+  if ordering == 'legacy':
+    raise ValueError(
+        'Abstract clock-adapting buffer() does not accept ordering="legacy"; '
+        'use "auto", "moore", or "mealy".'
+    )
+  if to is not UNSET and delay is not UNSET:
+    raise ValueError(
+        'Abstract clock-adapting buffer() accepts either to= or delay=, not '
+        'both.'
+    )
+  if delay is not UNSET:
+    validate_non_negative_int(delay, 'buffer delay')
+  if max_size is not None:
+    validate_non_negative_int(max_size, 'buffer max_size')
+  if to is not UNSET and not (
+      is_thunk(to)
+      or (
+          not isinstance(to, type)
+          and (
+              getattr(to, '_psyre_is_clock_expr', False)
+              or hasattr(to, 'to_static_sequence')
+              or hasattr(to, '_to_clock_expr')
+          )
+      )
+  ):
+    raise TypeError(
+        'buffer to= must be a ClockExpr, PeriodicWord, Clock, or Stage-1 '
+        f'thunk, got {type(to).__name__}.'
+    )
+  kwargs = {'abstract': True}
+  if to is not UNSET:
+    kwargs['to'] = to
+  if delay is not UNSET:
+    kwargs['delay'] = delay
+  if max_size is not None:
+    kwargs['max_size'] = max_size
+  if ordering != 'auto':
+    kwargs['ordering'] = ordering
+  return (i_stream,), kwargs
+
+
+def prepare_shift_reg(
+    i_stream: Any, stages: int = 1
+) -> tuple[tuple[Any, ...], dict[str, Any]]:
+  """Validates `shift_reg(i_stream, stages=1)` arguments."""
+  validate_non_negative_int(stages, 'shift_reg stages')
+  return (i_stream,), {'stages': stages}
 
 
 def prepare_whennot(
@@ -855,14 +948,18 @@ class RingBuffer:
   (`slots[push_idx] is Bottom`) from full (`slots[pull_idx] is not Bottom`) when
   `pull_idx == push_idx` without a separate occupancy counter.
 
-  Both `sync_primitives.buffer` and `async_primitives.buffer` write (`enqueue`)
-  from `i_stream` *before* reading (`dequeue`) to `o_stream` on each active
-  tick. Therefore simultaneous write and read on an empty (or non-full) buffer
-  passes the written value through instantaneously on the same tick, whereas a
-  full buffer of capacity `size` cannot accept a simultaneous write and read
-  (raises `BufferError`). `enqueue()` rejects `Absent`/`Bottom` and raises
-  `BufferError` on overflow; `dequeue()` resets the popped slot to `Bottom` and
-  raises `BufferError` on underflow so `Bottom` never escapes the buffer.
+  Under `ordering='legacy'` (the default for concrete 3-arg `buffer`), both
+  `sync_primitives.buffer` and `async_primitives.buffer` write (`enqueue`) from
+  `i_stream` *before* reading (`dequeue`) to `o_stream` on each active tick, so
+  simultaneous write and read passes through on a non-full buffer and raises
+  `BufferError` on a full buffer. Under `ordering='moore'`, `dequeue` precedes
+  `enqueue` (strictly delayed; simultaneous read/write on a full buffer
+  succeeds, while simultaneous read/write on an empty buffer underflows). Under
+  `ordering='mealy'`, simultaneous read/write bypasses directly when empty and
+  otherwise dequeues before enqueuing (full-buffer simultaneous read/write
+  succeeds). `enqueue()` rejects `Absent`/`Bottom` and raises `BufferError` on
+  overflow; `dequeue()` resets the popped slot to `Bottom` and raises
+  `BufferError` on underflow so `Bottom` never escapes the buffer.
   `pull`/`push` are compatibility aliases matching the stream-port perspective
   (pull from `i_stream` into the buffer; push from the buffer to `o_stream`).
   """
@@ -874,6 +971,11 @@ class RingBuffer:
     self.slots: list[Any] = [Bottom] * size
     self.pull_idx: int = 0
     self.push_idx: int = 0
+
+  @property
+  def is_empty(self) -> bool:
+    """Returns True when the ring buffer holds zero elements."""
+    return self.slots[self.push_idx] is Bottom
 
   def enqueue(self, val: Any) -> None:
     """Writes `val` at `pull_idx` and advances `pull_idx`."""
@@ -2141,14 +2243,14 @@ def make_primitive(
 buffer = make_primitive(
     'buffer',
     doc=(
-        'Bounded lossless FIFO `buffer(i_stream, i_p_stream, o_p_stream, '
-        'size=1)`: writes (enqueues) from `i_stream` when `i_p_stream` is '
-        'truthy and reads (dequeues) to `o_stream` when `o_p_stream` is '
-        'truthy. Enqueue precedes dequeue on each tick, so simultaneous truthy '
-        '`i_p_stream` and `o_p_stream` passes through instantaneously on a '
-        'non-full buffer (and raises `BufferError` on overflow or underflow). '
-        '`i_stream` is clocked on `clk(i_p_stream) on i_p_stream` and the '
-        'returned `o_stream` on `clk(o_p_stream) on o_p_stream`.'
+        'Bounded lossless FIFO or abstract clock-adapting buffer. Concrete '
+        'form `buffer(i_stream, i_p_stream, o_p_stream, size=1, '
+        "ordering='legacy')` enqueues when `i_p_stream` is truthy and dequeues "
+        'when `o_p_stream` is truthy (`legacy` enqueues first; `moore` '
+        'dequeues first; `mealy` bypasses when empty and dequeues first '
+        'otherwise). Abstract form `buffer(i_stream, to=..., delay=..., '
+        "max_size=..., ordering='auto')` infers a minimal causal clock adapter "
+        'in `check_clocks()`.'
     ),
     signature=_sig_from(prepare_buffer),
 )
@@ -2255,6 +2357,17 @@ scan = make_primitive(
         'with the first element of `data`.'
     ),
     signature=_sig_from(prepare_scan),
+)
+shift_reg = make_primitive(
+    'shift_reg',
+    doc=(
+        'Cycle-breaking `stages`-cycle shift register `shift_reg(i_stream, '
+        'stages=1)`: shifts raw `(value | Absent)` slots by `stages` active '
+        'ticks of its execution clock under `Timing.SYNC` (flushing to '
+        '`Absent` on reset) and tracks presence identically under '
+        '`Timing.ASYNC`.'
+    ),
+    signature=_sig_from(prepare_shift_reg),
 )
 switch = make_primitive(
     'switch',

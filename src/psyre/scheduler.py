@@ -619,6 +619,15 @@ class Scheduler:
         )
       exec_graph = self._graph
 
+    if self._timing is Timing.ASYNC:
+      for sr_node in exec_graph.nodes:
+        if sr_node.is_positive_shift_reg():
+          raise ClockError(
+              'shift_reg(stages >= 1) under Timing.ASYNC requires '
+              'shifted-clock inference and presence lowering.',
+              node=sr_node,
+          )
+
     ordered_nodes = causal_node_order(exec_graph)
     if self._domain is Domain.SCOTT:
       return self._execute_scott(exec_graph, ordered_nodes, named)

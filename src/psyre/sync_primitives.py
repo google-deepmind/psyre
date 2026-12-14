@@ -43,6 +43,7 @@ from psyre.common import (
     prepare_pre,
     prepare_prefix_sum,
     prepare_scan,
+    prepare_shift_reg,
     prepare_switch,
     prepare_when,
     prepare_whennot,
@@ -85,6 +86,7 @@ __all__ = (
     'pre',
     'prefix_sum',
     'scan',
+    'shift_reg',
     'switch',
     'to_bool',
     'to_float',
@@ -148,27 +150,24 @@ async def switch(o_stream, s_stream, *arm_streams, lookup):
 
 
 @psyre_loop(prepare=prepare_buffer)
-async def buffer(o_stream, i_stream, i_p_stream, o_p_stream, *, size=1):
+async def buffer(
+    o_stream, i_stream, i_p_stream, o_p_stream, *, size=1, ordering='legacy'
+):
   """Length-preserving bounded FIFO buffer emitting `Absent` when not reading.
 
   Stage-1 code calls `psyre.buffer(i_stream, i_p_stream, o_p_stream, size=1)`
   returning `o_stream`; like all `@psyre_loop` Stage-2 kernels, `o_stream` is
   passed first by `Scheduler`.
 
-  On each active tick of the buffer's execution clock (the longest common
-  prefix of `clk(i_p_stream)` and `clk(o_p_stream)`), writes (enqueues) before
-  reading (dequeuing), backed by `RingBuffer` with empty slots cleared to
-  `Bottom`:
-    * When `i_p_stream` is present and truthy, pulls from `i_stream` and
-      enqueues into the ring buffer; otherwise skips `Absent` on `i_stream`.
-    * When `o_p_stream` is present and truthy, dequeues from the ring buffer
-      and pushes onto `o_stream`; otherwise pushes `Absent`.
-
-  Because enqueue runs before dequeue, simultaneous truthy `i_p_stream` and
-  `o_p_stream` on an empty (or non-full) buffer passes through instantaneously
-  on the same tick. Raises `BufferError` on overflow (enqueue into an occupied
-  slot, including simultaneous write+read on a full buffer) or underflow
-  (dequeue from an empty slot).
+  Ordering modes:
+    * `'legacy'` (default): enqueues before dequeuing (raises `BufferError` on
+      simultaneous write+read when full; instantaneous pass-through when empty).
+    * `'moore'`: dequeues before enqueuing so simultaneous write+read on a full
+      `size`-slot buffer succeeds cleanly and output never depends
+      instantaneously on input (strictly causal).
+    * `'mealy'`: bypasses instantaneously when empty (`count == 0`), and
+      dequeues before enqueuing when non-empty so peak occupancy `L` fits in
+      `size = L` even on simultaneous write+read.
   """
   buf = RingBuffer(size)
   while True:
@@ -182,14 +181,28 @@ async def buffer(o_stream, i_stream, i_p_stream, o_p_stream, *, size=1):
     write_p, read_p = await pull_all(i_p_stream, o_p_stream)
     if start:
       buf = RingBuffer(size)
-    if write_p is not Absent and write_p:
-      buf.enqueue(await pull(i_stream))
+    do_write = write_p is not Absent and bool(write_p)
+    do_read = read_p is not Absent and bool(read_p)
+    if ordering == 'mealy' and do_write and do_read and buf.is_empty:
+      o_stream.push(await pull(i_stream))
+    elif ordering in ('moore', 'mealy'):
+      if do_read:
+        o_stream.push(buf.dequeue())
+      else:
+        o_stream.push(Absent)
+      if do_write:
+        buf.enqueue(await pull(i_stream))
+      else:
+        i_stream.skip_absent()
     else:
-      i_stream.skip_absent()
-    if read_p is not Absent and read_p:
-      o_stream.push(buf.dequeue())
-    else:
-      o_stream.push(Absent)
+      if do_write:
+        buf.enqueue(await pull(i_stream))
+      else:
+        i_stream.skip_absent()
+      if do_read:
+        o_stream.push(buf.dequeue())
+      else:
+        o_stream.push(Absent)
 
 
 async def fby_step_1(
@@ -425,6 +438,40 @@ def scan(data_val, *, bin_op):
   while True:
     data_val = yield acc
     acc = bin_op(acc, data_val)
+
+
+@psyre_loop(prepare=prepare_shift_reg)
+async def shift_reg(
+    o_stream: StreamPort,
+    i_stream: StreamPort,
+    *,
+    stages: int = 1,
+) -> AsyncGenerator[None, Any]:
+  """Cycle-breaking `stages`-slot shift register preserving `Absent` slots.
+
+  On its active execution clock (typically `base`), shifts raw
+  `(value | Absent)` slots through a `stages`-deep FIFO initialized to `Absent`
+  and flushed back to `Absent` on reset.
+  """
+  if stages == 0:
+    while True:
+      start = yield
+      if start is Absent:
+        i_stream.skip_absent()
+        o_stream.push(Absent)
+        continue
+      o_stream.push(await pull(i_stream))
+  buf: collections.deque[Any] = collections.deque((Absent,) * stages)
+  while True:
+    start = yield
+    if start is Absent:
+      o_stream.push(Absent)
+      i_stream.skip_absent()
+      continue
+    if start:
+      buf = collections.deque((Absent,) * stages)
+    o_stream.push(buf.popleft())
+    buf.append(await pull(i_stream))
 
 
 @psyre_loop(prepare=prepare_post)

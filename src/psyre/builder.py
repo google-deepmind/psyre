@@ -46,6 +46,13 @@ from psyre.clock import (
     ClockAnalysis,
     ClockStep,
 )
+from psyre.clock_expr import (
+    ClockAnnotation,
+    ClockConstraint,
+    remap_clock_annotation,
+    remap_clock_constraint,
+    resolve_clock_expr,
+)
 from psyre.common import (
     Absent,
     ArmScope,
@@ -366,6 +373,12 @@ class GraphBuilder:
     self._scope_by_id: dict[int, _PendingNodeScope] = {}
     self._next_scope_id = 0
     self._resolved_thunks: dict[int, tuple[Any, Stream]] = {}
+    self._pending_clock_annotations: list[
+        tuple[ClockAnnotation, CapturedEnv]
+    ] = []
+    self._pending_clock_constraints: list[
+        tuple[ClockConstraint, CapturedEnv]
+    ] = []
     self._next_fsm_id = 0
     self.scoped_lasts: list[tuple[Stream, tuple[ArmScope, ...]]] = []
 
@@ -399,6 +412,14 @@ class GraphBuilder:
     fsm_id = self._next_fsm_id
     self._next_fsm_id += 1
     return fsm_id
+
+  def add_clock_annotation(self, annotation: ClockAnnotation) -> None:
+    """Queues a Stage-1 stream clock annotation resolved at `finalize()`."""
+    self._pending_clock_annotations.append((annotation, CapturedEnv.capture()))
+
+  def add_clock_constraint(self, constraint: ClockConstraint) -> None:
+    """Queues a Stage-1 clock constraint resolved at `finalize()`."""
+    self._pending_clock_constraints.append((constraint, CapturedEnv.capture()))
 
   def add_stream(
       self, stream: Stream, *, created_here: bool = False
@@ -575,6 +596,32 @@ class GraphBuilder:
     """Validates, normalizes, and registers streams in the Stage-1 output."""
     self._graph.set_output(output)
 
+  def _force_clock_thunk(self, raw: Any) -> Any:
+    """Forces a Stage-1 thunk for clock metadata, reusing `_resolved_thunks`."""
+    cached = self._resolved_thunks.get(id(raw))
+    if cached is not None and cached[0] is raw:
+      return cached[1]
+    val = force_thunk(raw)
+    if isinstance(val, Stream):
+      self._resolved_thunks[id(raw)] = (raw, val)
+    return val
+
+  def _resolve_clock_stream(
+      self, raw: Any, resolve_fn: Callable[[Any], Stream]
+  ) -> Stream:
+    """Resolves and registers a stream referenced inside a `ClockExpr`."""
+    if is_thunk(raw):
+      cached = self._resolved_thunks.get(id(raw))
+      if cached is not None and cached[0] is raw:
+        s = cached[1]
+      else:
+        s = resolve_fn(raw)
+        self._resolved_thunks[id(raw)] = (raw, s)
+    else:
+      s = resolve_fn(raw)
+    self._graph.add_stream(s)
+    return self._graph.resolve_stream(s)
+
   def resolve_pending_nodes(
       self, start_idx: int, resolve_fn: Callable[[Any], Stream]
   ) -> int:
@@ -596,6 +643,12 @@ class GraphBuilder:
                 self._resolved_thunks[id(raw_s)] = (raw_s, res_s)
               resolved_in.append(res_s)
             inputs = _dedup_mux_arms(node, tuple(resolved_in))
+            if node.is_abstract_buffer() and 'to' in node.kwargs:
+              node.kwargs['to'] = resolve_clock_expr(
+                  node.kwargs['to'],
+                  lambda raw: self._resolve_clock_stream(raw, resolve_fn),
+                  force_fn=self._force_clock_thunk,
+              )
           if node.is_stateful and raw_resets:
             resolved_resets: list[Stream] = []
             for r_idx, raw_r in enumerate(raw_resets):
@@ -728,11 +781,62 @@ class GraphBuilder:
       self._scope_by_id.clear()
       self._resolved_thunks.clear()
 
+  def _finalize_clock_metadata(
+      self, resolve_fn: Callable[[Any], Stream]
+  ) -> None:
+    """Resolves pending clock annotations and constraints onto `self._graph`."""
+    try:
+      def _res_stream(raw: Any) -> Stream:
+        return self._resolve_clock_stream(raw, resolve_fn)
+
+      def _make_reset_resolver(
+          env: CapturedEnv,
+      ) -> Callable[[int, Any], Stream]:
+        def _res_reset(r_idx: int, raw_r: Any) -> Stream:
+          r_env = CapturedEnv(
+              arms=tuple(a for a in env.arms if a.reset_depth <= r_idx),
+              prefixes=tuple(p for p in env.prefixes if p[1] <= r_idx),
+              resets=env.resets[:r_idx],
+              node_scopes=tuple(
+                  sc for sc in env.node_scopes if sc[1] <= r_idx
+              ),
+          )
+          with r_env.restore():
+            return _res_stream(raw_r)
+
+        return _res_reset
+
+      for ann, env in self._pending_clock_annotations:
+        with env.restore():
+          remapped = remap_clock_annotation(
+              ann,
+              _res_stream,
+              resolve_reset_fn=_make_reset_resolver(env),
+              force_fn=self._force_clock_thunk,
+          )
+        if remapped is not None:
+          self._graph.add_clock_annotation(remapped)
+      for con, env in self._pending_clock_constraints:
+        with env.restore():
+          remapped = remap_clock_constraint(
+              con,
+              _res_stream,
+              resolve_reset_fn=_make_reset_resolver(env),
+              force_fn=self._force_clock_thunk,
+          )
+        if remapped is not None:
+          self._graph.add_clock_constraint(remapped)
+    finally:
+      self._pending_clock_annotations.clear()
+      self._pending_clock_constraints.clear()
+
   def finalize(
       self, resolve_fn: Callable[[Any], Stream] = resolve_stream
   ) -> Graph:
     """Resolves deferred thunks, runs finalize hooks, and locks the Graph."""
     idx = self.resolve_pending_nodes(0, resolve_fn)
+    self._finalize_clock_metadata(resolve_fn)
+    idx = self.resolve_pending_nodes(idx, resolve_fn)
     if GraphBuilder.on_finalize is not None:
       GraphBuilder.on_finalize(self)
       self.resolve_pending_nodes(idx, resolve_fn)
@@ -775,8 +879,12 @@ def requires_clock_analysis(graph: Graph) -> bool:
     may skip required reset latching, `current()` lifting, or `static_stream`
     instantiation.
   """
+  if any(n.is_abstract_buffer() for n in graph.nodes):
+    return True
   if graph.is_resets_lowered_for(Timing.ASYNC):
     return False
+  if any(n.is_positive_shift_reg() for n in graph.nodes):
+    return True
   has_subclocks = any(
       n.is_primitive('when', 'whennot', 'buffer', 'merge') or n.arms
       for n in graph.nodes

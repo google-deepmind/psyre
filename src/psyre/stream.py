@@ -42,6 +42,13 @@ import types
 from typing import Any
 
 # pylint: disable=g-importing-member,g-multiple-import
+from psyre.clock_expr import (
+    BaseClockExpr,
+    ClockExpr,
+    PeriodicClockExpr,
+    as_clock_expr,
+    with_clock,
+)
 from psyre.common import (
     Absent,
     Bottom,
@@ -76,6 +83,10 @@ from psyre.payload import (
     reject_numpy_mutating_func,
     strip_null_out,
     ufunc_nout,
+)
+from psyre.periodic_clock import (
+    ALWAYS_TRUE,
+    PeriodicWord,
 )
 from psyre.static_stream import (
     EMPTY_WORD,
@@ -237,8 +248,9 @@ class Stream:
       *,
       name: str = '',
       period: Any = UNSET,
+      clock: Any = UNSET,
   ):
-    del name
+    del name, clock
     if isinstance(value, Stream) and period is UNSET:
       return value
     return super().__new__(cls)
@@ -249,6 +261,7 @@ class Stream:
       *,
       name: str = '',
       period: Any = UNSET,
+      clock: Any = UNSET,
   ):
     """Initializes a Stream channel and registers it if Stage 1 is active.
 
@@ -264,6 +277,8 @@ class Stream:
     * `Stream(prefix, period=p)` / `Stream.periodic(prefix, p)` → finite
       `prefix` word expression followed by cyclic `period` (`StaticWord`,
       `list`, or scalar).
+    * `Stream(P('...'))` → boolean static periodic stream from a `PeriodicWord`
+      or `PeriodicClockExpr`.
 
     Multi-argument `Stream(a1, ..., an)` construction is intentionally rejected;
     pass an explicit list `Stream([a1, ..., an])` or a `StaticWord` expression.
@@ -282,19 +297,25 @@ class Stream:
 
     Args:
       value: Omitted for a dynamic channel, an existing `Stream` to return
-        as-is, a `StaticSequence`, a `StaticWord`, a `list` of values, or a
-        scalar constant/prefix value.
+        as-is, a `StaticSequence`, a `StaticWord`, a `PeriodicWord`, a `list`
+        of values, or a scalar constant/prefix value.
       name: Optional human-readable stream name (or alias when wrapping an
         existing `Stream`).
       period: Optional repeating cycle (`StaticWord`, `list`, or scalar) of a
         static periodic stream.
+      clock: Optional Stage-1 `ClockExpr` / `PeriodicWord` annotation attached
+        via `with_clock(self, clock)`.
 
     Raises:
       TypeError: On extra positional arguments, unexpected keyword arguments,
         `Absent`/`Bottom` sentinels, or unresolved `LazyThunk` arguments.
       ValueError: When a static stream has an empty value sequence or an empty
         `period`.
+      RuntimeError: When `clock=` is passed outside an active Stage-1
+        `GraphBuilder`.
     """
+    if clock is not UNSET and not is_thunk(clock):
+      clock = as_clock_expr(clock)
     if isinstance(value, Stream) and period is UNSET:
       builder = active_builder.get()
       if builder is not None:
@@ -303,16 +324,35 @@ class Stream:
           builder.graph.add_stream_name(self, name)
       elif name and not self.name:
         self.name = name
+      if clock is not UNSET:
+        with_clock(self, clock)
       return
     spec: StaticSequence | None
     if value is UNSET and period is UNSET:
       spec = None
     elif period is not UNSET:
       spec = StaticSequence.from_parts(value, period)
+    elif isinstance(value, PeriodicWord):
+      spec = value.to_static_sequence()
+    elif isinstance(value, PeriodicClockExpr):
+      spec = value.word.to_static_sequence()
+    elif isinstance(value, BaseClockExpr):
+      spec = ALWAYS_TRUE.to_static_sequence()
+    elif isinstance(value, ClockExpr):
+      raise TypeError(
+          f'Cannot wrap non-periodic {type(value).__name__} as a Stream value; '
+          'pass it via clock=... instead.'
+      )
     else:
       spec = StaticSequence.from_value(value)
+    if clock is not UNSET and active_builder.get() is None:
+      raise RuntimeError(
+          'Stream(clock=...) requires an active Stage-1 GraphBuilder.'
+      )
     self._init_fields(name=name, spec=spec)
     self._register_in_builder()
+    if clock is not UNSET:
+      with_clock(self, clock)
 
   def _init_fields(
       self, *, name: str, spec: StaticSequence | None

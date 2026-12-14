@@ -27,6 +27,7 @@ from psyre.common import (
     Timing,
     prepare_buffer,
     prepare_merge,
+    prepare_shift_reg,
     prepare_when,
     prepare_whennot,
     psyre_loop,
@@ -82,6 +83,7 @@ __all__ = (
     'pre',
     'prefix_sum',
     'scan',
+    'shift_reg',
     'switch',
     'to_bool',
     'to_float',
@@ -120,30 +122,46 @@ async def merge(o_stream, s_stream, *arm_streams, lookup):
 
 
 @psyre_loop(prepare=prepare_buffer)
-async def buffer(o_stream, i_stream, i_p_stream, o_p_stream, *, size=1):
-  """Bounded lossless FIFO buffer (enqueue before dequeue, checks `Bottom`).
-
-  Stage-1 code calls `psyre.buffer(i_stream, i_p_stream, o_p_stream, size=1)`
-  returning `o_stream`; like all `@psyre_loop` Stage-2 kernels, `o_stream` is
-  passed first by `Scheduler`.
-
-  When `i_p_stream` is truthy, pulls from `i_stream` and enqueues into
-  `RingBuffer`; when `o_p_stream` is truthy, dequeues from `RingBuffer` and
-  pushes onto `o_stream`. Enqueue precedes dequeue so simultaneous truthy
-  `i_p_stream` and `o_p_stream` passes through instantaneously on a non-full
-  buffer (`BufferError` on overflow or underflow). Under `Timing.ASYNC`,
-  `builder.lower_resets` lifts any strictly subclocked `i_p_stream` or
-  `o_p_stream` to the buffer's execution clock before Stage-2 execution.
-  """
+async def buffer(
+    o_stream, i_stream, i_p_stream, o_p_stream, *, size=1, ordering='legacy'
+):
+  """Bounded lossless FIFO buffer supporting `legacy`, `moore`, and `mealy`."""
   buf = RingBuffer(size)
   while True:
     if (yield):
       buf = RingBuffer(size)
     write_p, read_p = await pull_all(i_p_stream, o_p_stream)
-    if write_p:
-      buf.enqueue(await pull(i_stream))
-    if read_p:
-      o_stream.push(buf.dequeue())
+    do_write, do_read = bool(write_p), bool(read_p)
+    if ordering == 'mealy' and do_write and do_read and buf.is_empty:
+      o_stream.push(await pull(i_stream))
+    elif ordering in ('moore', 'mealy'):
+      if do_read:
+        o_stream.push(buf.dequeue())
+      if do_write:
+        buf.enqueue(await pull(i_stream))
+    else:
+      if do_write:
+        buf.enqueue(await pull(i_stream))
+      if do_read:
+        o_stream.push(buf.dequeue())
+
+
+@psyre_loop(prepare=prepare_shift_reg)
+async def shift_reg(o_stream, i_stream, *, stages: int = 1):
+  """`stages`-slot shift register under `Timing.ASYNC`.
+
+  `stages == 0` acts as an identity wire. Positive `stages >= 1` introduces
+  leading `Absent` slots and is rejected under `Timing.ASYNC` until
+  shifted-clock inference and ASYNC presence lowering are available.
+  """
+  if stages > 0:
+    raise NotImplementedError(
+        'shift_reg(stages >= 1) under Timing.ASYNC requires shifted-clock '
+        'inference and presence lowering.'
+    )
+  while True:
+    yield
+    o_stream.push(await pull(i_stream))
 
 
 register_primitives(Timing.ASYNC, sys.modules[__name__])

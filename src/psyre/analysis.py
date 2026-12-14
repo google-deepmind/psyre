@@ -139,32 +139,39 @@ def _extract_shortest_cycle(
 def _find_nonpositive_delay_cycle(
     graph: Graph, nodes: Sequence[Node]
 ) -> tuple[Node, ...] | None:
-  """Detects any cycle with total signed delay <= 0 when `post` is present."""
+  """Detects any `post`-containing cycle with total signed delay <= 0."""
   if not any(node.is_primitive('post') for node in nodes):
     return None
   num_nodes = len(nodes)
-  # Scaling integer delay weights by `(N + 1)` and subtracting `1` maps every
-  # elementary cycle of length `L <= N` and delay `W <= 0` strictly below 0
-  # while keeping every causal cycle (`W >= 1`) strictly positive.
+  # Scaling integer delay weights by `(N + 1)` and subtracting `1` only on
+  # `post` input edges maps every elementary `post`-containing cycle (`p >= 1`
+  # `post` edges, length `L <= N`) with `(pre/fby) - post` delay `W <= 0`
+  # strictly below 0 while keeping causal cycles (`W >= 1`) strictly positive
+  # and `post`-free cycles (such as `shift_reg` loops) non-negative.
+  # `shift_reg` contributes weight `0` because it emits `Absent` (nothing in
+  # `Timing.ASYNC`) rather than a present token that `post` can consume.
   scale = num_nodes + 1
   edges: list[tuple[int, int, int]] = []
   for node in nodes:
     delay = int(node.kwargs.get('n', 1))
     is_fby = node.is_primitive('fby')
-    base_w = (
-        delay
-        if node.is_primitive('pre')
-        else (-delay if node.is_primitive('post') else 0)
-    )
+    is_post = node.is_primitive('post')
+    if node.is_primitive('pre'):
+      base_w = delay
+    elif is_post:
+      base_w = -delay
+    else:
+      base_w = 0
+    post_bias = 1 if is_post else 0
     for port_idx, stream in enumerate(node.inputs):
       prod = graph.producer(stream)
       if prod is not None:
         w = (0 if port_idx == 0 else delay) if is_fby else base_w
-        edges.append((prod.id, node.id, w * scale - 1))
+        edges.append((prod.id, node.id, w * scale - post_bias))
     for stream in node.resets:
       prod = graph.producer(stream)
       if prod is not None:
-        edges.append((prod.id, node.id, -1))
+        edges.append((prod.id, node.id, 0))
 
   dist = [0] * num_nodes
   parent = [-1] * num_nodes

@@ -1,0 +1,546 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Unit tests for `ClockExpr`, constraints, `shift_reg`, and equations."""
+
+import enum
+from typing import Any
+from unittest import mock
+
+from absl.testing import absltest
+
+import psyre
+# pylint: disable=g-importing-member,g-multiple-import
+from psyre.analysis import CausalityError, check_causality, topological_sort
+from psyre.builder import build_graph, requires_clock_analysis
+from psyre.clock import BASE_CLOCK, ClockStep, check_clocks, ClockError
+from psyre.clock_expr import (
+    BASE_CLOCK_EXPR,
+    ClockEqConstraint,
+    ClockSym,
+    ClockVar,
+    ExclusiveConstraint,
+    PartitionConstraint,
+    PeriodicClockExpr,
+    assume_exclusive,
+    check_clock,
+    check_exclusive,
+    check_partition,
+    clk,
+    clock,
+    clock_eq,
+    with_clock,
+)
+from psyre.common import (
+    Absent,
+    Domain,
+    Timing,
+    buffer,
+    counter,
+    fby,
+    post,
+    pre,
+    reset,
+    shift_reg,
+    when,
+)
+from psyre.equations import psyre_equations
+from psyre.match import case, match
+from psyre.optimization import eliminate_dead_code
+from psyre.periodic_clock import ALWAYS_FALSE, ALWAYS_TRUE, P, delay, every
+from psyre.scheduler import Scheduler
+from psyre.stream import Stream
+from psyre.trace import present_values
+
+# pylint: enable=g-importing-member,g-multiple-import
+
+
+class _Mode(enum.Enum):
+  LOAD = 'LOAD'
+  RUN = 'RUN'
+
+
+class ClockExprTest(absltest.TestCase):
+
+  def test_combinators_identity_and_formatting(self):
+    # Distinct `ClockVar('b')` calls never accidentally capture each other.
+    b1 = ClockVar('b')
+    b2 = ClockVar('b')
+    self.assertNotEqual(b1, b2)
+    self.assertEqual(str(b1), '?b')
+
+    # `ClockSym` and `~ClockSym` share identity with opposite polarity.
+    s_fast = ClockSym('fast')
+    s_slow = ~s_fast
+    self.assertEqual(s_fast.uid, s_slow.uid)
+    self.assertNotEqual(s_fast, s_slow)
+    self.assertEqual(~s_slow, s_fast)
+    self.assertEqual(str(s_fast), 'clock(fast)')
+    self.assertEqual(str(s_slow), 'clock(~fast)')
+
+    # Spine chaining drops `base`, absorbs `f*`, and fuses adjacent periods.
+    spine = delay(3) >> b1 >> P('(tf)*') >> every(2, 1)
+    self.assertEqual(str(spine), 'f3t* >> ?b >> (f2tf)*')
+    self.assertEqual(BASE_CLOCK >> P('(tf)*'), P('(tf)*'))
+    self.assertEqual(delay(2) >> BASE_CLOCK, delay(2))
+    self.assertEqual(BASE_CLOCK_EXPR >> b1, b1)
+    self.assertEqual(b1 >> P('f*'), P('f*'))
+
+    # Equality/hash symmetry & transitivity across Base/Periodic forms.
+    all_true_expr = PeriodicClockExpr(ALWAYS_TRUE)
+    self.assertEqual(BASE_CLOCK_EXPR, ALWAYS_TRUE)
+    self.assertEqual(ALWAYS_TRUE, BASE_CLOCK_EXPR)
+    self.assertEqual(BASE_CLOCK_EXPR, all_true_expr)
+    self.assertEqual(all_true_expr, BASE_CLOCK_EXPR)
+    self.assertEqual(all_true_expr, ALWAYS_TRUE)
+    self.assertEqual(hash(BASE_CLOCK_EXPR), hash(ALWAYS_TRUE))
+    self.assertEqual(hash(all_true_expr), hash(ALWAYS_TRUE))
+    self.assertEqual(~BASE_CLOCK_EXPR, ALWAYS_FALSE)
+    self.assertEqual(clock(BASE_CLOCK_EXPR), BASE_CLOCK_EXPR)
+    self.assertEqual(clock(BASE_CLOCK_EXPR, negated=True), ALWAYS_FALSE)
+    self.assertEqual(
+        clock(PeriodicClockExpr(P('(tf)*'))), PeriodicClockExpr(P('(tf)*'))
+    )
+
+    # Concrete stream selectors format identically to `clock.py`.
+    c = Stream([True, False], name='c')
+    mode = Stream([_Mode.LOAD, _Mode.RUN], name='mode')
+    self.assertEqual(str(clock(c)), 'clock(c)')
+    self.assertEqual(str(~clock(c)), 'clock(~c)')
+    self.assertEqual(clock(mode, values=()), ALWAYS_FALSE)
+    self.assertEqual(clock(mode, values=(), negated=True), BASE_CLOCK_EXPR)
+    self.assertEqual(str(clock(mode, _Mode.LOAD)), 'clock(mode == _Mode.LOAD)')
+    self.assertEqual(
+        str(~clock(mode, _Mode.LOAD)), 'clock(mode != _Mode.LOAD)'
+    )
+    self.assertEqual(
+        str(clock(mode, values=(_Mode.LOAD, _Mode.RUN))),
+        'clock(mode in {_Mode.LOAD, _Mode.RUN})',
+    )
+    # `ClockStep._to_clock_expr()` converts to `StreamStepExpr` cleanly.
+    step = ClockStep(
+        c, frozenset({(True, True)}), negated=False, is_boolean=True
+    )
+    self.assertEqual(step >> delay(1), clock(c) >> delay(1))
+    # `Stream(BASE_CLOCK_EXPR)` yields constant True; non-periodic `ClockExpr`
+    # values are rejected as stream payloads.
+    s_base = Stream(BASE_CLOCK_EXPR)
+    self.assertTrue(s_base.is_one_periodic)
+    self.assertIs(s_base.const_value, True)
+    with self.assertRaises(TypeError):
+      Stream(ClockVar('b'))
+
+  def test_annotations_constraints_and_clone_preservation(self):
+    b = ClockVar('b')
+    s_load = ClockSym('load')
+    s_in = ClockSym('in')
+
+    def prog():
+      x = Stream(name='x', clock=b >> s_load)
+      y = with_clock(x + 1, b >> s_load)
+      z = check_clock(Stream(name='z'), b >> s_in)
+      assume_exclusive(b >> s_load, b >> s_in)
+      check_exclusive(clk(y), clk(z))
+      check_partition(b, b >> s_load, b >> ~s_load)
+      clock_eq(y, x)
+      return y, z
+
+    g = build_graph(prog, optimize=False)
+    self.assertLen(g.clock_annotations, 3)
+    self.assertFalse(g.clock_annotations[0].check_only)
+    self.assertTrue(g.clock_annotations[2].check_only)
+    self.assertLen(g.clock_constraints, 4)
+    self.assertIsInstance(g.clock_constraints[0], ExclusiveConstraint)
+    self.assertTrue(g.clock_constraints[0].assumed)
+    self.assertIsInstance(g.clock_constraints[1], ExclusiveConstraint)
+    self.assertFalse(g.clock_constraints[1].assumed)
+    self.assertIsInstance(g.clock_constraints[2], PartitionConstraint)
+    self.assertIsInstance(g.clock_constraints[3], ClockEqConstraint)
+
+    # `clone_unfinalized` and `clone_streams` preserve and remap metadata.
+    cloned = g.clone_unfinalized()
+    self.assertLen(cloned.clock_annotations, 3)
+    self.assertLen(cloned.clock_constraints, 4)
+    recloned, smap = g.clone_streams()
+    self.assertLen(recloned.clock_annotations, 3)
+    self.assertIs(
+        recloned.clock_annotations[0].stream,
+        smap[g.clock_annotations[0].stream.id],
+    )
+
+    # `clone_streams(exclude_ids=...)` drops metadata referencing pruned IDs.
+    excl_g, _ = g.clone_streams(exclude_ids={g.clock_annotations[0].stream.id})
+    self.assertLen(excl_g.clock_annotations, 2)  # `x` dropped; `y`, `z` kept
+    self.assertLen(excl_g.clock_constraints, 3)  # `clock_eq(y, x)` dropped
+
+    # `retain_nodes` / DCE prunes dead annotations while keeping live refs.
+    def dce_prog():
+      c = (counter(0) % 2) == 0
+      x = counter(1, name='x')
+      dead = with_clock(x + 99, clock(c))
+      del dead
+      y = buffer(x, to=clock(c), name='y')
+      return y
+
+    g_opt = build_graph(dce_prog, optimize=True)
+    # Dead annotation is pruned; `c` referenced in `y.to` survives DCE.
+    self.assertEmpty(g_opt.clock_annotations)
+    buf_node = next(n for n in g_opt.nodes if n.is_abstract_buffer())
+    self.assertTrue(g_opt.has_stream(buf_node.kwargs['to'].selector))
+    # Abstract buffer sites raise `ClockError` before periodic solving is wired.
+    with self.assertRaises(ClockError):
+      check_clocks(g_opt)
+
+    # Thunked reset + `with_clock` resolves inside the proper reset scope.
+    def thunk_reset_prog():
+      with reset(lambda: r):
+        x = with_clock(counter(1, name='x'), P('(tf)*'))
+      r = Stream([False, True, False])
+      return x
+
+    g_rst = build_graph(thunk_reset_prog, optimize=False)
+    self.assertLen(g_rst.clock_annotations, 1)
+    self.assertLen(g_rst.clock_annotations[0].resets, 1)
+    eliminate_dead_code(g_rst)
+    self.assertLen(g_rst.clock_annotations, 1)
+
+  def test_periodic_when_sugar_sync_and_kahn(self):
+    def prog():
+      x = counter(1)
+      return when(P('(tf)*'), x), when(every(4, 3), x)
+
+    s_alt, s_q = Scheduler.run(prog, horizon=8, timing=Timing.SYNC)
+    self.assertEqual(s_alt, [1, Absent, 3, Absent, 5, Absent, 7, Absent])
+    self.assertEqual(
+        s_q, [Absent, Absent, Absent, 4, Absent, Absent, Absent, 8]
+    )
+    k_alt, k_q = Scheduler.run(
+        prog, horizon=8, timing=Timing.ASYNC, clock_calculus=True
+    )
+    self.assertEqual(k_alt, present_values(s_alt))
+    self.assertEqual(k_q, present_values(s_q))
+
+  def test_abstract_buffer_stage1_and_validation(self):
+    def prog():
+      x = counter(1, name='x')
+      y = buffer(x, delay=2, max_size=2, ordering='moore', name='d_x')
+      z = buffer(x, to=lambda: delay(1) >> clk(y), name='to_y')
+      return y, z
+
+    g = build_graph(prog, optimize=False)
+    bufs = [n for n in g.nodes if n.is_abstract_buffer()]
+    self.assertLen(bufs, 2)
+    self.assertEqual(bufs[0].kwargs['delay'], 2)
+    self.assertEqual(bufs[0].kwargs['max_size'], 2)
+    self.assertEqual(bufs[0].kwargs['ordering'], 'moore')
+    self.assertEqual(str(bufs[1].kwargs['to']), 'ft* >> clk(d_x)')
+
+    # Validation errors on bad arguments.
+    def bad_size():
+      return buffer(counter(0), size=2)
+
+    with self.assertRaisesRegex(ValueError, 'max_size='):
+      build_graph(bad_size)
+
+    def bad_mixed():
+      return buffer(counter(0), Stream(True), Stream(True), delay=1)
+
+    with self.assertRaisesRegex(ValueError, 'cannot specify'):
+      build_graph(bad_mixed)
+
+  def test_shift_reg_sync_kahn_reset_and_cycle_breaking(self):
+    def basic_prog():
+      x = counter(1)
+      return shift_reg(x, stages=0), shift_reg(x, stages=2)
+
+    s0, s2 = Scheduler.run(basic_prog, horizon=6, timing=Timing.SYNC)
+    self.assertEqual(s0, [1, 2, 3, 4, 5, 6])
+    self.assertEqual(s2, [Absent, Absent, 1, 2, 3, 4])
+    sc0, sc2 = Scheduler.run(
+        basic_prog, horizon=6, timing=Timing.SYNC, domain=Domain.SCOTT
+    )
+    self.assertEqual((sc0, sc2), (s0, s2))
+    # `stages=0` executes under ASYNC as a zero-delay wire matching SYNC.
+    k0 = Scheduler.run(
+        lambda: shift_reg(counter(1), stages=0),
+        horizon=6,
+        timing=Timing.ASYNC,
+    )
+    self.assertEqual(k0, s0)
+
+    # `shift_reg(stages >= 1)` requires shifted-clock inference and presence
+    # lowering under ASYNC; reject cleanly rather than deadlocking or diverging.
+    self.assertTrue(
+        requires_clock_analysis(
+            build_graph(
+                lambda: shift_reg(counter(1), stages=2), optimize=False
+            )
+        )
+    )
+    for use_cc in (True, False):
+      with self.assertRaises(ClockError):
+        Scheduler.run(
+            basic_prog,
+            horizon=6,
+            timing=Timing.ASYNC,
+            clock_calculus=use_cc,
+        )
+    with self.assertRaises(ClockError):
+      Scheduler.run(
+          lambda: fby(0, shift_reg(counter(1), stages=1)),
+          horizon=4,
+          timing=Timing.ASYNC,
+      )
+
+    def short_horizon_prog():
+      return shift_reg(counter(1), stages=3) + 10
+
+    s_short = Scheduler.run(
+        short_horizon_prog, horizon=2, timing=Timing.SYNC
+    )
+    self.assertEqual(s_short, [Absent, Absent])
+
+    # Reset flushes in-flight stages back to `Absent` under SYNC (KAHN & SCOTT).
+    def reset_prog():
+      rst = Stream([False, False, False, True, False, False])
+      x = counter(10)
+      with reset(rst):
+        return shift_reg(x, stages=2)
+
+    s_rst = Scheduler.run(reset_prog, horizon=6, timing=Timing.SYNC)
+    self.assertEqual(s_rst, [Absent, Absent, 10, Absent, Absent, 13])
+    self.assertEqual(
+        Scheduler.run(
+            reset_prog, horizon=6, timing=Timing.SYNC, domain=Domain.SCOTT
+        ),
+        s_rst,
+    )
+
+    # `shift_reg(stages >= 1)` breaks instantaneous cycles (also in `match`).
+    def cyclic_prog():
+      c = Stream([True, False, True, True, False, True])
+      with match(c) as m:
+        with case(True):
+          y = shift_reg(lambda: y, stages=1)
+          m.out = y
+        with case(False):
+          m.out = Stream(0)
+      x = fby(1, lambda: x + 1)
+      return x, m.out
+
+    g_cyc = build_graph(cyclic_prog, optimize=False)
+    check_causality(g_cyc)
+    with self.assertRaises(ClockError):
+      Scheduler.run(cyclic_prog, horizon=6, timing=Timing.ASYNC)
+
+    # `post`-free `shift_reg(stages >= 1)` cycles remain valid even when an
+    # unrelated `post` node is present, while `shift_reg` contributes weight `0`
+    # to `post`-containing cycles because it emits `Absent` (nothing in KAHN)
+    # rather than a present token that `post` can consume.
+    def cyclic_with_unrelated_post():
+      y = shift_reg(lambda: y, stages=2)
+      z = post(counter(0), 1)
+      return y, z
+
+    g_cyc_post = build_graph(cyclic_with_unrelated_post, optimize=False)
+    check_causality(g_cyc_post)
+    self.assertLen(topological_sort(g_cyc_post), len(g_cyc_post.nodes))
+
+    def noncausal_shift_reg_post():
+      y = shift_reg(lambda: post(y, 1), stages=2)
+      return y
+
+    g_bad_cyc = build_graph(noncausal_shift_reg_post, optimize=False)
+    with self.assertRaises(CausalityError):
+      check_causality(g_bad_cyc)
+
+    def noncausal_pre_shift_reg_post():
+      y = pre(shift_reg(lambda: post(y, 1), stages=1))
+      return y
+
+    g_bad_pre_sr_post = build_graph(
+        noncausal_pre_shift_reg_post, optimize=False
+    )
+    with self.assertRaises(CausalityError):
+      check_causality(g_bad_pre_sr_post)
+
+    def causal_double_pre_shift_reg_post():
+      y = pre(pre(shift_reg(lambda: post(y, 1), stages=1)))
+      return y
+
+    g_ok_pre_sr_post = build_graph(
+        causal_double_pre_shift_reg_post, optimize=False
+    )
+    check_causality(g_ok_pre_sr_post)
+
+    # Abstract 1-input `buffer(...)` requires clock analysis under KAHN even
+    # when `clock_calculus=False`, raising `ClockError` instead of `TypeError`.
+    def abstract_buf_prog():
+      return buffer(counter(1), to=P('(tf)*'))
+
+    g_abs = build_graph(abstract_buf_prog, optimize=False)
+    self.assertTrue(requires_clock_analysis(g_abs))
+    with self.assertRaises(ClockError):
+      Scheduler.run(
+          abstract_buf_prog,
+          horizon=4,
+          timing=Timing.ASYNC,
+          clock_calculus=False,
+      )
+
+    # Concrete 3-arg `buffer` supports `ordering='moore'` and `'mealy'`.
+    def moore_mealy_buf():
+      x = counter(1)
+      w = Stream([True, True, True, True])
+      r_moore = Stream([False, True, True, True])
+      r_mealy = Stream([True, False, True, True])
+      return (
+          buffer(x, w, r_moore, size=1, ordering='moore'),
+          buffer(x, w, r_mealy, size=1, ordering='mealy'),
+      )
+
+    sm, sy = Scheduler.run(moore_mealy_buf, horizon=4, timing=Timing.SYNC)
+    self.assertEqual(sm, [Absent, 1, 2, 3])
+    self.assertEqual(sy, [1, Absent, 2, 3])
+    self.assertEqual(
+        Scheduler.run(
+            moore_mealy_buf, horizon=4, timing=Timing.SYNC, domain=Domain.SCOTT
+        ),
+        (sm, sy),
+    )
+    km, ky = Scheduler.run(moore_mealy_buf, horizon=4, timing=Timing.ASYNC)
+    self.assertEqual(km, present_values(sm))
+    self.assertEqual(ky, present_values(sy))
+
+  def test_equations_pep526_clock_annotations(self):
+    # pylint: disable=undefined-variable,unused-variable
+    b = ClockVar('b')
+    with psyre_equations(optimize=False) as eq:
+
+      class _Demo(x=Stream([10, 20, 30, 40])):
+        n: int = 2
+        y: delay(1) >> clk(z) = x + n
+        z: b = x * 2
+        w: P('(tf)*') = when(P('(tf)*'), x)
+        __output__ = (y, z, w)
+
+    assert eq.graph is not None
+    # Non-ClockExpr typing annotations (`n: int`) are ignored; all 3 clock
+    # annotations (including forward-referenced `clk(z)`) are resolved.
+    self.assertLen(eq.graph.clock_annotations, 3)
+    by_name = {
+        ann.stream.name.rsplit('/', 1)[-1]: str(ann.expr)
+        for ann in eq.graph.clock_annotations
+    }
+    self.assertEqual(
+        by_name,
+        {
+            'y': 'ft* >> clk(z)',
+            'z': '?b',
+            'w': '(tf)*',
+        },
+    )
+    # Smoke check top-level exports.
+    self.assertIs(psyre.P, P)
+    self.assertIs(psyre.shift_reg, shift_reg)
+
+    # PEP 526 annotations capture `with reset(r):`, accept `BASE_CLOCK` and
+    # forward-ref `ClockSym`, and reject clock annotations on non-Streams.
+    rst = Stream([False, True, False])
+    with psyre_equations(optimize=False) as eq_rst:
+
+      class _WithRst(x=Stream([1, 2, 3])):
+        with reset(rst):
+          u: clock(sym) = x + 1
+          v: BASE_CLOCK = x + 2
+        sym = ClockSym('s')
+        __output__ = (u, v)
+
+    assert eq_rst.graph is not None
+    self.assertLen(eq_rst.graph.clock_annotations, 2)
+    self.assertTrue(
+        all(len(a.resets) == 1 for a in eq_rst.graph.clock_annotations)
+    )
+    by_nm = {
+        a.stream.name.rsplit('/', 1)[-1]: str(a.expr)
+        for a in eq_rst.graph.clock_annotations
+    }
+    self.assertEqual(by_nm, {'u': 'clock(s)', 'v': 'base'})
+
+    with self.assertRaises(TypeError):
+      with psyre_equations(optimize=False):
+
+        class _BadAnn:
+          n: P('(tf)*') = 2
+          __output__ = Stream(n)
+
+    with self.assertRaises(NameError):
+      with psyre_equations(optimize=False):
+
+        class _UnboundAnn(x=Stream([1, 2])):
+          typo_y: P('(tf)*')
+          __output__ = x
+
+    with psyre_equations(optimize=False) as eq_fwd:
+
+      class _FwdConstraint(x=Stream([1, 2])):
+        _ = clock_eq(y, BASE_CLOCK_EXPR)  # pylint: disable=used-before-assignment
+        y = x + 1
+        __output__ = y
+
+    assert eq_fwd.graph is not None
+    self.assertLen(eq_fwd.graph.clock_constraints, 1)
+    self.assertIsInstance(eq_fwd.graph.clock_constraints[0], ClockEqConstraint)
+    # pylint: enable=undefined-variable,unused-variable
+
+  def test_expr_equality_whitespace_and_buffer_validation(self):
+    s = Stream(name='s')
+    b = ClockVar(' ?b ')
+    self.assertEqual(b.format_expr(), '?b')
+    bad_sym: Any = 123
+    with self.assertRaises(TypeError):
+      ClockSym(bad_sym)
+    for expr in (
+        BASE_CLOCK_EXPR,
+        b,
+        ClockSym('c'),
+        clk(s),
+        clock(s),
+        PeriodicClockExpr(P('(tf)*')),
+        delay(1) >> b,
+    ):
+      self.assertEqual(expr, mock.ANY)
+      self.assertEqual(mock.ANY, expr)
+
+    def bad_partial_ip():
+      x = Stream([1, 2])
+      return buffer(x, Stream([True, False]))
+
+    def bad_partial_op():
+      x = Stream([1, 2])
+      return buffer(x, o_p_stream=Stream([True, False]))
+
+    def bad_to_and_delay():
+      x = Stream([1, 2])
+      return buffer(x, to=P('(ft)*'), delay=1)
+
+    with self.assertRaises(TypeError):
+      build_graph(bad_partial_ip, optimize=False)
+    with self.assertRaises(TypeError):
+      build_graph(bad_partial_op, optimize=False)
+    with self.assertRaises(ValueError):
+      build_graph(bad_to_and_delay, optimize=False)
+
+
+if __name__ == '__main__':
+  absltest.main()
