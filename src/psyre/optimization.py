@@ -1160,6 +1160,8 @@ def _simplify_mux(
     upstream nodes were structurally rewritten in place so clock analysis and
     DCE should refresh immediately.
   """
+  if graph.is_lifted_bool_merge(node.output):
+    return None, False, False
   lookup = node.kwargs.get('lookup')
   if not isinstance(lookup, MergeSelector) or len(node.inputs) < 2:
     return None, False, False
@@ -1490,6 +1492,11 @@ def _same_pure_node(graph: Graph, a: Node, b: Node) -> bool:
   if a.op != b.op or not common.same_step_func(a.step_func, b.step_func):
     return False
   if a.is_primitive('merge', 'switch'):
+    if a.is_primitive('merge') and (
+        graph.is_lifted_bool_merge(a.output)
+        != graph.is_lifted_bool_merge(b.output)
+    ):
+      return False
     la, lb = a.kwargs.get('lookup'), b.kwargs.get('lookup')
     if (
         not isinstance(la, MergeSelector)
@@ -1770,5 +1777,5 @@ def optimize_graph(
           if s_name == req_name or (
               '/' not in req_name and s_name.rsplit('/', 1)[-1] == req_name
           ):
-            graph.add_stream_name(target, s_name)
+            graph.add_stream_name(target, s_name, forwarded=True)
     eliminate_dead_code(graph, extra_roots=extra_list)

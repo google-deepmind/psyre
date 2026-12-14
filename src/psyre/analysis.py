@@ -26,7 +26,8 @@ cycle too. The check of signed delays around cycles through `post` applies under
 """
 
 import collections
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 # pylint: disable=g-importing-member,g-multiple-import
 from psyre.common import Domain
@@ -52,9 +53,78 @@ class CausalityError(RuntimeError):
     super().__init__(f'Instantaneous causality cycle detected: {chain}')
 
 
+def _abstract_buffer_plan(node: Node, clocks: Any) -> Any:
+  """Returns inferred `BufferPlan` for an abstract `buffer`, or `None`."""
+  if clocks is None or not node.is_abstract_buffer():
+    return None
+  if isinstance(clocks, Mapping):
+    return clocks.get(node.id)
+  if not hasattr(clocks, 'buffer_plan'):
+    return None
+  return clocks.buffer_plan(node)
+
+
+def _plan_base_control_streams(graph: Graph, plan: Any) -> tuple[Any, ...]:
+  """Returns instantaneous selector and reset streams of `plan.base_clock`."""
+  if plan.kind == 'wire':
+    return ()
+  base_clk = getattr(plan, 'base_clock', None)
+  if base_clk is None or getattr(base_clk, 'is_base', True):
+    return ()
+  if plan.kind == 'shift_reg' and plan.out_left_shift > plan.in_left_shift:
+    return ()
+  seen: set[int] = set()
+  out: list[Any] = []
+  steps = (
+      *getattr(base_clk, 'left_steps', ()),
+      *getattr(base_clk, 'steps', ()),
+  )
+  for step in steps:
+    sel = getattr(step, 'selector', None)
+    if sel is not None and getattr(step, 'delay_offset', 0) == 0:
+      resolved = graph.resolve_stream(sel)
+      if resolved.id not in seen:
+        seen.add(resolved.id)
+        out.append(resolved)
+    for rid in getattr(step, 'reset_scope', ()):
+      rs = graph.resolve_stream_id(rid)
+      if rs is not None and rs.id not in seen:
+        seen.add(rs.id)
+        out.append(rs)
+  return tuple(out)
+
+
+def _node_instantaneous_inputs(
+    graph: Graph,
+    node: Node,
+    clocks: Any,
+    domain: Domain = Domain.KAHN,
+) -> Sequence[Any]:
+  """Returns streams read instantaneously by `node` given optional `clocks`."""
+  plan = _abstract_buffer_plan(node, clocks)
+  if plan is not None:
+    base_inputs = (
+        node.resets
+        if plan.is_cycle_breaking
+        else node.instantaneous_input_streams(domain)
+    )
+    ctrl = _plan_base_control_streams(graph, plan)
+    if not ctrl:
+      return base_inputs
+    seen: set[int] = set()
+    merged: list[Any] = []
+    for s in (*base_inputs, *ctrl):
+      if s.id not in seen:
+        seen.add(s.id)
+        merged.append(s)
+    return tuple(merged)
+  return node.instantaneous_input_streams(domain)
+
+
 def _peel_causal_prefix(
     graph: Graph,
-    domain: Domain | None,
+    domain: Domain | None = None,
+    clocks: Any = None,
 ) -> tuple[
     tuple[Node, ...], list[Node], list[list[Node]], list[list[Node]], list[int]
 ]:
@@ -63,6 +133,7 @@ def _peel_causal_prefix(
   Args:
     graph: Finalized Psyre `Graph` to sort.
     domain: Domain in which edges are classified; `None` for `graph.domain`.
+    clocks: Optional `ClockAnalysis` or `Mapping[int, BufferPlan]`.
   """
   graph.require_finalized()
   edge_domain = graph.domain if domain is None else domain
@@ -72,7 +143,7 @@ def _peel_causal_prefix(
   succs: list[list[Node]] = [[] for _ in range(num_nodes)]
   in_deg = [0] * num_nodes
   for node in nodes:
-    for stream in node.instantaneous_input_streams(edge_domain):
+    for stream in _node_instantaneous_inputs(graph, node, clocks, edge_domain):
       prod = graph.producer(stream)
       if prod is not None:
         preds[node.id].append(prod)
@@ -137,7 +208,7 @@ def _extract_shortest_cycle(
 
 
 def _find_nonpositive_delay_cycle(
-    graph: Graph, nodes: Sequence[Node]
+    graph: Graph, nodes: Sequence[Node], clocks: Any = None
 ) -> tuple[Node, ...] | None:
   """Detects any `post`-containing cycle with total signed delay <= 0."""
   if not any(node.is_primitive('post') for node in nodes):
@@ -147,15 +218,17 @@ def _find_nonpositive_delay_cycle(
   # `post` input edges maps every elementary `post`-containing cycle (`p >= 1`
   # `post` edges, length `L <= N`) with `(pre/fby) - post` delay `W <= 0`
   # strictly below 0 while keeping causal cycles (`W >= 1`) strictly positive
-  # and `post`-free cycles (such as `shift_reg` loops) non-negative.
-  # `shift_reg` contributes weight `0` because it emits `Absent` (nothing in
-  # `Timing.ASYNC`) rather than a present token that `post` can consume.
+  # and `post`-free cycles (such as `shift_reg` or cycle-breaking `buffer`
+  # loops) non-negative. `shift_reg` and cycle-breaking buffers contribute
+  # weight `0` because they emit `Absent` (nothing in `Timing.ASYNC`) rather
+  # than a present token that `post` can consume.
   scale = num_nodes + 1
   edges: list[tuple[int, int, int]] = []
   for node in nodes:
     delay = int(node.kwargs.get('n', 1))
     is_fby = node.is_primitive('fby')
     is_post = node.is_primitive('post')
+    plan = _abstract_buffer_plan(node, clocks)
     if node.is_primitive('pre'):
       base_w = delay
     elif is_post:
@@ -172,6 +245,11 @@ def _find_nonpositive_delay_cycle(
       prod = graph.producer(stream)
       if prod is not None:
         edges.append((prod.id, node.id, 0))
+    if plan is not None:
+      for stream in _plan_base_control_streams(graph, plan):
+        prod = graph.producer(stream)
+        if prod is not None:
+          edges.append((prod.id, node.id, 0))
 
   dist = [0] * num_nodes
   parent = [-1] * num_nodes
@@ -203,7 +281,7 @@ def _find_nonpositive_delay_cycle(
 
 
 def find_instantaneous_cycle(
-    graph: Graph, *, domain: Domain | None = None
+    graph: Graph, *, domain: Domain | None = None, clocks: Any = None
 ) -> tuple[Node, ...] | None:
   """Finds a deterministic elementary instantaneous cycle if present.
 
@@ -219,6 +297,8 @@ def find_instantaneous_cycle(
     graph: Finalized Psyre `Graph` to inspect.
     domain: Domain in which edges are classified (see
       `Node.instantaneous_input_streams`); defaults to `graph.domain`.
+    clocks: Optional `ClockAnalysis` enabling cycle-breaking recognition of
+      strictly Moore / shift-register abstract `buffer` nodes.
 
   Returns:
     A non-empty tuple of `Node`s forming an elementary non-causal cycle
@@ -227,33 +307,39 @@ def find_instantaneous_cycle(
   Raises:
     RuntimeError: If `graph` has not been finalized.
   """
-  nodes, order, preds, succs, in_deg = _peel_causal_prefix(graph, domain)
+  nodes, order, preds, succs, in_deg = _peel_causal_prefix(
+      graph, domain, clocks=clocks
+  )
   if len(order) == len(nodes):
     if (graph.domain if domain is None else domain) is Domain.SCOTT:
       return None
-    return _find_nonpositive_delay_cycle(graph, nodes)
+    return _find_nonpositive_delay_cycle(graph, nodes, clocks=clocks)
   return _extract_shortest_cycle(nodes, preds, succs, in_deg)
 
 
-def check_causality(graph: Graph, *, domain: Domain | None = None) -> None:
+def check_causality(
+    graph: Graph, *, domain: Domain | None = None, clocks: Any = None
+) -> None:
   """Validates that graph contains no instantaneous dependency cycles.
 
   Args:
     graph: Finalized Psyre `Graph` to validate.
     domain: Domain in which edges are classified (see
       `Node.instantaneous_input_streams`); defaults to `graph.domain`.
+    clocks: Optional `ClockAnalysis` enabling cycle-breaking recognition of
+      strictly Moore / shift-register abstract `buffer` nodes.
 
   Raises:
     RuntimeError: If `graph` has not been finalized.
     CausalityError: If an instantaneous dependency cycle exists in `graph`.
   """
-  cycle = find_instantaneous_cycle(graph, domain=domain)
+  cycle = find_instantaneous_cycle(graph, domain=domain, clocks=clocks)
   if cycle is not None:
     raise CausalityError(cycle)
 
 
 def topological_sort(
-    graph: Graph, *, domain: Domain | None = None
+    graph: Graph, *, domain: Domain | None = None, clocks: Any = None
 ) -> tuple[Node, ...]:
   """Returns nodes of graph in causal topological order.
 
@@ -261,6 +347,8 @@ def topological_sort(
     graph: Finalized Psyre `Graph` to sort.
     domain: Domain in which edges are classified (see
       `Node.instantaneous_input_streams`); defaults to `graph.domain`.
+    clocks: Optional `ClockAnalysis` enabling cycle-breaking recognition of
+      strictly Moore / shift-register abstract `buffer` nodes.
 
   Returns:
     All `Node`s of `graph` ordered so every instantaneous predecessor precedes
@@ -270,19 +358,21 @@ def topological_sort(
     RuntimeError: If `graph` has not been finalized.
     CausalityError: If an instantaneous dependency cycle exists in `graph`.
   """
-  nodes, order, preds, succs, in_deg = _peel_causal_prefix(graph, domain)
+  nodes, order, preds, succs, in_deg = _peel_causal_prefix(
+      graph, domain, clocks=clocks
+  )
   if len(order) < len(nodes):
     raise CausalityError(_extract_shortest_cycle(nodes, preds, succs, in_deg))
   if (graph.domain if domain is None else domain) is Domain.SCOTT:
     return tuple(order)
-  delay_cycle = _find_nonpositive_delay_cycle(graph, nodes)
+  delay_cycle = _find_nonpositive_delay_cycle(graph, nodes, clocks=clocks)
   if delay_cycle is not None:
     raise CausalityError(delay_cycle)
   return tuple(order)
 
 
 def causal_node_order(
-    graph: Graph, *, domain: Domain | None = None
+    graph: Graph, *, domain: Domain | None = None, clocks: Any = None
 ) -> tuple[Node, ...]:
   """Returns the causal prefix of graph followed by any cyclic nodes by ID.
 
@@ -290,8 +380,13 @@ def causal_node_order(
     graph: Finalized Psyre `Graph` to order.
     domain: Domain in which edges are classified (see
       `Node.instantaneous_input_streams`); defaults to `graph.domain`.
+    clocks: Optional `ClockAnalysis` or `Mapping[int, BufferPlan]` enabling
+      cycle-breaking recognition of Moore / shift-register abstract `buffer`s.
+
+  Returns:
+    Tuple of all `Node`s in `graph` starting with the peeled causal prefix.
   """
-  nodes, order, _, _, _ = _peel_causal_prefix(graph, domain)
+  nodes, order, _, _, _ = _peel_causal_prefix(graph, domain, clocks=clocks)
   if len(order) == len(nodes):
     return tuple(order)
   visited = {node.id for node in order}

@@ -132,6 +132,10 @@ class ClockExprTest(absltest.TestCase):
         c, frozenset({(True, True)}), negated=False, is_boolean=True
     )
     self.assertEqual(step >> delay(1), clock(c) >> delay(1))
+    self.assertEqual(delay(1) >> step, delay(1) >> clock(c))
+    self.assertEqual(
+        PeriodicClockExpr(P('ft*')) >> step, delay(1) >> clock(c)
+    )
     # `Stream(BASE_CLOCK_EXPR)` yields constant True; non-periodic `ClockExpr`
     # values are rejected as stream payloads.
     s_base = Stream(BASE_CLOCK_EXPR)

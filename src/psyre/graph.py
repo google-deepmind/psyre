@@ -379,6 +379,14 @@ class Node:
         and is_step_of(Stream, self.op, self.step_func)
     )
 
+  def is_concrete_moore_buffer(self) -> bool:
+    """True for a concrete 3-arg `buffer(..., ordering='moore')` node."""
+    return (
+        self.is_primitive('buffer')
+        and not self.is_abstract_buffer()
+        and self.kwargs.get('ordering') == 'moore'
+    )
+
   def is_static_stream(self) -> bool:
     """Returns True when this node is a builtin `static_stream` emitter."""
     return self.is_stateful and is_static_stream_step(self.step_func)
@@ -479,6 +487,21 @@ class Node:
         and int(self.kwargs.get('stages', 1)) >= 1
     )
 
+  def instantaneous_data_inputs(
+      self, domain: Domain = Domain.KAHN
+  ) -> tuple[Stream, ...]:
+    """Returns positional input Streams read instantaneously by this node."""
+    self._require_resolved()
+    if self.is_primitive('pre') or self.is_positive_shift_reg():
+      return ()
+    if self.is_primitive('fby'):
+      return self.inputs[:1]
+    if self.is_concrete_moore_buffer():
+      return self.inputs[1:]
+    if domain is Domain.SCOTT and self.is_primitive('post'):
+      return ()
+    return self.inputs
+
   def instantaneous_input_streams(
       self, domain: Domain = Domain.KAHN
   ) -> tuple[Stream, ...]:
@@ -498,31 +521,20 @@ class Node:
     Args:
       domain: Domain whose order of computation the classification follows.
     """
-    self._require_resolved()
-    if self.is_stateful and self.is_primitive('pre'):
-      inst_inputs = ()
-    elif self.is_stateful and self.is_positive_shift_reg():
-      inst_inputs = ()
-    elif self.is_stateful and self.is_primitive('fby'):
-      inst_inputs = self.inputs[:1]
-    elif (
-        domain is Domain.SCOTT
-        and self.is_stateful
-        and self.is_primitive('post')
-    ):
-      inst_inputs = ()
-    else:
-      inst_inputs = self.inputs
-    return _unique_streams((*inst_inputs, *self.resets))
+    return _unique_streams(
+        (*self.instantaneous_data_inputs(domain), *self.resets)
+    )
 
   def delayed_input_streams(self) -> tuple[Stream, ...]:
     """Returns unique Streams connected to unit-delayed input ports."""
     self._require_resolved()
-    if self.is_stateful and self.is_primitive('pre'):
+    if self.is_primitive('pre'):
       return self.inputs[:1]
-    if self.is_stateful and self.is_positive_shift_reg():
+    if self.is_positive_shift_reg():
+      return _unique_streams(self.inputs)
+    if self.is_concrete_moore_buffer():
       return self.inputs[:1]
-    if self.is_stateful and self.is_primitive('fby'):
+    if self.is_primitive('fby'):
       return _unique_streams(self.inputs[1:])
     return ()
 
@@ -563,10 +575,12 @@ class Graph:
     self._streams: dict[int, Stream] = {}
     self._stream_node_scopes: dict[int, tuple[int, ...]] = {}
     self._extra_names: dict[int, list[str]] = {}
+    self._forwarded_names: dict[int, set[str]] = {}
     self._producer: dict[int, Node] = {}
     self._consumers: dict[int, list[Node]] = {}
     self._stream_aliases: dict[int, Stream] = {}
     self._base_clock_streams: set[int] = set()
+    self._clock_annotated_streams: set[int] = set()
     self._lifted_bool_merge_streams: set[int] = set()
     self._lowered_timings: set[Timing] = set()
     self._arm_remap_cache: dict[int, ArmScope] = {}
@@ -1081,11 +1095,30 @@ class Graph:
   def add_clock_annotation(self, annotation: ClockAnnotation) -> None:
     """Records a resolved `ClockAnnotation` on this Graph."""
     self._clock_annotations.append(annotation)
+    if not annotation.check_only:
+      self._clock_annotated_streams.add(
+          self.resolve_stream(annotation.stream).id
+      )
     self._lowered_timings.clear()
 
   def add_clock_constraint(self, constraint: ClockConstraint) -> None:
     """Records a resolved `ClockConstraint` on this Graph."""
     self._clock_constraints.append(constraint)
+    self._lowered_timings.clear()
+
+  def replace_clock_metadata(
+      self,
+      annotations: Sequence[ClockAnnotation],
+      constraints: Sequence[ClockConstraint] = (),
+  ) -> None:
+    """Replaces clock annotations and constraints and refreshes indexes."""
+    self._clock_annotations = list(annotations)
+    self._clock_constraints = list(constraints)
+    self._clock_annotated_streams = {
+        self.resolve_stream(ann.stream).id
+        for ann in self._clock_annotations
+        if not ann.check_only
+    }
     self._lowered_timings.clear()
 
   def pin_base_clock(self, stream: Stream) -> None:
@@ -1119,15 +1152,27 @@ class Graph:
         stream.static
         and stream.id not in self._producer
         and stream.id not in self._base_clock_streams
+        and stream.id not in self._clock_annotated_streams
     )
 
-  def add_stream_name(self, stream: Stream, name: str) -> None:
+  def add_stream_name(
+      self, stream: Stream, name: str, *, forwarded: bool = False
+  ) -> None:
     """Associates an additional lookup alias `name` with `stream`."""
     if not name or name == stream.name:
       return
     bucket = self._extra_names.setdefault(stream.id, [])
     if name not in bucket:
       bucket.append(name)
+      if forwarded:
+        self._forwarded_names.setdefault(stream.id, set()).add(name)
+    elif not forwarded:
+      if (fwd := self._forwarded_names.get(stream.id)) is not None:
+        fwd.discard(name)
+
+  def is_forwarded_stream_name(self, stream: Stream, name: str) -> bool:
+    """Returns True when `name` was only forwarded onto `stream` by aliasing."""
+    return name in self._forwarded_names.get(stream.id, ())
 
   def stream_names(self, stream: Stream) -> tuple[str, ...]:
     """Returns all primary and alias names associated with `stream`."""
@@ -1150,6 +1195,21 @@ class Graph:
       if self.is_explicit_stream_name(stream, s_name):
         return s_name
     return None
+
+  def has_explicit_name(
+      self, stream: Stream, *, include_forwarded: bool = True
+  ) -> bool:
+    """Returns True when `stream` carries any explicit user-assigned name."""
+    resolved = self.resolve_stream(stream)
+    fwd = (
+        ()
+        if include_forwarded
+        else self._forwarded_names.get(resolved.id, ())
+    )
+    return any(
+        nm not in fwd and self.is_explicit_stream_name(resolved, nm)
+        for nm in self.stream_names(resolved)
+    )
 
   def explicit_stream_names(self) -> dict[int, str]:
     """Maps stream IDs to explicit user-assigned names (ignoring op names)."""
@@ -1420,6 +1480,8 @@ class Graph:
       cloned.add_stream(stream)
     for sid, aliases in self._extra_names.items():
       cloned._extra_names[sid] = list(aliases)  # pylint: disable=protected-access
+    for sid, fwd_set in self._forwarded_names.items():
+      cloned._forwarded_names[sid] = set(fwd_set)  # pylint: disable=protected-access
     cloned._stream_node_scopes.update(self._stream_node_scopes)  # pylint: disable=protected-access
     for node in self._nodes:
       node_copy = cloned.add_node(
@@ -1445,6 +1507,7 @@ class Graph:
       cloned.add_node_scope(scope)
     cloned._stream_aliases.update(self._stream_aliases)  # pylint: disable=protected-access
     cloned._base_clock_streams.update(self._base_clock_streams)  # pylint: disable=protected-access
+    cloned._clock_annotated_streams.update(self._clock_annotated_streams)  # pylint: disable=protected-access
     cloned._lifted_bool_merge_streams.update(self._lifted_bool_merge_streams)  # pylint: disable=protected-access
     cloned._clock_annotations.extend(self._clock_annotations)  # pylint: disable=protected-access
     cloned._clock_constraints.extend(self._clock_constraints)  # pylint: disable=protected-access
@@ -1484,7 +1547,11 @@ class Graph:
         new_graph.add_stream(dup)
       for alias in self.stream_names(stream):
         if alias and alias != stream.name:
-          new_graph.add_stream_name(stream_map[stream.id], alias)
+          new_graph.add_stream_name(
+              stream_map[stream.id],
+              alias,
+              forwarded=self.is_forwarded_stream_name(stream, alias),
+          )
       if self.is_base_clock_pinned(stream):
         new_graph.pin_base_clock(stream_map[stream.id])
       if self.is_lifted_bool_merge(stream):
@@ -1836,6 +1903,16 @@ class Graph:
       return
     self.add_stream(new_s)
 
+    old_prod = self._producer.get(old_stream.id)
+    is_shared_target = any(
+        c is not old_prod for c in self._consumers.get(new_s.id, ())
+    ) or any(leaf is new_s for leaf in iter_output_leaves(self._output))
+    if not is_shared_target:
+      for n in self._nodes:
+        if any(self.resolve_stream(a.cond) is new_s for a in n.arms):
+          is_shared_target = True
+          break
+
     def remap(streams: tuple[Stream, ...]) -> tuple[Stream, ...]:
       return tuple(new_s if s is old_stream else s for s in streams)
 
@@ -1851,7 +1928,22 @@ class Graph:
       )
     for s_name in self.stream_names(old_stream):
       if self.is_explicit_stream_name(old_stream, s_name):
-        self.add_stream_name(new_s, s_name)
+        self.add_stream_name(
+            new_s,
+            s_name,
+            forwarded=is_shared_target
+            or self.is_forwarded_stream_name(old_stream, s_name),
+        )
+    if self.is_polymorphic_static(new_s):
+      if self._clock_annotations:
+        self._clock_annotations = [
+            ann
+            for ann in self._clock_annotations
+            if ann.check_only
+            or self.resolve_stream(ann.stream) is not old_stream
+        ]
+    elif old_stream.id in self._clock_annotated_streams:
+      self._clock_annotated_streams.add(new_s.id)
     self._stream_aliases[old_stream.id] = new_s
     self._lowered_timings.clear()
 
@@ -2017,6 +2109,33 @@ class Graph:
     """Returns unique Stream leaves in self.output in first-seen order."""
     return _unique_streams(iter_output_leaves(self._output))
 
+  def alias_streams(
+      self,
+      replacements: Mapping[int, Stream],
+      *,
+      source_graph: 'Graph | None' = None,
+  ) -> None:
+    """Aliases stream IDs to replacement streams and remaps `output`."""
+    if not replacements:
+      return
+    name_src = source_graph if source_graph is not None else self
+    for old_id, new_s in replacements.items():
+      self._stream_aliases[old_id] = new_s
+      src_s = name_src.resolve_stream_id(old_id)
+      if src_s is not None:
+        for s_name in name_src.stream_names(src_s):
+          self.add_stream_name(
+              new_s,
+              s_name,
+              forwarded=name_src.is_forwarded_stream_name(src_s, s_name),
+          )
+    if self._output is not None:
+      self.set_output(
+          map_output_leaves(
+              lambda leaf: replacements.get(leaf.id, leaf), self._output
+          )
+      )
+
   def retain_nodes(self, live_nodes: Iterable[Node]) -> int:
     """Retains only live_nodes in instantiation order and renumbers node IDs.
 
@@ -2045,7 +2164,10 @@ class Graph:
       self._streams.pop(out_id, None)
       self._stream_node_scopes.pop(out_id, None)
       self._extra_names.pop(out_id, None)
+      self._forwarded_names.pop(out_id, None)
       self._base_clock_streams.discard(out_id)
+      self._clock_annotated_streams.discard(out_id)
+      self._lifted_bool_merge_streams.discard(out_id)
     stale = [
         src_id
         for src_id, dst in list(self._stream_aliases.items())
@@ -2076,6 +2198,11 @@ class Graph:
           )
           is not None
       ]
+    self._clock_annotated_streams = {
+        self.resolve_stream(ann.stream).id
+        for ann in self._clock_annotations
+        if not ann.check_only
+    }
     if self._clock_constraints:
       self._clock_constraints = [
           remapped

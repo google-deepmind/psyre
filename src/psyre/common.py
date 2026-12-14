@@ -2415,6 +2415,27 @@ whennot = make_primitive(
 )
 
 
+def step_lookup(ws: WhenSelector) -> MergeSelector:
+  """Two-arm `MergeSelector` mapping active tags to index 0, inactive to 1."""
+  tag_idx = 1 if ws.negated else 0
+  return MergeSelector(
+      is_boolean=False,
+      arms={key: tag_idx for key in ws.values},
+      default_index=1 - tag_idx,
+  )
+
+
+def emit_mux_step(
+    sel: Any, ws: WhenSelector, on_active: Any, on_inactive: Any
+) -> Any:
+  """Merges an active subclock arm with an inactive fallback matching `ws`."""
+  if ws.is_boolean:
+    if ws.negated:
+      return merge(sel, on_inactive, on_active)
+    return merge(sel, on_active, on_inactive)
+  return merge(sel, on_active, on_inactive, lookup=step_lookup(ws))
+
+
 def emit_when(
     sel: Any,
     val: Any,
