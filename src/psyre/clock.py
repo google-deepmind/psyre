@@ -1219,6 +1219,41 @@ class ClockAnalysis:
       return self._reset_clocks[(node.id, reset_index)]
     return self.stream_clock(node.resets[reset_index])
 
+  def resolve_reset_stream_clock(
+      self,
+      reset_stream: Stream,
+      *,
+      owner_stream: Stream | None = None,
+      enclosing_clock: Clock | None = None,
+  ) -> Clock:
+    """Returns concrete grounded `Clock` for a reset stream in `reset_scope`."""
+    rs = self._graph.resolve_stream(reset_stream)
+    if not self._graph.is_polymorphic_static(rs):
+      return ground_polymorphic_clock(self.stream_clock(rs))
+    if owner_stream is not None:
+      owner_prod = self._graph.producer(owner_stream)
+      if owner_prod is not None:
+        for r_idx, nd_r in enumerate(owner_prod.resets):
+          if nd_r.id == rs.id:
+            return ground_polymorphic_clock(self.reset_clock(owner_prod, r_idx))
+    g_enclosing = (
+        ground_polymorphic_clock(enclosing_clock)
+        if enclosing_clock is not None
+        else None
+    )
+    fallback: Clock | None = None
+    for nd in self._graph.nodes:
+      if not nd.is_stateful:
+        continue
+      for r_idx, nd_r in enumerate(nd.resets):
+        if nd_r.id == rs.id:
+          cand = ground_polymorphic_clock(self.reset_clock(nd, r_idx))
+          if g_enclosing is None or cand.is_prefix_of(g_enclosing):
+            return cand
+          if fallback is None:
+            fallback = cand
+    return fallback if fallback is not None else BASE_CLOCK
+
   def arm_prefix_clocks(self, node: Node) -> tuple[Clock, ...]:
     """Returns the selector evaluation clock for each `ArmScope` on `node`."""
     self._graph.validate_node(node)
@@ -3152,6 +3187,20 @@ class _ClockAnalyzer:
               node=node,
               is_output=True,
           )
+        elif len(node.inputs) >= 2:
+          self._unify(node_term, _BASE_TERM, node=node)
+          for s in node.inputs[:2]:
+            if not self._graph.is_polymorphic_static(s):
+              self._unify(self._stream_terms[s.id], _BASE_TERM, node=node)
+          pres_term = _OnTerm(
+              _BASE_TERM, node.inputs[1], _TRUE_SELECTOR, owner_id=node.id
+          )
+          self._unify(
+              self._stream_terms[node.output.id],
+              _LeftShiftTerm(stages, pres_term, reset_scope=rst_scope),
+              node=node,
+              is_output=True,
+          )
         else:
           self._unify(node_term, _BASE_TERM, node=node)
           in_term = (
@@ -3201,7 +3250,9 @@ class _ClockAnalyzer:
         )
         if _has_arm_scope(node) or has_dyn_resets:
           scoped_defaults.append(node)
-        else:
+        elif not (
+            node.is_static_stream() and node.kwargs.get('clock_polymorphic')
+        ):
           self._unify(node_term, _BASE_TERM, node=node)
       if node.is_primitive('when', 'whennot'):
         sel = (
@@ -4380,12 +4431,17 @@ class _ExtendedClockSolver:
             if node.is_abstract_buffer()
             else node.kwargs.get('stages', 1)
         )
-        in_s = node.inputs[0]
-        in_sp = (
-            BASE_SPINE
-            if self._graph.is_polymorphic_static(in_s)
-            else self._ctx.apply(self._stream_spines[in_s.id])
-        )
+        if node.is_primitive('shift_reg') and len(node.inputs) >= 2:
+          in_sp = self._apply_selector_on_spine(
+              BASE_SPINE, node.inputs[1], _TRUE_SELECTOR, owner_id=node.id
+          )
+        else:
+          in_s = node.inputs[0]
+          in_sp = (
+              BASE_SPINE
+              if self._graph.is_polymorphic_static(in_s)
+              else self._ctx.apply(self._stream_spines[in_s.id])
+          )
         rst_scope = node_reset_scope(self._graph, node)
         shift_step = PeriodicStep(delay(stages), reset_scope=rst_scope)
         if in_sp.is_never:
@@ -4730,6 +4786,12 @@ class _ExtendedClockSolver:
               make_spine((n_sp, shift_step)),
               node,
           ))
+        elif len(node.inputs) >= 2:
+          equations.append((n_sp, BASE_SPINE, node))
+          for s in node.inputs[:2]:
+            if not self._graph.is_polymorphic_static(s):
+              equations.append((self._stream_spines[s.id], BASE_SPINE, node))
+          deferred_when_sr.append(node)
         else:
           equations.append((n_sp, BASE_SPINE, node))
           deferred_when_sr.append(node)
@@ -4749,6 +4811,10 @@ class _ExtendedClockSolver:
         if (
             _has_arm_scope(node)
             or has_dyn_resets
+            or (
+                node.is_static_stream()
+                and node.kwargs.get('clock_polymorphic')
+            )
             or node.output.id in annotated_out_ids
         ):
           scoped_defaults.append(node)

@@ -328,14 +328,17 @@ class Stream:
         with_clock(self, clock)
       return
     spec: StaticSequence | None
+    is_periodic_clock = False
     if value is UNSET and period is UNSET:
       spec = None
     elif period is not UNSET:
       spec = StaticSequence.from_parts(value, period)
     elif isinstance(value, PeriodicWord):
       spec = value.to_static_sequence()
+      is_periodic_clock = True
     elif isinstance(value, PeriodicClockExpr):
       spec = value.word.to_static_sequence()
+      is_periodic_clock = True
     elif isinstance(value, BaseClockExpr):
       spec = ALWAYS_TRUE.to_static_sequence()
     elif isinstance(value, ClockExpr):
@@ -350,7 +353,7 @@ class Stream:
           'Stream(clock=...) requires an active Stage-1 GraphBuilder.'
       )
     self._init_fields(name=name, spec=spec)
-    self._register_in_builder()
+    self._register_in_builder(clock_polymorphic=is_periodic_clock)
     if clock is not UNSET:
       with_clock(self, clock)
 
@@ -375,7 +378,7 @@ class Stream:
     self._evict_countdown = 0
     self._waiters = {}
 
-  def _register_in_builder(self) -> None:
+  def _register_in_builder(self, *, clock_polymorphic: bool = False) -> None:
     """Registers `self` with any active Stage-1 GraphBuilder."""
     builder = active_builder.get()
     if builder is None:
@@ -389,7 +392,9 @@ class Stream:
       source = Stream._from_static_sequence(spec, name=self.name)
       self.static = False
       self.static_sequence = None
-      builder.add_static_stream_node(self, source, name=self.name)
+      builder.add_static_stream_node(
+          self, source, name=self.name, clock_polymorphic=clock_polymorphic
+      )
     else:
       builder.add_stream(self, created_here=True)
 

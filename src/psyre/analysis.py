@@ -94,7 +94,7 @@ def _plan_base_control_streams(graph: Graph, plan: Any) -> tuple[Any, ...]:
   return tuple(out)
 
 
-def _node_instantaneous_inputs(
+def node_instantaneous_inputs(
     graph: Graph,
     node: Node,
     clocks: Any,
@@ -143,7 +143,7 @@ def _peel_causal_prefix(
   succs: list[list[Node]] = [[] for _ in range(num_nodes)]
   in_deg = [0] * num_nodes
   for node in nodes:
-    for stream in _node_instantaneous_inputs(graph, node, clocks, edge_domain):
+    for stream in node_instantaneous_inputs(graph, node, clocks, edge_domain):
       prod = graph.producer(stream)
       if prod is not None:
         preds[node.id].append(prod)

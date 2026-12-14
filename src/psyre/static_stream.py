@@ -841,8 +841,10 @@ async def static_stream(
     o_stream: Any,
     *,
     source: Any,
+    clock_polymorphic: bool = False,
 ) -> AsyncGenerator[None, Any]:
   """Emits `source`'s dense static values on active ticks, rewinding on reset."""
+  del clock_polymorphic
   spec = source.static_sequence
   assert spec is not None
   cursor: Iterator[Any] | None = None

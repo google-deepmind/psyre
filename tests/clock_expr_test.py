@@ -14,6 +14,7 @@
 """Unit tests for `ClockExpr`, constraints, `shift_reg`, and equations."""
 
 import enum
+import types
 from typing import Any
 from unittest import mock
 
@@ -23,7 +24,7 @@ import psyre
 # pylint: disable=g-importing-member,g-multiple-import
 from psyre.analysis import CausalityError, check_causality, topological_sort
 from psyre.builder import build_graph, requires_clock_analysis
-from psyre.clock import BASE_CLOCK, ClockStep, check_clocks, ClockError
+from psyre.clock import BASE_CLOCK, Clock, ClockError, ClockStep, check_clocks
 from psyre.clock_expr import (
     BASE_CLOCK_EXPR,
     ClockEqConstraint,
@@ -32,6 +33,7 @@ from psyre.clock_expr import (
     ExclusiveConstraint,
     PartitionConstraint,
     PeriodicClockExpr,
+    as_clock_expr,
     assume_exclusive,
     check_clock,
     check_exclusive,
@@ -39,6 +41,7 @@ from psyre.clock_expr import (
     clk,
     clock,
     clock_eq,
+    is_clock_expr_like,
     with_clock,
 )
 from psyre.common import (
@@ -47,12 +50,15 @@ from psyre.common import (
     Timing,
     buffer,
     counter,
+    current,
     fby,
+    merge,
     post,
     pre,
     reset,
     shift_reg,
     when,
+    whennot,
 )
 from psyre.equations import psyre_equations
 from psyre.match import case, match
@@ -201,7 +207,7 @@ class ClockExprTest(absltest.TestCase):
     self.assertEmpty(g_opt.clock_annotations)
     buf_node = next(n for n in g_opt.nodes if n.is_abstract_buffer())
     self.assertTrue(g_opt.has_stream(buf_node.kwargs['to'].selector))
-    # Abstract buffer sites raise `ClockError` before periodic solving is wired.
+    # Uncorrelated `x` (base) -> `clock(c)` raises `ClockError`.
     with self.assertRaises(ClockError):
       check_clocks(g_opt)
 
@@ -274,16 +280,12 @@ class ClockExprTest(absltest.TestCase):
         basic_prog, horizon=6, timing=Timing.SYNC, domain=Domain.SCOTT
     )
     self.assertEqual((sc0, sc2), (s0, s2))
-    # `stages=0` executes under ASYNC as a zero-delay wire matching SYNC.
-    k0 = Scheduler.run(
-        lambda: shift_reg(counter(1), stages=0),
-        horizon=6,
-        timing=Timing.ASYNC,
-    )
-    self.assertEqual(k0, s0)
+    k0, k2 = Scheduler.run(basic_prog, horizon=6, timing=Timing.ASYNC)
+    self.assertEqual(k0, present_values(s0))
+    self.assertEqual(k2, present_values(s2))
 
-    # `shift_reg(stages >= 1)` requires shifted-clock inference and presence
-    # lowering under ASYNC; reject cleanly rather than deadlocking or diverging.
+    # `shift_reg(stages >= 1)` still requires clock analysis under ASYNC so
+    # `clock_calculus=False` cannot bypass shifted-clock checking.
     self.assertTrue(
         requires_clock_analysis(
             build_graph(
@@ -291,14 +293,15 @@ class ClockExprTest(absltest.TestCase):
             )
         )
     )
-    for use_cc in (True, False):
-      with self.assertRaises(ClockError):
-        Scheduler.run(
-            basic_prog,
-            horizon=6,
-            timing=Timing.ASYNC,
-            clock_calculus=use_cc,
-        )
+    with self.assertRaises(ClockError):
+      Scheduler.run(
+          basic_prog,
+          horizon=6,
+          timing=Timing.ASYNC,
+          clock_calculus=False,
+      )
+    # Unscoped stateful consumer on shifted clock raises `ClockError`; wrapped
+    # in `with reset(False):`, SYNC and ASYNC agree cleanly.
     with self.assertRaises(ClockError):
       Scheduler.run(
           lambda: fby(0, shift_reg(counter(1), stages=1)),
@@ -306,15 +309,29 @@ class ClockExprTest(absltest.TestCase):
           timing=Timing.ASYNC,
       )
 
+    def scoped_fby_sr():
+      with reset(False):
+        return fby(0, shift_reg(counter(1), stages=1))
+
+    s_fby = Scheduler.run(scoped_fby_sr, horizon=4, timing=Timing.SYNC)
+    k_fby = Scheduler.run(scoped_fby_sr, horizon=4, timing=Timing.ASYNC)
+    self.assertEqual(s_fby, [Absent, 0, 1, 2])
+    self.assertEqual(k_fby, present_values(s_fby))
+
+    # `ASYNC` consumer when `stages >= horizon` finishes via clean EOF.
     def short_horizon_prog():
       return shift_reg(counter(1), stages=3) + 10
 
     s_short = Scheduler.run(
         short_horizon_prog, horizon=2, timing=Timing.SYNC
     )
+    k_short = Scheduler.run(
+        short_horizon_prog, horizon=2, timing=Timing.ASYNC
+    )
     self.assertEqual(s_short, [Absent, Absent])
+    self.assertEqual(k_short, [])
 
-    # Reset flushes in-flight stages back to `Absent` under SYNC (KAHN & SCOTT).
+    # Reset flushes in-flight stages back to `Absent` under SYNC, SCOTT & ASYNC.
     def reset_prog():
       rst = Stream([False, False, False, True, False, False])
       x = counter(10)
@@ -329,8 +346,12 @@ class ClockExprTest(absltest.TestCase):
         ),
         s_rst,
     )
+    k_rst = Scheduler.run(reset_prog, horizon=6, timing=Timing.ASYNC)
+    self.assertEqual(k_rst, present_values(s_rst))
 
-    # `shift_reg(stages >= 1)` breaks instantaneous cycles (also in `match`).
+    # `shift_reg(stages >= 1)` breaks instantaneous cycles (also in `match`);
+    # ill-clocked bare self-loop is rejected by `check_clocks`, while a
+    # well-clocked `merge`-guarded feedback loop has exact SYNC/KAHN parity.
     def cyclic_prog():
       c = Stream([True, False, True, True, False, True])
       with match(c) as m:
@@ -346,6 +367,25 @@ class ClockExprTest(absltest.TestCase):
     check_causality(g_cyc)
     with self.assertRaises(ClockError):
       Scheduler.run(cyclic_prog, horizon=6, timing=Timing.ASYNC)
+
+    def well_clocked_cyclic_sr():
+      sel = P('ft*')
+      x = counter(10)
+      y = merge(
+          sel,
+          shift_reg(lambda: y + 1, stages=1),
+          whennot(sel, x),
+      )
+      return y
+
+    s_wcyc = Scheduler.run(
+        well_clocked_cyclic_sr, horizon=6, timing=Timing.SYNC
+    )
+    k_wcyc = Scheduler.run(
+        well_clocked_cyclic_sr, horizon=6, timing=Timing.ASYNC
+    )
+    self.assertEqual(s_wcyc, [10, 11, 12, 13, 14, 15])
+    self.assertEqual(k_wcyc, s_wcyc)
 
     # `post`-free `shift_reg(stages >= 1)` cycles remain valid even when an
     # unrelated `post` node is present, while `shift_reg` contributes weight `0`
@@ -454,9 +494,33 @@ class ClockExprTest(absltest.TestCase):
             'w': '(tf)*',
         },
     )
-    # Smoke check top-level exports.
+    # Top-level `psyre.clock` stays an unshadowed module; `clock_on` aliases
+    # `psyre.clock_expr.clock`.
+    self.assertIsInstance(psyre.clock, types.ModuleType)
+    self.assertIs(psyre.clock_on, clock)
     self.assertIs(psyre.P, P)
     self.assertIs(psyre.shift_reg, shift_reg)
+
+    # Class objects (`Clock`, `ClockStep`) are NOT clock expressions.
+    self.assertFalse(is_clock_expr_like(Clock))
+    self.assertFalse(is_clock_expr_like(ClockStep))
+    with self.assertRaises(TypeError):
+      as_clock_expr(Clock)
+    with self.assertRaises(TypeError):
+      build_graph(lambda: buffer(counter(0), to=Clock))
+
+    # Ordinary typing annotation `ck: Clock = BASE_CLOCK` inside equations works
+    # without being misread as a stream clock annotation.
+    with psyre_equations(optimize=False) as eq_cls:
+
+      class _TypedClock(x=Stream([1, 2, 3])):
+        ck: Clock = BASE_CLOCK
+        y: ck = x + 1
+        __output__ = y
+
+    assert eq_cls.graph is not None
+    self.assertLen(eq_cls.graph.clock_annotations, 1)
+    self.assertEqual(str(eq_cls.graph.clock_annotations[0].expr), 'base')
 
     # PEP 526 annotations capture `with reset(r):`, accept `BASE_CLOCK` and
     # forward-ref `ClockSym`, and reject clock annotations on non-Streams.
@@ -544,6 +608,80 @@ class ClockExprTest(absltest.TestCase):
       build_graph(bad_partial_op, optimize=False)
     with self.assertRaises(ValueError):
       build_graph(bad_to_and_delay, optimize=False)
+
+  def test_equations_end_to_end_buffer_and_unifier(self):
+    # pylint: disable=undefined-variable,unused-variable
+    for opt in (False, True):
+      with self.subTest(optimize=opt):
+        with psyre_equations(optimize=opt, timing=Timing.SYNC) as eq:
+
+          class _Pipeline:
+            x = Stream([1, 2, 3, 4, 5, 6], period=[7], name='x')
+            even: P('(tf)*') = when(P('(tf)*'), x)
+            odd: P('(ft)*') = buffer(even, to=P('(ft)*'))
+            delayed = shift_reg(odd, stages=1)
+            __output__ = delayed
+
+        assert eq.graph is not None
+        out_s = Scheduler.run_graph(eq.graph, horizon=6)
+        self.assertEqual(out_s, [Absent, Absent, 1, Absent, 3, Absent])
+
+    # Unifier + PEP 526 annotations executed end-to-end under SYNC and ASYNC.
+    for t in (Timing.SYNC, Timing.ASYNC):
+      with self.subTest(timing=t):
+        m, s = ClockVar('m'), ClockVar('s')
+        with psyre_equations(optimize=False, timing=t) as eq_u:
+
+          class _Drain:
+            u: m = Stream([False, True, False, True], period=[False], name='u')
+            d: m = Stream([10, 20, 30, 40], period=[50], name='d')
+            u_d = when(u, d)
+            _ = clock_eq(clk(u_d), s >> P('(tf)*'))
+            with reset(False):
+              out: s = current(P('(tf)*'), u_d, 0)
+            __output__ = out
+
+        assert eq_u.graph is not None
+        res = Scheduler.run_graph(
+            eq_u.graph, horizon=6, clocks=check_clocks(eq_u.graph)
+        )
+        expected = [Absent, 20, 20, Absent, 40, 40]
+        self.assertEqual(
+            res, expected if t is Timing.SYNC else present_values(expected)
+        )
+    # pylint: enable=undefined-variable,unused-variable
+
+  def test_concrete_buffer_moore_mealy_error_boundaries(self):
+    # Moore simultaneous write+read on empty buffer underflows (`BufferError`).
+    def moore_underflow():
+      x = counter(1)
+      return buffer(x, Stream(True), Stream(True), size=1, ordering='moore')
+
+    # Mealy simultaneous write+read on full buffer (size=1) works, while two
+    # consecutive writes without a read overflow (`BufferError`).
+    def mealy_overflow():
+      x = counter(1)
+      return buffer(
+          x,
+          Stream([True, True]),
+          Stream([False, False]),
+          size=1,
+          ordering='mealy',
+      )
+
+    for t in (Timing.SYNC, Timing.ASYNC):
+      with self.subTest(timing=t, case='moore_underflow'):
+        with self.assertRaises(ExceptionGroup) as eg:
+          Scheduler.run(moore_underflow, horizon=2, timing=t)
+        self.assertTrue(
+            any(isinstance(e, BufferError) for e in eg.exception.exceptions)
+        )
+      with self.subTest(timing=t, case='mealy_overflow'):
+        with self.assertRaises(ExceptionGroup) as eg:
+          Scheduler.run(mealy_overflow, horizon=2, timing=t)
+        self.assertTrue(
+            any(isinstance(e, BufferError) for e in eg.exception.exceptions)
+        )
 
 
 if __name__ == '__main__':

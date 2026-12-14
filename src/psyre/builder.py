@@ -49,6 +49,7 @@ from psyre.clock import (
     ground_clock_var,
     ground_polymorphic_clock,
     needs_extended_solver,
+    node_reset_scope,
     validate_clock_analysis,
 )
 from psyre.clock_expr import (
@@ -74,6 +75,7 @@ from psyre.clock_solver import (
     ClockSymStep,
     PeriodicStep,
     shift_concrete_steps,
+    try_shift_concrete_steps,
 )
 from psyre.common import (
     Absent,
@@ -94,6 +96,7 @@ from psyre.common import (
     emit_mux_step,
     emit_when,
     force_thunk,
+    get_primitive_step_func,
     ifthenelse,
     is_namedtuple,
     is_stateful_step_func,
@@ -551,13 +554,19 @@ class GraphBuilder:
     return o_stream
 
   def add_static_stream_node(
-      self, output: Stream, source: Stream, *, name: str = ''
+      self,
+      output: Stream,
+      source: Stream,
+      *,
+      name: str = '',
+      clock_polymorphic: bool = False,
   ) -> Stream:
     """Registers a resettable `static_stream` node populating `output`."""
     raw_name = name or 'static_stream'
     output.name = raw_name
+    extra = {'clock_polymorphic': True} if clock_polymorphic else {}
     return self.add_loop_node(
-        static_stream, o_stream=output, source=source, name=raw_name
+        static_stream, o_stream=output, source=source, name=raw_name, **extra
     )
 
   def _node_args(self, node: Node) -> Sequence[Any]:
@@ -876,6 +885,7 @@ def _needs_static_input_lowering(
   """Returns True when polymorphic static port `(node, idx)` needs lowering."""
   return (
       (idx == 0 and node.is_primitive('merge', 'when', 'whennot', 'post'))
+      or (idx == 0 and node.is_abstract_buffer())
       or (idx in (1, 2) and node.is_primitive('buffer'))
       or (timing is Timing.SYNC and not src.is_one_periodic)
   )
@@ -1371,12 +1381,49 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
         )
         if lift_ip or lift_op:
           subclock_buffers[n.id] = (lift_ip, lift_op)
+  arm_cond_ids: set[int] = set()
+  for n in graph.nodes:
+    for arm in n.arms:
+      if isinstance(arm.cond, Stream):
+        arm_cond_ids.add(graph.resolve_stream(arm.cond).id)
+  output_ids = {graph.resolve_stream(s).id for s in graph.output_streams()}
+  monomorphic_statics: dict[int, Clock] = {}
+  for s in graph.streams:
+    if (
+        s.static
+        and graph.resolve_stream(s) is s
+        and graph.producer(s) is None
+        and not graph.is_polymorphic_static(s)
+        and (
+            graph.consumers(s)
+            or s.id in arm_cond_ids
+            or s.id in output_ids
+            or bool(graph.stream_names(s))
+        )
+    ):
+      s_clk = _sclk(s)
+      if s_clk != BASE_CLOCK:
+        monomorphic_statics[s.id] = s_clk
+  subclock_shift_regs: set[int] = set()
+  if timing is Timing.ASYNC:
+    for n in graph.nodes:
+      if (
+          n.is_positive_shift_reg()
+          and not n.arms
+          and len(n.inputs) == 1
+          and not graph.is_polymorphic_static(n.inputs[0])
+      ):
+        i_clk = _sclk(n.inputs[0])
+        if i_clk != BASE_CLOCK:
+          subclock_shift_regs.add(n.id)
   if not (
       needs_reset_lowering
       or node_static_inputs
       or node_static_resets
+      or monomorphic_statics
       or subclock_currents
       or subclock_buffers
+      or subclock_shift_regs
   ):
     graph.mark_resets_lowered(timing)
     return graph
@@ -1408,13 +1455,12 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
     d_off = getattr(step, 'delay_offset', 0)
     if d_off > 0:
       ws = step.to_when_selector()
-      shifted_sel = getattr(step, 'shifted_selector', None)
-      if shifted_sel is not None:
-        return shifted_sel, ws
       curr_steps = BASE_CLOCK.relative_steps(curr_clk) or ()
       lead_delays: list[tuple[int, tuple[int, ...]]] = []
       rem_d = d_off
-      for st in curr_steps:
+      tail_idx = 0
+      rem_first_step: PeriodicStep | None = None
+      for idx, st in enumerate(curr_steps):
         if rem_d <= 0 or not isinstance(st, PeriodicStep):
           break
         k_st = st.word.pure_left_shift
@@ -1423,9 +1469,38 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
         take = min(rem_d, k_st)
         lead_delays.append((take, st.reset_scope))
         rem_d -= take
+        tail_idx = idx + 1
+        if take < k_st:
+          rem_first_step = PeriodicStep(
+              delay(k_st - take), reset_scope=st.reset_scope
+          )
+          break
       if rem_d > 0:
         lead_delays.append((rem_d, ()))
+      shifted_sel = getattr(step, 'shifted_selector', None)
+      if (
+          shifted_sel is not None
+          and lowered.has_stream(shifted_sel)
+          and len(lead_delays) == 1
+      ):
+        sh_prod = lowered.producer(shifted_sel)
+        if (
+            sh_prod is not None
+            and node_reset_scope(lowered, sh_prod) == lead_delays[0][1]
+        ):
+          return shifted_sel, ws
       curr_s = step.selector
+      if curr_s.id in monomorphic_statics:
+        curr_s = get_static(curr_s, monomorphic_statics[curr_s.id])
+      elif lowered.is_polymorphic_static(curr_s):
+        after_lead = (
+            (rem_first_step,) if rem_first_step is not None else ()
+        ) + tuple(curr_steps[tail_idx:])
+        unshifted_steps = try_shift_concrete_steps(after_lead, -d_off)
+        if unshifted_steps:
+          if all(not rst for _, rst in lead_delays):
+            return curr_s, ws
+          curr_s = get_static(curr_s, Clock(steps=unshifted_steps))
       sel_prod = lowered.producer(curr_s)
       if sel_prod is not None and sel_prod.id in synth_clk:
         curr_s_clk = synth_clk[sel_prod.id]
@@ -1442,7 +1517,30 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
           )
           prev_len = len(lowered.nodes)
           with CapturedEnv(resets=sr_resets).restore():
-            cached_sr = shift_reg(curr_s, stages=stage_k)
+            if (
+                timing is Timing.ASYNC
+                and curr_s_clk != BASE_CLOCK
+                and not curr_s_clk.is_polymorphic
+            ):
+              lifted_sel, pres_sel = lift_subclock_stream(
+                  curr_s, BASE_CLOCK, curr_s_clk
+              )
+              cached_sr = Stream()
+              sr_step = get_primitive_step_func(Timing.ASYNC, 'shift_reg')
+              sr_nd = lowered.add_node(
+                  op='shift_reg',
+                  name='shift_reg',
+                  output=cached_sr,
+                  step_func=sr_step,
+                  kwargs={'stages': stage_k},
+                  is_stateful=True,
+                  is_lowered_synth=True,
+              )
+              lowered.rewire_node(
+                  sr_nd, inputs=(lifted_sel, pres_sel), resets=sr_resets
+              )
+            else:
+              cached_sr = shift_reg(curr_s, stages=stage_k)
           tag_synth(prev_len, BASE_CLOCK)
           sr_prod = lowered.producer(cached_sr)
           if sr_prod is not None:
@@ -1484,7 +1582,16 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
           src = Stream(step.word.to_static_sequence())
           lowered.add_stream(src)
           aligned_rsts = tuple(
-              align(stream_by_id[rid], curr_clk, latch=True)
+              align(
+                  stream_by_id[rid],
+                  curr_clk,
+                  latch=True,
+                  src_clk=clocks.resolve_reset_stream_clock(
+                      stream_by_id[rid],
+                      owner_stream=sel,
+                      enclosing_clock=curr_clk,
+                  ),
+              )
               for rid in rst_scope
               if rid in stream_by_id
           )
@@ -1778,6 +1885,9 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
         return act_out
       curr = get_static(src, start_clk) if start_clk != BASE_CLOCK else src
       curr_clk = start_clk
+    elif src.id in monomorphic_statics:
+      curr_clk = monomorphic_statics[src.id]
+      curr = get_static(src, curr_clk)
     else:
       curr = src
       if src_clk is not None:
@@ -1824,17 +1934,38 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
   try:
     with CapturedEnv().restore():
       orig_cloned = list(lowered.nodes)
+      for s_id, m_clk in monomorphic_statics.items():
+        if s_id in arm_cond_ids:
+          get_static(stream_by_id[s_id], m_clk)
+
+      def _lower_node_input(
+          orig_nd: Node, idx: int, src: Stream, in_ports: frozenset[int] | None
+      ) -> Stream:
+        if src.id in monomorphic_statics:
+          return get_static(src, monomorphic_statics[src.id])
+        if in_ports and idx in in_ports:
+          return get_static(src, _iclk(orig_nd, idx))
+        return src
+
       for orig_node, cloned_node in zip(graph.nodes, orig_cloned):
         in_ports = node_static_inputs.get(orig_node.id)
-        if in_ports:
+        if in_ports or any(
+            src.id in monomorphic_statics for src in cloned_node.inputs
+        ):
           new_inputs = tuple(
-              get_static(src, _iclk(orig_node, idx)) if idx in in_ports else src
+              _lower_node_input(orig_node, idx, src, in_ports)
               for idx, src in enumerate(cloned_node.inputs)
           )
+          inputs_changed = True
         else:
           new_inputs = cloned_node.inputs
-
-        inputs_changed = bool(in_ports)
+          inputs_changed = False
+        if orig_node.id in subclock_shift_regs:
+          src_i = new_inputs[0]
+          i_clk = _sclk(orig_node.inputs[0])
+          lifted_i, present = lift_subclock_stream(src_i, BASE_CLOCK, i_clk)
+          new_inputs = (lifted_i, present)
+          inputs_changed = True
         if orig_node.id in subclock_currents:
           node_clk = _nclk(orig_node)
           src_i = new_inputs[1]
@@ -1881,7 +2012,7 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
             r_clk = _rclk(orig_node, r_idx)
             if _needs_subclock_step(r_clk, node_clk):
               aligned = align(r_stream, node_clk, latch=True, src_clk=r_clk)
-            elif r_idx in rst_ports:
+            elif r_idx in rst_ports or r_stream.id in monomorphic_statics:
               aligned = get_static(r_stream, node_clk)
             else:
               aligned = r_stream
@@ -1924,6 +2055,12 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
           mapped = static_map.get((sel_id, prefix_clk))
           if mapped is not None:
             scope.cond = mapped
+      if monomorphic_statics:
+        mono_repl = {
+            s_id: get_static(stream_by_id[s_id], m_clk)
+            for s_id, m_clk in monomorphic_statics.items()
+        }
+        lowered.alias_streams(mono_repl, source_graph=graph)
       builder.resolve_pending_nodes(start_idx, resolve_stream)
       for nd in lowered.nodes[start_idx:]:
         nd.is_lowered_synth = True

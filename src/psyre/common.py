@@ -1455,6 +1455,17 @@ def get_step_func(wrapper: Any) -> Callable[..., Any] | None:
   return getattr(wrapper, '_psyre_step_func', None)
 
 
+def get_primitive_step_func(
+    timing: Timing, op: str, domain: Domain = Domain.KAHN
+) -> Callable[..., Any]:
+  """Returns the Stage-2 step function for builtin primitive `op`."""
+  wrapper = _registered_primitive(timing, domain, op)
+  if wrapper is None:
+    raise KeyError(f'Unknown primitive {op!r} for ({timing}, {domain}).')
+  step = get_step_func(wrapper)
+  return wrapper if step is None else step
+
+
 def mark_builtin_scalar_op(wrapper: Any) -> None:
   """Marks a `@psyre_comb` wrapper's `step_func` as scalar-returning."""
   step_func = get_step_func(wrapper)

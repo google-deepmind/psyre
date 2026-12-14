@@ -133,6 +133,33 @@ def _collect_root_streams(
   return graph.collect_root_streams(extra_roots)
 
 
+def _iter_constraint_streams(con: Any) -> Iterator[Stream]:
+  """Yields every `Stream` referenced by a `ClockConstraint`."""
+  for expr in clock_expr.iter_constraint_exprs(con):
+    yield from clock_expr.iter_clock_expr_streams(expr)
+  for rst in getattr(con, 'resets', ()):
+    yield rst
+
+
+def _collect_clock_metadata_ids(graph: Graph) -> frozenset[int]:
+  """Returns resolved stream IDs referenced by clock annotations/constraints."""
+  ids: set[int] = set()
+  for ann in graph.clock_annotations:
+    ids.add(graph.resolve_stream(ann.stream).id)
+    for ref in clock_expr.iter_clock_expr_streams(ann.expr):
+      ids.add(graph.resolve_stream(ref).id)
+    for rst in ann.resets:
+      ids.add(graph.resolve_stream(rst).id)
+  for con in graph.clock_constraints:
+    for ref in _iter_constraint_streams(con):
+      ids.add(graph.resolve_stream(ref).id)
+  for node in graph.nodes:
+    if node.is_abstract_buffer() and 'to' in node.kwargs:
+      for ref in clock_expr.iter_clock_expr_streams(node.kwargs['to']):
+        ids.add(graph.resolve_stream(ref).id)
+  return frozenset(ids)
+
+
 def find_live_nodes(
     graph: Graph,
     *,
@@ -181,6 +208,12 @@ def find_live_nodes(
 
   for root in root_streams:
     enqueue(root)
+  for ann in graph.clock_annotations:
+    if ann.check_only:
+      enqueue(ann.stream)
+  for con in graph.clock_constraints:
+    for ref in _iter_constraint_streams(con):
+      enqueue(ref)
 
   while queue:
     stream = queue.popleft()
@@ -245,27 +278,50 @@ def eliminate_dead_code(
 
 
 def _clock_compatible(
-    clocks: clock.ClockAnalysis, node: Node, replacement: Stream
+    clocks: clock.ClockAnalysis,
+    node: Node,
+    replacement: Stream,
+    clock_meta_ids: frozenset[int] = frozenset(),
 ) -> bool:
   """Returns True when `replacement` preserves `node.output`'s clock.
 
   Unpinned static streams are clock-polymorphic (`∀ 'a. 'a`) and have no
   `Absent` ticks or finite-horizon `ASYNC` token-count cap of their own, so they
-  may replace a `Node` only when `node.output` executes on `BASE_CLOCK` (`.`).
-  Dynamic streams and base-clock-pinned anchors must match `node.output`'s exact
-  inferred clock.
+  may replace a `Node` only when `node.output` executes on `BASE_CLOCK` (`.`)
+  and is neither referenced by clock metadata nor feeding an abstract `buffer`
+  or concrete `buffer` with a polymorphic input predicate. Dynamic streams and
+  base-clock-pinned anchors must match `node.output`'s exact inferred clock.
 
   Args:
     clocks: Inferred `ClockAnalysis` for the finalized `Graph`.
     node: Candidate `Node` whose output stream would be replaced.
     replacement: Replacement `Stream` candidate.
+    clock_meta_ids: Stream IDs referenced by clock annotations/constraints.
 
   Returns:
     `True` if `replacement` matches `node.output`'s clock.
   """
   out_clk = clocks.stream_clock(node.output)
   if clocks.graph.is_polymorphic_static(replacement):
-    return out_clk.is_base
+    if not out_clk.is_base:
+      return False
+    if node.output.id in clock_meta_ids:
+      return False
+    for cons in clocks.graph.consumers(node.output):
+      if (
+          cons.is_abstract_buffer()
+          and cons.inputs
+          and cons.inputs[0] is node.output
+      ):
+        return False
+      if (
+          cons.is_primitive('buffer')
+          and len(cons.inputs) >= 3
+          and cons.inputs[0] is node.output
+          and clocks.graph.is_polymorphic_static(cons.inputs[1])
+      ):
+        return False
+    return True
   return clocks.stream_clock(replacement) == out_clk
 
 
@@ -633,6 +689,7 @@ def _collapse_mux_arms(
     lookup: MergeSelector,
     unwrapped: Sequence[Stream | None],
     sel_domain: tuple[Any, ...] | None,
+    clock_meta_ids: frozenset[int] = frozenset(),
 ) -> Stream | None:
   """Returns collapsed replacement for an exhaustive mux's unwrapped arms."""
   def is_identity_arm(arm_idx: int, expected_val: Any) -> bool:
@@ -660,7 +717,7 @@ def _collapse_mux_arms(
     ) and all(
         is_identity_arm(idx, val) for (_, val), idx in lookup.arms.items()
     )
-  if identity_match and _clock_compatible(clocks, node, sel_s):
+  if identity_match and _clock_compatible(clocks, node, sel_s, clock_meta_ids):
     return sel_s
 
   first = unwrapped[0]
@@ -670,7 +727,7 @@ def _collapse_mux_arms(
           s is not None and stream_lib.same_stream_or_const(s, first)
           for s in unwrapped[1:]
       )
-      and _clock_compatible(clocks, node, first)
+      and _clock_compatible(clocks, node, first, clock_meta_ids)
   ):
     return first
   return None
@@ -723,14 +780,6 @@ def _is_total_control_op(graph: Graph, prod: Node) -> bool:
   return False
 
 
-def _has_explicit_name(graph: Graph, stream: Stream) -> bool:
-  """Returns True when `stream` carries an explicit user-assigned name."""
-  return any(
-      graph.is_explicit_stream_name(stream, nm)
-      for nm in graph.stream_names(stream)
-  )
-
-
 def _demote_merge_to_switch(
     graph: Graph,
     clocks: clock.ClockAnalysis,
@@ -741,6 +790,7 @@ def _demote_merge_to_switch(
     root_ids: frozenset[int],
     arm_cond_ids: frozenset[int],
     eof_ids: frozenset[int],
+    clock_meta_ids: frozenset[int],
 ) -> bool:
   """Demotes an exhaustive `merge` to `switch` by lifting total control arms."""
   # Key soundness invariants:
@@ -774,7 +824,7 @@ def _demote_merge_to_switch(
       return const_s
     unwrapped = _unwrap_matching_when(graph, clocks, node, stream, sel_s, pred)
     if unwrapped is not None:
-      if _has_explicit_name(graph, stream):
+      if graph.has_explicit_name(stream):
         return None
       used_when = True
       unwrapped_leaves.append(unwrapped)
@@ -787,7 +837,8 @@ def _demote_merge_to_switch(
         or prod in protected_nodes
         or stream.id in root_ids
         or stream.id in arm_cond_ids
-        or _has_explicit_name(graph, stream)
+        or stream.id in clock_meta_ids
+        or graph.has_explicit_name(stream)
         or prod.id in visiting
         or clocks.node_clock(prod) != arm_clk
         or clocks.stream_clock(stream) != arm_clk
@@ -851,6 +902,7 @@ def _factor_switch_guard(
     root_ids: frozenset[int],
     arm_cond_ids: frozenset[int],
     eof_ids: frozenset[int],
+    clock_meta_ids: frozenset[int],
 ) -> bool:
   """Factors a shared leading `ifthenelse` guard out of an exhaustive `switch`."""
   # Rewrites `switch(s, ite(c, t_0, e_0), ..., ite(c, t_k, e_k))` into
@@ -883,9 +935,10 @@ def _factor_switch_guard(
           and arm_h is not sel_s
           and arm_h.id not in root_ids
           and arm_h.id not in arm_cond_ids
+          and arm_h.id not in clock_meta_ids
           and prod.arms == node.arms
           and graph.consumers(arm_h) == (node,)
-          and not _has_explicit_name(graph, arm_h)
+          and not graph.has_explicit_name(arm_h)
           and all(existing is not prod for existing in entry[1])
       ):
         entry[1].append(prod)
@@ -917,10 +970,24 @@ def _factor_switch_guard(
         then_arms.append(arm_h)
         else_arms.append(arm_h)
     then_val = _collapse_mux_arms(
-        graph, clocks, node, sel_s, lookup, then_arms, sel_domain
+        graph,
+        clocks,
+        node,
+        sel_s,
+        lookup,
+        then_arms,
+        sel_domain,
+        clock_meta_ids,
     )
     else_val = _collapse_mux_arms(
-        graph, clocks, node, sel_s, lookup, else_arms, sel_domain
+        graph,
+        clocks,
+        node,
+        sel_s,
+        lookup,
+        else_arms,
+        sel_domain,
+        clock_meta_ids,
     )
     needed_switches = (then_val is None) + (else_val is None)
     if len(reusable) <= needed_switches:
@@ -1065,6 +1132,7 @@ def _simplify_static_stream(
     root_ids: frozenset[int],
     arm_cond_ids: frozenset[int],
     eof_ids: frozenset[int],
+    clock_meta_ids: frozenset[int],
 ) -> Stream | None:
   """Dematerializes a `static_stream` whose resets are all constant `False`."""
   # Replacing a subclocked `static_stream` with its underlying polymorphic
@@ -1082,15 +1150,39 @@ def _simplify_static_stream(
   if not isinstance(source, Stream) or not source.static:
     return None
   out_s = node.output
-  if out_s.id in root_ids or out_s.id in arm_cond_ids:
+  if (
+      out_s.id in root_ids
+      or out_s.id in arm_cond_ids
+      or out_s.id in clock_meta_ids
+  ):
     return None
   if eof_ids and any(r.id in eof_ids for r in node.resets):
     return None
   if not all(_is_const_false_reset_stream(graph, r) for r in node.resets):
     return None
   node_clk = clocks.node_clock(node)
+  for cons in graph.consumers(out_s):
+    if cons.is_abstract_buffer() and cons.inputs and cons.inputs[0] is out_s:
+      return None
+    if (
+        cons.is_primitive('buffer')
+        and len(cons.inputs) >= 3
+        and cons.inputs[0] is out_s
+        and (
+            clocks.node_clock(cons) != node_clk
+            or graph.is_polymorphic_static(cons.inputs[1])
+        )
+    ):
+      return None
   if not node_clk.is_base:
     for cons in graph.consumers(out_s):
+      if (
+          cons.is_positive_shift_reg()
+          and cons.inputs
+          and cons.inputs[0] is out_s
+          and clocks.node_clock(cons) != node_clk
+      ):
+        return None
       if (
           cons.is_primitive('current')
           and len(cons.inputs) >= 2
@@ -1136,6 +1228,7 @@ def _simplify_mux(
     protected_nodes: frozenset[Node],
     root_ids: frozenset[int],
     arm_cond_ids: frozenset[int],
+    clock_meta_ids: frozenset[int],
 ) -> tuple[Stream | None, bool, bool]:
   """Folds/normalizes muxes, demotes pure-control `merge`, and factors guards.
 
@@ -1154,6 +1247,7 @@ def _simplify_mux(
     protected_nodes: Explicit `extra_roots` nodes that must not be mutated.
     root_ids: Root stream IDs that must remain live.
     arm_cond_ids: Stream IDs referenced by any `ArmScope.cond`.
+    clock_meta_ids: Stream IDs referenced by clock annotations/constraints.
 
   Returns:
     `(replacement, rewired, restart_pass)` where `restart_pass` is `True` when
@@ -1189,7 +1283,7 @@ def _simplify_mux(
       sel_idx = None
     if sel_idx is not None:
       cand = arm_streams[sel_idx]
-      if _clock_compatible(clocks, node, cand):
+      if _clock_compatible(clocks, node, cand, clock_meta_ids):
         return cand, False, False
 
   sel_domain: tuple[Any, ...] | None = None
@@ -1208,7 +1302,14 @@ def _simplify_mux(
   if is_exhaustive:
     unwrapped = [unwrap_arm(i) for i in range(len(arm_streams))]
     collapsed = _collapse_mux_arms(
-        graph, clocks, node, sel_s, lookup, unwrapped, sel_domain
+        graph,
+        clocks,
+        node,
+        sel_s,
+        lookup,
+        unwrapped,
+        sel_domain,
+        clock_meta_ids,
     )
     if collapsed is not None:
       return collapsed, False, False
@@ -1245,7 +1346,14 @@ def _simplify_mux(
           resets=node.resets,
       )
       replacement, _, restart = _simplify_mux(
-          graph, clocks, node, eof_ids, protected_nodes, root_ids, arm_cond_ids
+          graph,
+          clocks,
+          node,
+          eof_ids,
+          protected_nodes,
+          root_ids,
+          arm_cond_ids,
+          clock_meta_ids,
       )
       return replacement, True, restart
 
@@ -1261,6 +1369,7 @@ def _simplify_mux(
         root_ids,
         arm_cond_ids,
         eof_ids,
+        clock_meta_ids,
     ):
       return None, True, True
 
@@ -1277,6 +1386,7 @@ def _simplify_mux(
         root_ids,
         arm_cond_ids,
         eof_ids,
+        clock_meta_ids,
     ):
       return None, True, True
 
@@ -1609,9 +1719,12 @@ def _simplify_once(
     for scope in n.arms:
       arm_cond_set.add(graph.resolve_stream(scope.cond).id)
   arm_cond_ids = frozenset(arm_cond_set)
+  clock_meta_ids = _collect_clock_metadata_ids(graph)
   # Graphs reaching this pass are causal in the Kahn domain (see
   # `optimize_graph`), so this order is topological in either domain.
-  order = analysis.causal_node_order(graph, domain=common.Domain.KAHN)
+  order = analysis.causal_node_order(
+      graph, domain=common.Domain.KAHN, clocks=clocks
+  )
   for node in order:
     if node in protected_nodes:
       bucket_key = _cse_bucket(node, cross_scope_cse=cross_scope_cse)
@@ -1623,7 +1736,13 @@ def _simplify_once(
     skip_clock_compat = False
     if node.is_stateful:
       replacement = _simplify_static_stream(
-          graph, clocks, node, root_ids, arm_cond_ids, eof_ids
+          graph,
+          clocks,
+          node,
+          root_ids,
+          arm_cond_ids,
+          eof_ids,
+          clock_meta_ids,
       )
       if replacement is not None:
         skip_clock_compat = True
@@ -1648,6 +1767,7 @@ def _simplify_once(
             protected_nodes,
             root_ids,
             arm_cond_ids,
+            clock_meta_ids,
         )
         if rewired:
           changed = True
@@ -1659,7 +1779,10 @@ def _simplify_once(
     if (
         replacement is not None
         and replacement is not node.output
-        and (skip_clock_compat or _clock_compatible(clocks, node, replacement))
+        and (
+            skip_clock_compat
+            or _clock_compatible(clocks, node, replacement, clock_meta_ids)
+        )
         and _preserves_eof(node, replacement, eof_ids)
     ):
       graph.replace_stream(node.output, replacement)
@@ -1676,7 +1799,7 @@ def _simplify_once(
               for cand in bucket
               if _same_pure_node(graph, cand, node)
               and clocks.node_clock(cand) == node_clk
-              and _clock_compatible(clocks, node, cand.output)
+              and _clock_compatible(clocks, node, cand.output, clock_meta_ids)
           ),
           None,
       )
@@ -1746,16 +1869,33 @@ def optimize_graph(
   # Cycles are classified as in the Kahn domain whatever the domain of `graph`:
   # under `Domain.SCOTT`, a graph with a cycle through `post` is also returned
   # here, before any simplification.
-  if (
+  cached_clocks: clock.ClockAnalysis | None = None
+  if any(n.is_abstract_buffer() for n in graph.nodes):
+    try:
+      cached_clocks = clock.check_clocks(graph)
+    except clock.ClockError:
+      return graph
+    if (
+        analysis.find_instantaneous_cycle(
+            graph, domain=common.Domain.KAHN, clocks=cached_clocks
+        )
+        is not None
+    ):
+      return graph
+  elif (
       analysis.find_instantaneous_cycle(graph, domain=common.Domain.KAHN)
       is not None
   ):
     return graph
   while True:
-    try:
-      clocks = clock.check_clocks(graph)
-    except clock.ClockError:
-      return graph
+    if cached_clocks is not None:
+      clocks = cached_clocks
+      cached_clocks = None
+    else:
+      try:
+        clocks = clock.check_clocks(graph)
+      except clock.ClockError:
+        return graph
     root_ids = frozenset(
         s.id for s in graph.collect_root_streams(extra_list)
     )

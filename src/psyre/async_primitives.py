@@ -19,10 +19,12 @@ well-clocked lowered graphs (`psyre.clock` + `builder.lower_resets`), outputs
 agree with `psyre.sync_primitives` after eliding `Absent`/`Bottom` sentinels.
 """
 
+import collections
 import sys
 
 # pylint: disable=g-importing-member,g-multiple-import
 from psyre.common import (
+    Absent,
     RingBuffer,
     Timing,
     prepare_buffer,
@@ -147,21 +149,40 @@ async def buffer(
 
 
 @psyre_loop(prepare=prepare_shift_reg)
-async def shift_reg(o_stream, i_stream, *, stages: int = 1):
-  """`stages`-slot shift register under `Timing.ASYNC`.
+async def shift_reg(
+    o_stream, i_stream, present_stream=None, *, stages: int = 1
+):
+  """`stages`-slot shift register under `Timing.ASYNC` (flushes on reset).
 
-  `stages == 0` acts as an identity wire. Positive `stages >= 1` introduces
-  leading `Absent` slots and is rejected under `Timing.ASYNC` until
-  shifted-clock inference and ASYNC presence lowering are available.
+  Static clock checking (`psyre.clock`) enforces `delay(stages) >> clk(i)` on
+  the output and requires activation/reset scopes on subclocked consumers, so
+  eliding leading `Absent` slots preserves exact finite-horizon parity with
+  `Timing.SYNC`. When `present_stream` is provided (inserted by
+  `lower_resets()` for a base-clock `shift_reg` consuming a strictly subclocked
+  input under `Timing.ASYNC`), pulls `(val, present)` each base tick and shifts
+  `val` when `present` is truthy or `Absent` otherwise.
   """
-  if stages > 0:
-    raise NotImplementedError(
-        'shift_reg(stages >= 1) under Timing.ASYNC requires shifted-clock '
-        'inference and presence lowering.'
-    )
+  if stages == 0:
+    while True:
+      yield
+      o_stream.push(await pull(i_stream))
+  buf = collections.deque((Absent,) * stages)
+  if present_stream is None:
+    while True:
+      if (yield):
+        buf = collections.deque((Absent,) * stages)
+      out = buf.popleft()
+      if out is not Absent:
+        o_stream.push(out)
+      buf.append(await pull(i_stream))
   while True:
-    yield
-    o_stream.push(await pull(i_stream))
+    if (yield):
+      buf = collections.deque((Absent,) * stages)
+    out = buf.popleft()
+    if out is not Absent:
+      o_stream.push(out)
+    val, pres = await pull_all(i_stream, present_stream)
+    buf.append(val if pres else Absent)
 
 
 register_primitives(Timing.ASYNC, sys.modules[__name__])
