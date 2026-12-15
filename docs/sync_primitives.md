@@ -6,7 +6,7 @@ lookahead stream combinators.
 
 ## Overview & Role
 
-`psyre.sync_primitives` implements all 21 core reactive primitives under
+`psyre.sync_primitives` implements all 22 core reactive primitives under
 `Timing.SYNC` and registers itself into `psyre.common.primitives_registry` at
 import time via `register_primitives(Timing.SYNC, sys.modules[__name__])`. User
 code normally invokes primitives through top-level `psyre` (which dispatches
@@ -64,28 +64,30 @@ branches.
   `i_val is not Absent` (preserving the held value on slower subclock ticks).
   When `b_val` is falsy, pushes `memory` and skips `i_stream`.
 
-### Strict Bounded FIFO (`buffer`)
+### Strict Bounded FIFO (`buffer`) & Shift Register (`shift_reg`)
 
-- Stage-1 signature: `buffer(i_stream, i_p_stream, o_p_stream, size=1, *,
-  name='')` returning `o_stream` (Stage-2 `@psyre_loop` kernel receives
-  `(o_stream, i_stream, i_p_stream, o_p_stream, *, size=1)` with `o_stream`
-  first, matching all other `@psyre_loop` kernels).
+- Concrete Stage-1 signature: `buffer(i_stream, i_p_stream, o_p_stream, size=1,
+  *, ordering='legacy', name='')` returning `o_stream` (Stage-2 `@psyre_loop`
+  kernel receives `(o_stream, i_stream, i_p_stream, o_p_stream, *, size=1,
+  ordering='legacy')`). Abstract 1-arg clock-adapting calls
+  `buffer(i_stream, *, to=..., delay=..., max_size=None, ordering='auto',
+  name='')` are sized during [`check_clocks`](periodic_clock.md) and executed
+  directly by [`Scheduler`](scheduler.md) or lowered via `lower_buffers()`.
 - Backed by [`RingBuffer(size)`](common.md#strict-lossless-ringbuffer) (reset to
-  a fresh `RingBuffer(size)` on truthy `start`).
-- Always **writes (`enqueue`) before reading (`dequeue`)** on each active tick
-  of the buffer's execution clock (the longest common prefix of
-  `clk(i_p_stream)` and `clk(o_p_stream)`):
-  - When `i_p_stream` is present and truthy, pulls from `i_stream` and writes
-    (`buf.enqueue(...)`) into the ring buffer; when `Absent` or falsy, calls
-    `i_stream.skip_absent()` (matching `i_stream`'s clock
-    `clk(i_p_stream) on i_p_stream`).
-  - When `o_p_stream` is present and truthy, reads (`buf.dequeue()`) from the
-    ring buffer and pushes onto `o_stream`; when `Absent` or falsy, pushes
-    `Absent` (matching `o_stream`'s clock `clk(o_p_stream) on o_p_stream`).
-- Because write precedes read, simultaneous truthy `i_p_stream` and `o_p_stream`
-  on an empty (or non-full) buffer passes through **instantaneously** on the
-  same tick. Raises `BufferError` on overflow (including simultaneous write+read
-  on a full buffer) or underflow (including when buffering `None` payloads).
+  a fresh `RingBuffer(size)` on truthy `start`) with three `ordering` modes:
+  - `'legacy'` (default): writes (`enqueue`) before reading (`dequeue`),
+    allowing instantaneous pass-through when non-full.
+  - `'moore'`: reads (`dequeue`) before writing (`enqueue`), breaking
+    synchronous feedback cycles and fitting simultaneous write+read on a full
+    capacity-`L` buffer without overflow.
+  - `'mealy'`: bypasses directly from `i_stream` to `o_stream` on simultaneous
+    write+read when empty, and reads before writing when non-empty.
+- Raises `BufferError` on overflow or underflow (including when buffering `None`
+  payloads).
+- **`shift_reg(i_stream, stages=1, *, name='')`**: Cycle-breaking
+  (`stages >= 1`) `stages`-slot shift register initialized to `Absent`, shifting
+  raw `(value | Absent)` slots each active tick and flushing back to `Absent` on
+  reset. `stages=0` acts as a zero-delay pass-through.
 
 ### Lookahead (`post`) & One-Time Priming
 
@@ -160,8 +162,11 @@ each tick on its own.
   - `switch(s, *arms, default=UNSET, name='')` *(Stage-2 kernel: `(o_stream,
     s_stream, *arm_streams, lookup)`)*
 - **Stateful loops (`@psyre_loop`, Stage-1 user signatures first)**:
-  - `buffer(i_stream, i_p_stream, o_p_stream, size=1, *, name='')` *(Stage-2
-    kernel: `(o_stream, i_stream, i_p_stream, o_p_stream, *, size=1)`)*
+  - `buffer(i_stream, i_p_stream, o_p_stream, size=1, *, ordering='legacy',
+    name='')` *(Stage-2 kernel: `(o_stream, i_stream, i_p_stream, o_p_stream, *,
+    size=1, ordering='legacy')`)*
+  - `shift_reg(i_stream, stages=1, *, name='')` *(Stage-2 kernel: `(o_stream,
+    i_stream, *, stages=1)`)*
   - `fby(init, x, n=1, *, name='')` and `pre(x, n=1, *, name='')` *(Stage-2
     kernels: `(o_stream, i_stream, j_stream, *, n=1)` and `(o_stream, i_stream,
     *, n=1)`)*

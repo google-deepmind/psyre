@@ -412,11 +412,39 @@ def _format_scope_sig_tooltip(sig: clock.NodeSignature) -> str:
   return f'({in_str}){extra} -> ({out_str})'
 
 
+_ActKey = tuple[clock.ClockStepLike | str, ...]
+
+
+def _act_key_for_clock(clk: clock.Clock) -> _ActKey:
+  """Extracts the ordered cluster step key for an extended `Clock`."""
+  if clk.is_never:
+    return (clock.PeriodicStep(clock.ALWAYS_FALSE),)
+  if not clk.is_polymorphic:
+    return clock.BASE_CLOCK.relative_steps(clk) or ()
+  lp = clk.leading_periodic
+  prefix = (clock.PeriodicStep(lp),) if lp is not None else ()
+  assert clk.var is not None
+  return (*prefix, *clk.left_steps, clk.var, *clk.steps)
+
+
 def _format_act_clock(
-    act_key: tuple[clock.ClockStep, ...],
+    act_key: _ActKey,
     graph: graph_lib.Graph | None = None,
 ) -> str:
-  return clock.format_clock_expr(clock.Clock(steps=act_key), graph=graph)
+  """Formats an activity-cluster `_ActKey` in unified Psyre clock syntax."""
+  if not act_key:
+    return 'base'
+  parts: list[str] = []
+  for tok in act_key:
+    if isinstance(tok, str):
+      parts.append(tok)
+    else:
+      step_str = clock.format_clock_step_expr(tok, graph=graph)
+      if step_str == 'f*':
+        return 'f*'
+      if step_str != 'base':
+        parts.append(step_str)
+  return ' >> '.join(parts) if parts else 'base'
 
 
 def _format_static_stream(stream: stream_lib.Stream) -> str:
@@ -537,7 +565,7 @@ def _collapse_tuple_projections(
     consumers = target_graph.consumers(prod.output)
     if not consumers:
       continue
-    prod_act = clocks.node_clock(prod).steps
+    prod_clk = clocks.node_clock(prod)
     candidate: list[tuple[int, int]] = []
     all_collapsible = True
     for cons in consumers:
@@ -546,7 +574,7 @@ def _collapse_tuple_projections(
           proj is None
           or proj[0].id != prod.output.id
           or cons.prefixes != prod.prefixes
-          or clocks.node_clock(cons).steps != prod_act
+          or clocks.node_clock(cons) != prod_clk
       ):
         all_collapsible = False
         break
@@ -706,7 +734,7 @@ def _analyze_setitem_nodes(
         not info.key_ports
         and (info.val_stream is not None or not info.val_ports)
         and not node.prefixes
-        and not clocks.node_clock(node).steps
+        and clocks.node_clock(node).is_base
         and not node.resets
         and not _is_custom_local_name(_node_local_name(node), node.op)
         and node.id not in cycle_ids
@@ -892,7 +920,7 @@ def _node_palette(node: graph_lib.Node, in_cycle: bool) -> tuple[str, str, str]:
     return gui.STYLE_SELECTOR
   if node.is_primitive(*_MUX_OPS, 'current'):
     return gui.STYLE_MUX
-  if node.is_primitive(*_FBY_LIKE_OPS):
+  if node.is_primitive(*_FBY_LIKE_OPS, 'shift_reg'):
     return gui.STYLE_FBY
   if node.is_primitive('post'):
     return gui.STYLE_POST
@@ -913,6 +941,7 @@ def _node_tooltip(
     sig_str: str = '',
     proj_indices: tuple[int, ...] = (),
     setitem_info: _SetitemInfo | None = None,
+    buf_plan: clock.BufferPlan | None = None,
 ) -> str:
   """Builds a multi-field summary string for tooltips and node inspection."""
   parts: list[str] = []
@@ -935,6 +964,10 @@ def _node_tooltip(
     parts.append(f'match={sel_lbl}')
   if (n_val := _counted_delay(node)) is not None:
     parts.append(f'n={n_val}')
+  if node.is_primitive('shift_reg'):
+    parts.append(f"stages={node.kwargs.get('stages', 1)}")
+  if buf_plan is not None:
+    parts.append(buf_plan.format_detail())
   if node.is_static_stream():
     src = node.kwargs.get('source')
     if isinstance(src, stream_lib.Stream):
@@ -952,6 +985,19 @@ def _is_selector_input_port(node: graph_lib.Node, port_idx: int) -> bool:
   )
 
 
+def _format_fifo_label(
+    disp_name: str, buf_plan: clock.BufferPlan | None
+) -> str:
+  """Formats the schematic label rendered above a `buffer` FIFO glyph."""
+  if buf_plan is None:
+    return disp_name
+  if buf_plan.kind == 'wire':
+    return f'{disp_name} (wire)'
+  if buf_plan.kind == 'shift_reg':
+    return f'{disp_name} (sr:{buf_plan.stages})'
+  return f'{disp_name} ({buf_plan.size}, {buf_plan.ordering})'
+
+
 def _make_op_node_attrs(
     node: graph_lib.Node,
     *,
@@ -966,6 +1012,7 @@ def _make_op_node_attrs(
     left_port_labels: tuple[str, ...] = (),
     proj_indices: tuple[int, ...] = (),
     setitem_info: _SetitemInfo | None = None,
+    buf_plan: clock.BufferPlan | None = None,
 ) -> tuple[dict[str, Any], gui.NodeShapeSpec, str]:
   """Computes DOT attrs, `NodeShapeSpec`, and tooltip for a primitive Node."""
   dom_id = f'psyre_n_{node.id}'
@@ -980,6 +1027,7 @@ def _make_op_node_attrs(
       sig_str=sig_str,
       proj_indices=proj_indices,
       setitem_info=setitem_info,
+      buf_plan=buf_plan,
   )
   use_table_ports = (
       rankdir == 'LR'
@@ -1004,7 +1052,12 @@ def _make_op_node_attrs(
       'penwidth': '1.6',
   }
   kind: gui.NodeKind = 'other'
-  display_label = disp_name if n_val is None else f'{disp_name} (n={n_val})'
+  if node.is_primitive('shift_reg'):
+    display_label = f"{disp_name} ({node.kwargs.get('stages', 1)})"
+  elif n_val is not None:
+    display_label = f'{disp_name} (n={n_val})'
+  else:
+    display_label = disp_name
   left_col_pt = _left_port_col_pt(left_port_labels)
   has_pin_labels = left_col_pt > 0.0
   left_col_in = left_col_pt / 72.0
@@ -1016,7 +1069,7 @@ def _make_op_node_attrs(
   )
   set_wh = False
 
-  if node.is_primitive(*_FBY_LIKE_OPS, 'post'):
+  if node.is_primitive(*_FBY_LIKE_OPS, 'post', 'shift_reg'):
     kind = 'post' if node.op == 'post' else 'fby'
     n_lines, max_len = _label_line_metrics(display_label)
     text_w_in = 0.095 * max_len + (0.22 if has_pin_labels else 0.34)
@@ -1158,10 +1211,16 @@ def _make_op_node_attrs(
       attrs['width'] = f'{min_w_in:.2f}'
       attrs['height'] = f'{min_h_in:.2f}'
     attrs['label'] = _quote_dot(display_label)
+  if kind == 'fifo':
+    spec_label = _format_fifo_label(disp_name, buf_plan)
+  elif kind == 'counter':
+    spec_label = disp_name
+  else:
+    spec_label = ''
   spec = gui.NodeShapeSpec(
       kind=kind,
       border_color=border,
-      label=disp_name if kind in ('fifo', 'counter') else '',
+      label=spec_label,
       text_color=(
           text_color if (kind in ('fifo', 'counter') or has_pin_labels) else ''
       ),
@@ -1343,7 +1402,7 @@ class _GraphVizContext:
     self.clocks = clock.check_clocks(target_graph)
     raw_nodes = target_graph.nodes
     proj_map = _collapse_tuple_projections(target_graph, self.clocks)
-    cycle = analysis.find_instantaneous_cycle(target_graph)
+    cycle = analysis.find_instantaneous_cycle(target_graph, clocks=self.clocks)
     self.cycle_ids: set[int] = set()
     self.cycle_edges: set[tuple[int, int]] = set()
     if cycle is not None:
@@ -1420,7 +1479,7 @@ class _GraphVizContext:
     self.local_name_by_nid: dict[int, str] = {}
     self.disp_name_by_nid: dict[int, str] = {}
     self.full_name_by_nid: dict[int, str] = {}
-    self.act_by_nid: dict[int, tuple[clock.ClockStep, ...]] = {}
+    self.act_by_nid: dict[int, _ActKey] = {}
     self.nid_to_bit: dict[int, int] = {}
     unnamed_consts: set[int] = set()
     static_seq_disp_nids: set[int] = set()
@@ -1452,7 +1511,9 @@ class _GraphVizContext:
       if _node_displays_static_seq(node, local):
         static_seq_disp_nids.add(node.id)
       self.full_name_by_nid[node.id] = f'{dec_pfx}/{disp}' if dec_pfx else disp
-      self.act_by_nid[node.id] = self.clocks.node_clock(node).steps
+      self.act_by_nid[node.id] = _act_key_for_clock(
+          self.clocks.node_clock(node)
+      )
       for port_idx, s in enumerate(node.inputs):
         if not _is_counter_elided_none(
             node, port_idx, s, self.producer_by_sid, self.stream_names
@@ -1484,7 +1545,7 @@ class _GraphVizContext:
         pfx: frozenset(n.id for n in members)
         for pfx, members in self.descendant_nodes.items()
     }
-    self.base_act: dict[str, tuple[clock.ClockStep, ...]] = {}
+    self.base_act: dict[str, _ActKey] = {}
     for pfx, members in self.descendant_nodes.items():
       clocked = [n for n in members if n.inputs or n.resets] or members
       common_key = self.act_by_nid[clocked[0].id]
@@ -1650,17 +1711,9 @@ class _GraphVizContext:
       inst_seeds: list[graph_lib.Node] = []
       for member in members:
         inst_ports = (
-            member.inputs[:1]
-            if member.is_primitive('fby')
-            else (
-                ()
-                if member.is_primitive('pre')
-                or (
-                    member.is_primitive('post')
-                    and self.domain is common.Domain.SCOTT
-                )
-                else member.inputs
-            )
+            ()
+            if self.is_cycle_breaking_buf(member)
+            else member.instantaneous_data_inputs(self.domain)
         )
         if any(inp is stream for inp in inst_ports):
           inst_seeds.append(member)
@@ -1675,16 +1728,27 @@ class _GraphVizContext:
           for cons in self.consumers_by_sid.get(curr.output.id, ()):
             if cons.id not in pfx_ids:
               exits.append(cons)
-            elif cons.id not in inst_seen and any(
-                self.producer_by_sid.get(inp.id) is curr
-                for inp in cons.instantaneous_input_streams(self.domain)
-            ):
-              inst_seen.add(cons.id)
-              stack.append(cons)
+            elif cons.id not in inst_seen:
+              cons_inst = (
+                  cons.resets
+                  if self.is_cycle_breaking_buf(cons)
+                  else cons.instantaneous_input_streams(self.domain)
+              )
+              if any(
+                  self.producer_by_sid.get(inp.id) is curr
+                  for inp in cons_inst
+              ):
+                inst_seen.add(cons.id)
+                stack.append(cons)
         res = not exits or not (self.downstream_mask(exits) & prod_bit)
     with self._lock:
       self._box_back_cache[cache_key] = res
     return res
+
+  def is_cycle_breaking_buf(self, node: graph_lib.Node) -> bool:
+    """Returns True when `node` is an abstract buffer breaking cycles."""
+    plan = self.clocks.buffer_plan(node)
+    return plan is not None and plan.is_cycle_breaking
 
   def boxes_mutually_reachable(self, src_pfx: str, dst_pfx: str) -> bool:
     """Returns True when collapsed boxes `src_pfx` and `dst_pfx` reach each other."""
@@ -1807,7 +1871,7 @@ class _DotBuilder:
     self.static_edge_to_node: dict[str, str] = {}
     self.static_seq_start_by_dom_id: dict[str, int] = {}
     self.reversed_edge_ids: set[str] = set()
-    self.containers: dict[tuple[str, tuple[clock.ClockStep, ...]], Any] = {}
+    self.containers: dict[tuple[str, _ActKey], Any] = {}
     self._next_act_idx = 0
     self.box_dot_by_prefix: dict[str, str] = {}
     self.box_container_by_prefix: dict[str, Any] = {}
@@ -2023,9 +2087,7 @@ class _DotBuilder:
         round_edge_corners=self.opts.splines == 'rounded',
     )
 
-  def _get_container(
-      self, fsm_pfx: str, act_key: tuple[clock.ClockStep, ...]
-  ) -> Any:
+  def _get_container(self, fsm_pfx: str, act_key: _ActKey) -> Any:
     """Returns or creates the nested DOT cluster for `(fsm_pfx, act_key)`."""
     ctx = self.ctx
     group_act = self.opts.group_by_activity
@@ -2386,6 +2448,9 @@ class _DotBuilder:
             node.is_primitive('post')
             and self.graph.domain is common.Domain.SCOTT
         )
+        or node.is_positive_shift_reg()
+        or (node.is_concrete_moore_buffer() and port_idx == 0)
+        or (port_idx == 0 and ctx.is_cycle_breaking_buf(node))
     )
     prod = ctx.producer_by_sid.get(stream.id)
     is_inline_src = ctx.is_inline_static_source(stream, prod)
@@ -2739,6 +2804,7 @@ class _DotBuilder:
         elif node.is_stateful and not node.is_primitive('buffer') and vis_rst:
           port_labels = tuple([''] * len(non_sel) + ['rst'] * len(vis_rst))
       full_sig, body_sig = ctx.node_sig_strs(node)
+      buf_plan = ctx.clocks.buffer_plan(node)
       node_attrs, spec, tooltip = _make_op_node_attrs(
           node,
           rankdir=self.opts.rankdir,
@@ -2752,6 +2818,7 @@ class _DotBuilder:
           left_port_labels=port_labels,
           proj_indices=ctx.proj_indices_by_pid.get(node.id, ()),
           setitem_info=setitem_info,
+          buf_plan=buf_plan,
       )
       p_node = self._node(f'n_{node.id}', **node_attrs)
       dom_id = f'psyre_n_{node.id}'

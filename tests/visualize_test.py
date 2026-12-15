@@ -35,13 +35,16 @@ from psyre.automaton import (
     until,
 )
 from psyre.builder import build_graph
+from psyre.clock_expr import ClockVar, with_clock
 from psyre.common import (
+    Timing,
     buffer as psyre_buffer,
     counter,
     current,
     fby,
     ifthenelse,
     logger,
+    merge,
     morph,
     post,
     pre,
@@ -50,6 +53,7 @@ from psyre.common import (
     psyre_node,
     psyre_sequ,
     reset,
+    shift_reg,
     switch,
     when,
     whennot,
@@ -59,6 +63,7 @@ from psyre.match import (
     default,
     match,
 )
+from psyre.periodic_clock import P
 from psyre.stream import Stream
 
 # pylint: enable=g-importing-member,g-multiple-import
@@ -473,7 +478,7 @@ class VisualizeTest(absltest.TestCase):
     # `ifthenelse`, `prefix_sum`, `buffer`, `counter`) render as ordinary
     # combinational boxes rather than builtin schematic shapes/glyphs.
     @psyre_comb
-    def merge(a, b):
+    def merge(a, b):  # pylint: disable=redefined-outer-name
       return a + b
 
     @psyre_comb
@@ -3066,6 +3071,148 @@ class VisualizeTest(absltest.TestCase):
     dot_big = visualize.build_pydot(g_big, rankdir='LR').to_string()
     self.assertIn('mclimit=0.25', dot_big)
     self.assertNotIn('_tap"', dot_big)
+
+  def test_shift_reg_and_abstract_buffer_visualization(self):
+    """Renders `shift_reg (k)`, abstract `buffer` plans, and Moore cycles."""
+    def prog():
+      data = Stream([1, 2, 3, 4], period=[5], name='data')
+      c = Stream([True, False, True, True], name='c')
+      x = when(P('(tftffttf)*'), data)
+      fifo_y = psyre_buffer(x, to=P('(ft)*'), name='adapt_fifo')
+      sr_y = shift_reg(fifo_y, stages=2, name='pipe_sr')
+      buf_sr = psyre_buffer(when(c, data), delay=1, name='align_sr')
+      wire_y = psyre_buffer(buf_sr, name='wire_buf')
+      # Cyclic pure Moore buffer (must NOT be highlighted as a causality cycle).
+      sel_init = with_clock(Stream(P('tf*')), P('(tf)*'))
+      loop_in = merge(sel_init, Stream(1), lambda: back)
+      b1 = psyre_buffer(
+          loop_in, to=P('(ft)*'), ordering='moore', name='moore_b1'
+      )
+      back = psyre_buffer(
+          b1 + 10, to=P('f2(tf)*'), ordering='moore', name='moore_b2'
+      )
+      return (sr_y, wire_y, b1)
+
+    g = build_graph(prog, timing=Timing.SYNC)
+    svg = visualize.render_svg(g, rankdir='LR')
+    root = ET.fromstring(svg)
+    by_name = {n.name: n for n in g.nodes}
+    g_by_id = {el.get('id', ''): el for el in root.iter(f'{_SVG_NS}g')}
+
+    sr_el = g_by_id[f"psyre_n_{by_name['pipe_sr'].id}"]
+    self.assertIn('stages=2', sr_el.get('data-psyre-info', ''))
+    sr_text = ''.join(sr_el.itertext())
+    self.assertIn('pipe_sr (2)', sr_text)
+
+    fifo_el = g_by_id[f"psyre_n_{by_name['adapt_fifo'].id}"]
+    self.assertIn(
+        'plan=fifo(size=1, mealy)', fifo_el.get('data-psyre-info', '')
+    )
+    self.assertIn('adapt_fifo (1, mealy)', ''.join(fifo_el.itertext()))
+
+    buf_sr_el = g_by_id[f"psyre_n_{by_name['align_sr'].id}"]
+    self.assertIn(
+        'plan=shift_reg(stages=1)', buf_sr_el.get('data-psyre-info', '')
+    )
+    self.assertIn('align_sr (sr:1)', ''.join(buf_sr_el.itertext()))
+
+    wire_el = g_by_id[f"psyre_n_{by_name['wire_buf'].id}"]
+    self.assertIn('plan=wire', wire_el.get('data-psyre-info', ''))
+    self.assertIn('wire_buf (wire)', ''.join(wire_el.itertext()))
+
+    # Cyclic Moore buffers break causality cycles cleanly (no CAUSALITY_CYCLE).
+    for nm in ('moore_b1', 'moore_b2'):
+      el = g_by_id[f'psyre_n_{by_name[nm].id}']
+      self.assertNotIn('CAUSALITY_CYCLE', el.get('data-psyre-info', ''))
+      self.assertIn('plan=fifo(size=1, moore)', el.get('data-psyre-info', ''))
+
+  def test_polymorphic_clusters_and_moore_box_back_edges(self):
+    """Keeps polymorphic clock clusters distinct and classifies Moore edges."""
+    def poly_prog():
+      a = ClockVar('a')
+      b = ClockVar('b')
+      s1 = Stream([1, 2, 3], period=[4], name='s1', clock=a)
+      s2 = Stream([10, 20, 30], period=[40], name='s2', clock=b)
+      y1 = when(P('(tf)*'), s1) + 1
+      y2 = when(P('(tf)*'), s2) + 2
+      y3 = when(P('(tf)*'), counter(1)) + 3
+      return (y1, y2, y3)
+
+    g_poly = build_graph(poly_prog, timing=Timing.SYNC)
+    svg_poly = visualize.render_svg(g_poly, rankdir='LR')
+    # Distinct polymorphic variables must render as separate clock clusters.
+    self.assertIn('clock: ?a &gt;&gt; (tf)*', svg_poly)
+    self.assertIn('clock: ?b &gt;&gt; (tf)*', svg_poly)
+    self.assertIn('clock: (tf)*', svg_poly)
+
+    # Concrete Moore buffer data edge is delayed, and collapsed @psyre_node box
+    # breaking a feedback loop via shift_reg marks the incoming edge back-edge.
+    @psyre_node('stage')
+    def delayed_stage(inp):
+      return shift_reg(inp, stages=1, name='inner_sr')
+
+    def box_prog():
+      p_in = Stream.on_base(
+          Stream([True, False], period=[True, False]), name='p_in'
+      )
+      p_out = ~p_in
+      loop_val = merge(p_in, Stream(1), lambda: b_out)
+      b_out = psyre_buffer(
+          when(p_in, loop_val),
+          p_in,
+          p_out,
+          size=1,
+          ordering='moore',
+          name='conc_moore',
+      )
+      fb = delayed_stage(
+          merge(P('tf*'), Stream(1), lambda: fb + 1)
+      )
+      return (b_out, fb)
+
+    g_box = build_graph(box_prog, timing=Timing.SYNC, optimize=False)
+    svg_box = visualize.render_svg(g_box, rankdir='LR')
+    dot_box = visualize.build_pydot(g_box, rankdir='LR').to_string()
+    self.assertNotIn('CAUSALITY_CYCLE', svg_box)
+    # Concrete Moore buffer data port 0 is classified as delayed (dashed).
+    delayed_infos = [e.get('info', '') for e in _delayed_edges(svg_box)]
+    self.assertTrue(
+        any('-> conc_moore.delayed_next' in info for info in delayed_infos),
+        msg=f'Missing delayed conc_moore edge in {delayed_infos}',
+    )
+    moore_nid = next(
+        n.id for n in g_box.nodes if n.name.endswith('conc_moore')
+    )
+    self.assertTrue(
+        any(
+            f'n_{moore_nid}' in line and '#7C3AED' in line and 'dashed' in line
+            for line in dot_box.splitlines()
+        ),
+        msg='Expected dashed #7C3AED back-edge on conc_moore data port.',
+    )
+
+    # Collapsed `@psyre_node('stage')` box breaking a feedback loop via
+    # `shift_reg` marks its incoming feedback edge as a dashed `#7C3AED`
+    # back-edge (`is_box_back_edge`).
+    svg_col = visualize.render_svg(
+        g_box, rankdir='LR', collapse_automata=True
+    )
+    dot_col = visualize.build_pydot(
+        g_box, rankdir='LR', collapse_automata=True
+    ).to_string()
+    self.assertNotIn('CAUSALITY_CYCLE', svg_col)
+    self.assertTrue(
+        any(
+            'box_' in line and '#7C3AED' in line and 'dashed' in line
+            for line in dot_col.splitlines()
+        ),
+        msg='Expected dashed #7C3AED back-edge entering collapsed stage box.',
+    )
+    col_edges = _parse_edge_metadata(svg_col)
+    self.assertTrue(
+        any('-> stage' in e.get('info', '') for e in col_edges),
+        msg=f'Expected collapsed stage box target in {col_edges}',
+    )
 
 
 if __name__ == '__main__':

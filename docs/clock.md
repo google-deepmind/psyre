@@ -139,27 +139,31 @@ All symbols below are re-exported from top-level `psyre`.
 
 ```python
 BASE_CLOCK: Clock = Clock()
+NEVER_CLOCK: Clock = Clock(steps=(PeriodicStep(ALWAYS_FALSE),))
 ```
 
-Concrete root base clock (formatted as `'base'`). Note that `bool(Clock)` is
-always `True` even though `len(BASE_CLOCK) == 0`.
+Concrete root base clock (`'base'`) and never-active clock (`'f*'`). Note that
+`bool(Clock)` is always `True` even though `len(BASE_CLOCK) == 0`.
 
 ### `ClockStep`
 
 ```python
 @dataclasses.dataclass(frozen=True)
 class ClockStep:
-    selector: Stream            # compare=False
+    selector: Stream                 # compare=False
     values: frozenset[TagKey]
     negated: bool = False
     is_boolean: bool = False
-    selector_label: str = ''    # compare=False
-    selector_id: int            # init=False, repr=False (used for eq/hash)
+    selector_label: str = ''         # compare=False
+    delay_offset: int = 0
+    shifted_selector: Stream | None = None  # compare=False
+    selector_id: int                 # init=False, repr=False (used for eq/hash)
 ```
 
-Represents one `clock(<predicate>)` clock refinement step. Equality and hashing
-key on `(selector_id, values, negated, is_boolean)` because `Stream.__hash__` is
-disabled.
+Represents one `clock(<predicate>)` clock refinement step (optionally shifted
+left by `delay_offset` cycles via `shift_reg`). Equality and hashing key on
+`(selector_id, values, negated, is_boolean, delay_offset)` because
+`Stream.__hash__` is disabled.
 
 - `to_when_selector() -> WhenSelector`: Converts the step back into an
   executable [`WhenSelector`](common.md#thunks-tags--validation) for `lower_resets`.
@@ -171,18 +175,29 @@ disabled.
 ```python
 @dataclasses.dataclass(frozen=True)
 class Clock:
-    steps: tuple[ClockStep, ...] = ()
+    steps: tuple[ClockStepLike, ...] = ()
     var: str | None = None
+    left_shift: int = 0
+    left_word: PeriodicWord | None = None
+    left_steps: tuple[ClockStepLike, ...] = ()
 ```
 
-Immutable synchronous clock (`base`, `?a`, or `<step1> >> <step2> >> ...`).
+Immutable synchronous / extended clock (`base`, `f*`, `?a`, or
+`<step1> >> <step2> >> ...`), where `ClockStepLike` covers `ClockStep`,
+[`PeriodicStep`](periodic_clock.md#solver--step-types-re-exported-from-psyre),
+and `ClockSymStep`.
 
 - `Clock.polymorphic(var: int | str = 0) -> Clock`: Builds a polymorphic clock
   variable (`?a`..`?z`, `?a1`, …; auto-prefixes `?` on strings; rejects
   negative ints or empty names with `ValueError`).
-- Properties: `is_base -> bool`, `is_polymorphic -> bool`.
-- Methods: `on(step: ClockStep) -> Clock`, `is_prefix_of(target: Clock) -> bool`,
-  `__len__() -> int`, `__iter__() -> Iterator[ClockStep]`, `__bool__() -> True`.
+- Properties: `is_base -> bool`, `is_never -> bool`, `is_polymorphic -> bool`,
+  `leading_periodic -> PeriodicWord | None`.
+- Methods: `on(step: ClockStepLike) -> Clock`,
+  `shift_left(delta: int) -> Clock`,
+  `relative_steps(target: Clock) -> tuple[ClockStepLike, ...] | None`,
+  `is_prefix_of(target: Clock) -> bool`,
+  `__len__() -> int`, `__iter__() -> Iterator[ClockStepLike]`,
+  `__bool__() -> True`.
 
 ### `ClockError`
 
@@ -201,6 +216,12 @@ check, `current` prefix, or reset rules.
 Immutable query table returned by `check_clocks(graph)`:
 
 - Property: `graph -> Graph`.
+- Properties: `buffer_plans -> Mapping[int, BufferPlan]`,
+  `unifiers -> tuple[StreamUnifier, ...]`,
+  `clock_context -> ClockContext | None`.
+- `buffer_plan(node: Node) -> BufferPlan | None`: Returns the inferred
+  [`BufferPlan`](periodic_clock.md#clock-adapting-buffer--shift_reg) for an
+  abstract `buffer` node, or `None` for other nodes.
 - `stream_clock(stream: Stream) -> Clock`: Resolves stream aliases; raises
   `ValueError` if `stream` does not belong to `graph`.
 - `node_clock(node: Node) -> Clock`: Validates node ownership.
@@ -277,8 +298,22 @@ def check_clocks(graph: Graph) -> ClockAnalysis
 Infers and validates synchronous clocks across `graph`. Raises `RuntimeError` if
 `graph` is not finalized and `ClockError` on any clock violation.
 
+### Extended Dependent & Periodic Clock Calculus
+
+When a `Graph` contains `ClockAnnotation`s (`with_clock`, `check_clock`),
+`ClockConstraint`s (`clock_eq`, `assume_exclusive`, `check_exclusive`,
+`check_partition`), or abstract clock-adapting `buffer(...)` nodes,
+`check_clocks(graph)` automatically dispatches to the extended dependent and
+polymorphic periodic solver (`psyre.clock_solver`), computing `BufferPlan`s,
+synthesizing `RIGHT_DRAIN` / `LEFT_DRAIN` `StreamUnifier`s, and proving
+exclusivity/partition assertions. See
+[Dependent & Polymorphic Periodic Clocks](periodic_clock.md) for the full
+specification of `PeriodicWord`, `ClockExpr`, `BufferPlan`, `StreamUnifier`,
+`materialize_unifiers`, and `lower_buffers`.
+
 ## See Also
 
+- [Dependent & Polymorphic Periodic Clocks](periodic_clock.md) — `P(...)`, `ClockExpr`, `BufferPlan`, `StreamUnifier`, `materialize_unifiers`, `lower_buffers`
 - [`psyre.graph`](graph.md) — `resolve_clock_selector_step`, `is_polymorphic_static`, `pin_base_clock`
 - [`psyre.builder`](builder.md#lower_resets) — `lower_resets(graph, clocks)`
 - [`psyre.optimization`](optimization.md) — Clock-compatible folding and CSE

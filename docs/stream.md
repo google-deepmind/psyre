@@ -35,8 +35,11 @@ objects created only at execution time.
   are **uniformly clock-polymorphic (`∀ ?a. ?a`)**—both 1-periodic constants and
   multi-element periodic sequences instantiate at each consumer's clock.
 - **No variadic `Stream(a, b)`**: `Stream` accepts `(value=UNSET, *, name='',
-  period=UNSET)`. Multi-element sequences must be passed explicitly as a `list`,
-  `StaticWord`, or `StaticSequence`.
+  period=UNSET, clock=UNSET)`. Multi-element sequences must be passed
+  explicitly as a `list`, `StaticWord`, `StaticSequence`, or periodic clock
+  word (`PeriodicWord` / `P('...')`). Passing `clock=` attaches a Stage-1
+  [`with_clock`](periodic_clock.md#clock-expressions-annotations--constraints)
+  annotation automatically.
 - **Identity-preserving re-wrapping**: `Stream(existing_stream)` (with
   `period=UNSET`) returns `existing_stream` via `__new__`, recording any
   distinct `name` as an alias in the active `Graph`.
@@ -148,6 +151,7 @@ class Stream:
         *,
         name: str = '',
         period: Any = UNSET,
+        clock: Any = UNSET,
     ) -> None
 ```
 

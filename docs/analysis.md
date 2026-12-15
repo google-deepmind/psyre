@@ -18,21 +18,28 @@ a stream is computed once, in any order, a `post` breaks a cycle too.
 
 ### Which Edges Break Cycles
 
-Instantaneous dependencies are read exclusively from
-`Node.instantaneous_input_streams(domain)`, in the domain of the analyzed
-graph unless a `domain` argument overrides it (whereas
-`Node.instantaneous_input_streams()` alone defaults to `Domain.KAHN`):
+Instantaneous dependencies are read from
+`Node.instantaneous_input_streams(domain)` together with optional
+`ClockAnalysis` buffer plans, in the domain of the analyzed graph unless a
+`domain` argument overrides it (whereas `Node.instantaneous_input_streams()`
+alone defaults to `Domain.KAHN`):
 
-- **Cycle-breaking (delayed) edges**: `pre(x)` (`inputs[0]`) and the recursive
-  tail of `fby(init, x)` (`inputs[1:]`) in both domains; under
-  `Domain.SCOTT`, also the data input of `post(x)` (`inputs[0]`).
+- **Cycle-breaking (delayed) edges**: `pre(x)` (`inputs[0]`), the recursive
+  tail of `fby(init, x)` (`inputs[1:]`), positive-stage `shift_reg(x, stages)`
+  (`stages >= 1`), concrete Moore `buffer(x, i_p, o_p, *, ordering='moore')`
+  data port `0`, and abstract `buffer(x, ...)` data port `0` whenever its
+  inferred [`BufferPlan`](periodic_clock.md#clock-adapting-buffer--shift_reg)
+  is cycle-breaking (`kind='shift_reg'` or `'moore'` FIFO; its `base_clock`
+  selectors/resets remain instantaneous) in both domains; under `Domain.SCOTT`,
+  also the data input of `post(x)` (`inputs[0]`).
 - **Instantaneous edges (do *not* break cycles)**: `fby`'s initial value
   (`inputs[0]`), all enclosing `resets` (including those of `post`), the data
   input of `post` under `Domain.KAHN`, `when`, `whennot`, `merge`, `switch`,
-  `current`, `morph`, `ifthenelse`, `buffer` (because `buffer` executes
-  write/`enqueue` before read/`dequeue`, so an empty buffer passes through on
-  the same tick), and all combinational/sequential user nodes (in both
-  domains, including step functions marked `@psyre_loop(any_order=True)`).
+  `current`, `morph`, `ifthenelse`, `shift_reg(..., stages=0)`, concrete
+  `'legacy'` / `'mealy'` `buffer` (and predicate ports `1`/`2` of concrete
+  `'moore'` `buffer`), non-cycle-breaking abstract `buffer` (`'wire'` or
+  `'mealy'` FIFO), and all combinational/sequential user nodes (in both domains,
+  including step functions marked `@psyre_loop(any_order=True)`).
 - **Signed delays around cycles through `post` (`Domain.KAHN` only)**: Under
   `Domain.KAHN`, when the graph has no instantaneous cycle but contains a
   `post`, `find_instantaneous_cycle` (hence `check_causality`) and
@@ -96,18 +103,25 @@ def find_instantaneous_cycle(
     graph: Graph,
     *,
     domain: Domain | None = None,
+    clocks: ClockAnalysis | None = None,
 ) -> tuple[Node, ...] | None
 ```
 
 Returns a deterministic elementary instantaneous cycle `tuple[Node, ...]`, or
-`None` if the graph is statically causal. Used by
+`None` if the graph is statically causal (using `clocks` when provided to
+recognize cycle-breaking abstract `buffer` plans). Used by
 [`psyre.optimization`](optimization.md) and [`psyre.visualize`](visualize.md) to
 inspect cycles without raising.
 
 ### `check_causality`
 
 ```python
-def check_causality(graph: Graph, *, domain: Domain | None = None) -> None
+def check_causality(
+    graph: Graph,
+    *,
+    domain: Domain | None = None,
+    clocks: ClockAnalysis | None = None,
+) -> None
 ```
 
 Validates that `graph` has no instantaneous cycles, raising `CausalityError` if
@@ -120,6 +134,7 @@ def topological_sort(
     graph: Graph,
     *,
     domain: Domain | None = None,
+    clocks: ClockAnalysis | None = None,
 ) -> tuple[Node, ...]
 ```
 
@@ -133,6 +148,7 @@ def causal_node_order(
     graph: Graph,
     *,
     domain: Domain | None = None,
+    clocks: ClockAnalysis | None = None,
 ) -> tuple[Node, ...]
 ```
 

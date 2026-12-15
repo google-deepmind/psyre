@@ -4,7 +4,7 @@ Shared runtime infrastructure bridging Stage-1 graph elaboration and Stage-2
 execution: sentinels, `Timing` and `Domain` enums, tag/selector algebra, Stage-1
 scope stacks, node decorators, `RingBuffer`, structural step equivalence, the
 start-flag rule of stateful nodes, the request for later active ticks, and the
-21 core primitive dispatchers.
+22 core primitive dispatchers.
 
 ## Overview & Role
 
@@ -101,9 +101,12 @@ Two independent enums configure graph construction and execution. A
 - `dequeue()` (compatibility alias `push()`, pushing to `o_stream`) raises
   `BufferError` on underflow without advancing `push_idx`, and resets each
   popped slot back to `Bottom`.
-- `buffer` executes `enqueue` before `dequeue`, so simultaneous write and read
-  passes through instantaneously on a non-full buffer (and raises `BufferError`
-  on a full buffer).
+- Concrete `buffer` supports both `ordering='mealy'` (default: executes
+  `enqueue` before `dequeue`, bypassing instantaneously on simultaneous write
+  and read when empty, and raising `BufferError` on simultaneous write/read
+  when full) and `ordering='moore'` (executes `dequeue` before `enqueue`,
+  breaking combinational cycles while requiring at least one buffered element
+  before a simultaneous read).
 
 ### Type-Disambiguated Tag & Selector Algebra
 
@@ -272,8 +275,8 @@ for `Domain.SCOTT` only
   `__call__(tag) -> int` and `arm_selector(arm_index) -> WhenSelector`.
 - `prepare_*` argument normalizers: `prepare_when`, `prepare_whennot`,
   `prepare_merge`, `prepare_switch`, `prepare_fby`, `prepare_pre`,
-  `prepare_morph`, `prepare_post`, `prepare_buffer`, `prepare_current`,
-  `prepare_counter`, `prepare_prefix_sum`, `prepare_scan`.
+  `prepare_morph`, `prepare_post`, `prepare_buffer`, `prepare_shift_reg`,
+  `prepare_current`, `prepare_counter`, `prepare_prefix_sum`, `prepare_scan`.
 
 ### Stage-1 Contexts, Scopes & Control Records
 
@@ -321,15 +324,15 @@ for `Domain.SCOTT` only
 
 ### Primitive Dispatchers (Re-Exported from `psyre`)
 
-All 21 built-in stream combinators expose attached `inspect.Signature` objects
+All 22 built-in stream combinators expose attached `inspect.Signature` objects
 matching their Stage-1 keyword parameter names and dispatch dynamically to the
 active `GraphBuilder`'s registered `Timing` implementation (`sync_primitives`
 or `async_primitives`; `post` from `sync_scott_primitives` under
 `Timing.SYNC` + `Domain.SCOTT`):
 
 `buffer`, `counter`, `current`, `fby`, `ifthenelse`, `is_`, `is_not`, `merge`,
-`morph`, `pack_stream`, `post`, `pre`, `prefix_sum`, `scan`, `switch`,
-`to_bool`, `to_float`, `to_int`, `unpack_stream`, `when`, `whennot`.
+`morph`, `pack_stream`, `post`, `pre`, `prefix_sum`, `scan`, `shift_reg`,
+`switch`, `to_bool`, `to_float`, `to_int`, `unpack_stream`, `when`, `whennot`.
 
 ## See Also
 

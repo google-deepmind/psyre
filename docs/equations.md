@@ -138,6 +138,13 @@ every class by temporarily wrapping `builtins.__build_class__`:
   thunk-induced cycles (`CircularEquationError`) while permitting shared DAGs.
 - **Reserved class-header keywords**: `auto_name` (and Python's `metaclass`)
   cannot be used as equation input names in the class header.
+- **PEP 526 stream clock annotations**: Variable annotations whose evaluated
+  value is a `ClockExpr`, `PeriodicWord`, or `Clock` (for example,
+  `x: clk(y) >> P('(tf)*') = ...`) are automatically applied via
+  [`with_clock`](periodic_clock.md#clock-expressions-annotations--constraints)
+  after equation resolution. Ordinary Python type annotations (such as `int`,
+  `Stream[int]`, or stringified annotations under `from __future__ import
+  annotations`) are ignored safely.
 
 ## Public API Reference
 
@@ -291,3 +298,5 @@ two phases, applies automatic naming when `auto_name=True`, resolves
 - [`psyre.builder`](builder.md) — Stage-1 `GraphBuilder` and `build_graph`
 - [`psyre.match`](match.md) and [`psyre.automaton`](automaton.md) — Pattern
   matching and hierarchical state machines with `last()`
+- [Dependent & Polymorphic Periodic Clocks](periodic_clock.md) — `ClockExpr`,
+  `P(...)`, and `with_clock` stream annotations

@@ -41,12 +41,14 @@ shares it immutably across all rendered expansion states:
   and invokes [`check_clocks(target_graph)`](clock.md) upfront, propagating any
   `ClockError` before layout.
 - **Causality cycles are rendered, not rejected**: Runs
-  [`find_instantaneous_cycle(target_graph)`](analysis.md). Nodes and directed
-  edges participating in an instantaneous causality cycle are highlighted in red
-  (`gui.STYLE_CYCLE`, `CAUSALITY_CYCLE=true` in hover tooltips) and are never
-  elided into net-reference stubs, making causality errors inspectable directly
-  in the schematic. Cycles are those of the graph's domain: a cycle through
-  `post` is highlighted under `Domain.KAHN` only.
+  [`find_instantaneous_cycle(target_graph, clocks=clocks)`](analysis.md) so
+  cycle-breaking `shift_reg` and Moore abstract `buffer` nodes do not trigger
+  false cycle highlights. Nodes and directed edges participating in a genuine
+  instantaneous causality cycle are highlighted in red (`gui.STYLE_CYCLE`,
+  `CAUSALITY_CYCLE=true` in hover tooltips) and are never elided into
+  net-reference stubs, making causality errors inspectable directly in the
+  schematic. Cycles are those of the graph's domain: a cycle through `post` is
+  highlighted under `Domain.KAHN` only.
 - **Explicit stream aliases & clock signatures**: Preserves both the producer
   node name and any distinct explicit stream alias recorded via
   `Graph.stream_names()`, exposing both in tooltips. Also attaches unified
@@ -61,11 +63,12 @@ shares it immutably across all rendered expansion states:
   labels in titles and `scope=` tooltips). This prevents collisions and
   leading-slash recursion errors when prefix segments themselves contain `'/'`.
 - **Base activity clock per hierarchy**: Subclock activity clusters are keyed on
-  exact `tuple[ClockStep, ...]` objects (not formatted strings). Each prefix's
-  base subclock is the longest common `ClockStep` prefix across its clocked
-  member nodes (nodes with at least one input or reset), preventing source-less
-  constant nodes from collapsing an entire subclocked automaton back to the
-  base clock `base`.
+  exact `tuple[ClockStepLike | str, ...]` step chains (covering `ClockStep`,
+  `PeriodicStep`, left-shift prefixes, `ClockSymStep`, and polymorphic clock
+  variable strings such as `'?a'`). Each prefix's base subclock is the longest common step prefix across
+  its clocked member nodes (nodes with at least one input or reset), preventing
+  source-less constant nodes from collapsing an entire subclocked automaton back
+  to the base clock `base`.
 
 ### Strict Tree-Nested Dual Clustering
 
@@ -120,13 +123,18 @@ without a live Python kernel:
 - **Operator glyphs & shapes**: Built-in `Stream` dunder operators map to math
   symbols (`×`, `∧`, `∨`, `⊕`, `¬`, `|·|`, `≤`, `=`, `≠`, `≥`, etc.). Counted
   `fby`/`pre`/`post`/`morph` nodes with `n > 1` append ` (n=k)` to the
-  right-hand side of their label (and `n=k` to tooltips). Primitive
-  operators emit `gui.NodeShapeSpec` metadata for custom SVG shapes (`fby`/
-  `pre`, `post`, `when`, `whennot`, `merge`/`switch`, double-bordered `current`,
-  `ifthenelse`, `prefix_sum`, `buffer`, `counter`, IEEE logic gates for
-  `__and__` (`and_gate`), `__or__` (`or_gate`), and `__invert__` (`not_gate`)
-  retaining `∧`/`∨`/`¬` inside, boxless inline `static_stream`, and
-  single-bordered white `static_stream_node` with upper-right `u(v)*`).
+  right-hand side of their label (and `n=k` to tooltips), `shift_reg` renders as
+  a delay register labeled `<name> (k)` (with `stages=k` in tooltips), and
+  abstract clock-adapting `buffer` nodes annotate their inferred
+  [`BufferPlan`](periodic_clock.md#clock-adapting-buffer--shift_reg) above the
+  FIFO glyph (`(wire)`, `(sr:k)`, or `(L, moore|mealy)`) and in tooltips
+  (`plan=...`). Primitive operators emit `gui.NodeShapeSpec` metadata for custom
+  SVG shapes (`fby`/`pre`/`shift_reg`, `post`, `when`, `whennot`,
+  `merge`/`switch`, double-bordered `current`, `ifthenelse`, `prefix_sum`,
+  `buffer`, `counter`, IEEE logic gates for `__and__` (`and_gate`), `__or__`
+  (`or_gate`), and `__invert__` (`not_gate`) retaining `∧`/`∨`/`¬` inside,
+  boxless inline `static_stream`, and single-bordered white `static_stream_node`
+  with upper-right `u(v)*`).
   Aggregate hierarchies use light pink (`STYLE_AGGREGATE` /
   `STYLE_AGGREGATE_CLUSTER`). Primitive identity is checked via
   `node.is_primitive(...)` rather than `node.op` string comparison so user

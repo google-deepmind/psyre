@@ -68,10 +68,14 @@ matching, preventing collisions with user `@psyre_comb`/`@psyre_sequ` functions
 named `merge`, `when`, `fby`, `ifthenelse`, etc.:
 
 - **Instantaneous vs. delayed edges**: `pre` treats `inputs[0]` as delayed
-  (`instantaneous=()`, `delayed=(inputs[0],)`); `fby` treats `inputs[0]` (init)
-  as instantaneous and `inputs[1:]` as delayed; all other primitives (including
-  `buffer`) and all `resets` are instantaneous, except the data input of `post`
-  under `Domain.SCOTT`.
+  (`instantaneous=()`, `delayed=(inputs[0],)`); `shift_reg(..., stages >= 1)`
+  treats all data inputs as delayed (`instantaneous=()`, `delayed=inputs`);
+  `fby` treats `inputs[0]` (init) as instantaneous and `inputs[1:]` as delayed;
+  concrete Moore `buffer(..., ordering='moore')` treats data port `inputs[0]`
+  as delayed and predicate ports `inputs[1:3]` as instantaneous (abstract
+  `buffer` causality is classified per-plan via `BufferPlan.is_cycle_breaking`
+  in [`psyre.analysis`](analysis.md)); all other primitives and all `resets`
+  are instantaneous, except the data input of `post` under `Domain.SCOTT`.
 - **Classification by domain**: `instantaneous_input_streams(domain)` classifies
   inputs in `domain` (`Domain.KAHN` when omitted, whatever the domain of the
   node's `Graph`). Under `Domain.SCOTT`, the data input of `post` breaks
@@ -205,11 +209,12 @@ Re-exported from top-level `psyre`.
 - **Properties & methods**: `is_resolved`, `resolve(*, inputs, resets=())`,
   `input_streams()`, `rate_inputs()`, `is_primitive(*ops)`,
   `is_stream_op(*ops)`, `is_static_stream()`, `is_reset_latch()`,
-  `builtin_op()`, `arms_at_reset(reset_index)`,
+  `is_abstract_buffer()`, `is_positive_shift_reg()`,
+  `is_concrete_moore_buffer()`, `builtin_op()`, `arms_at_reset(reset_index)`,
   `prefixes_at_reset(reset_index)`, `scopes_at_reset(reset_index)`,
   `value_forward_args(args=None)`,
-  `instantaneous_input_streams(domain=Domain.KAHN)`,
-  `delayed_input_streams()`.
+  `instantaneous_data_inputs(domain=Domain.KAHN)`,
+  `instantaneous_input_streams(domain=Domain.KAHN)`, `delayed_input_streams()`.
 
 ### `Graph`
 
@@ -218,12 +223,17 @@ Re-exported from top-level `psyre`.
 - **Constructor**: `Graph(timing: Timing | None = None, *, domain: Domain = Domain.KAHN)`.
 - **Attributes & properties**: `timing: Timing | None`, `domain: Domain`,
   `output`, `nodes: tuple[Node, ...]`, `node_scopes: tuple[NodeScope, ...]`,
-  `streams: tuple[Stream, ...]`, `is_finalized`.
+  `streams: tuple[Stream, ...]`, `clock_annotations`, `clock_constraints`,
+  `is_finalized`.
 - **Construction & mutation**: `add_stream(stream)`, `add_node(...)`,
   `add_node_scope(scope)`, `set_stream_node_scopes(stream, scope_ids)`,
+  `add_clock_annotation(ann)`, `add_clock_constraint(con)`,
+  `replace_clock_metadata(annotations, constraints)`,
   `rewire_node(node, *, inputs, resets=())`, `set_output(output)`,
   `mark_finalized()`, `pin_base_clock(stream)`,
-  `mark_resets_lowered(timing)`, `add_stream_name(stream, name)`,
+  `mark_resets_lowered(timing)`, `mark_lifted_bool_merge(stream)`,
+  `add_stream_name(stream, name, *, forwarded=False)`,
+  `alias_streams(replacements, *, source_graph=None)`,
   `replace_stream(old_stream, new_stream)`, `retain_nodes(live_nodes) -> int`.
 - **Cloning**: `empty_like()`, `clone_unfinalized()`,
   `clone_streams(*, exclude_ids=frozenset())`,
@@ -239,8 +249,9 @@ Re-exported from top-level `psyre`.
 - **Queries & lookups**: `require_finalized()`, `validate_node(node)`,
   `has_stream(stream)`, `is_base_clock_pinned(stream)`,
   `is_resets_lowered_for(timing)`, `is_polymorphic_static(stream)`,
-  `is_const_false_reset(stream)`,
+  `is_const_false_reset(stream)`, `is_lifted_bool_merge(stream)`,
   `stream_names(stream)`, `is_explicit_stream_name(stream, name)`,
+  `has_explicit_name(stream, *, include_forwarded=True)`,
   `explicit_stream_names()`, `resolve_stream(stream)`,
   `resolve_stream_id(stream_id)`, `resolve_named_streams(names)`,
   `collect_root_streams(extra_roots=None, *, include_output=True)`,
