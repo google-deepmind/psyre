@@ -103,45 +103,43 @@ class TimingDomainTest(absltest.TestCase):
 
   def test_entry_points_take_timing_and_domain(self):
     for timing, expected in _TRACES.items():
-      with self.subTest(timing=timing):
-        self.assertEqual(
-            Scheduler.run(
-                _sampled_counter, horizon=4, timing=timing, domain=Domain.KAHN
-            ),
-            expected,
-        )
-        graph = build_graph(_sampled_counter, timing=timing, domain=Domain.KAHN)
-        self.assertEqual((graph.timing, graph.domain), (timing, Domain.KAHN))
-        self.assertEqual(Scheduler.run_graph(graph, horizon=4), expected)
-        self.assertIs(Scheduler.timing, timing)
-        self.assertIs(Scheduler.domain, Domain.KAHN)
+      for domain in Domain:
+        with self.subTest(timing=timing, domain=domain):
+          self.assertEqual(
+              Scheduler.run(
+                  _sampled_counter, horizon=4, timing=timing, domain=domain
+              ),
+              expected,
+          )
+          graph = build_graph(_sampled_counter, timing=timing, domain=domain)
+          self.assertEqual((graph.timing, graph.domain), (timing, domain))
+          self.assertEqual(Scheduler.run_graph(graph, horizon=4), expected)
+          self.assertIs(Scheduler.timing, timing)
+          self.assertIs(Scheduler.domain, domain)
 
-        sched = Scheduler(timing, 7, domain=Domain.KAHN)
-        self.assertEqual((sched.timing, sched.domain), (timing, Domain.KAHN))
-        self.assertEqual(sched._horizon, 7)  # pylint: disable=protected-access
-        self.assertEqual(
-            (sched.graph.timing, sched.graph.domain), (timing, Domain.KAHN)
-        )
+          sched = Scheduler(timing, 7, domain=domain)
+          self.assertEqual((sched.timing, sched.domain), (timing, domain))
+          self.assertEqual(sched._horizon, 7)  # pylint: disable=protected-access
+          self.assertEqual(
+              (sched.graph.timing, sched.graph.domain), (timing, domain)
+          )
 
-        builder = GraphBuilder(timing, domain=Domain.KAHN)
-        self.assertEqual(
-            (builder.timing, builder.domain), (timing, Domain.KAHN)
-        )
-        self.assertEqual(
-            (builder.graph.timing, builder.graph.domain), (timing, Domain.KAHN)
-        )
-        self.assertIs(GraphBuilder(graph=graph).timing, timing)
+          builder = GraphBuilder(timing, domain=domain)
+          self.assertEqual((builder.timing, builder.domain), (timing, domain))
+          self.assertEqual(
+              (builder.graph.timing, builder.graph.domain), (timing, domain)
+          )
+          self.assertIs(GraphBuilder(graph=graph).timing, timing)
 
-        with psyre_equations(timing=timing, domain=Domain.KAHN) as eq:
+          with psyre_equations(timing=timing, domain=domain) as eq:
 
-          class _:
-            __output__ = _sampled_counter()
+            class _:
+              __output__ = _sampled_counter()
 
-        assert eq.graph is not None
-        self.assertEqual(
-            (eq.graph.timing, eq.graph.domain), (timing, Domain.KAHN)
-        )
-        self.assertEqual(Scheduler.run_graph(eq.graph, horizon=4), expected)
+          assert eq.graph is not None
+          self.assertEqual((eq.graph.timing, eq.graph.domain), (timing, domain))
+          self.assertEqual(Scheduler.run_graph(eq.graph, horizon=4), expected)
+          self.assertFalse(is_building())
 
   def test_lowering_marks_and_registry_are_keyed_by_timing(self):
     graph = Graph()
@@ -279,44 +277,6 @@ class TimingDomainTest(absltest.TestCase):
       with psyre_equations(domain='KAHN'):  # type: ignore[arg-type]
         pass
 
-  def test_scott_domain_guard_at_build(self):
-    for timing in (Timing.ASYNC,):
-      with self.subTest(timing=timing):
-        with self.assertRaisesRegex(NotImplementedError, 'Domain.SCOTT'):
-          build_graph(_sampled_counter, timing=timing, domain=Domain.SCOTT)
-        with self.assertRaisesRegex(NotImplementedError, 'Domain.SCOTT'):
-          Scheduler.run(
-              _sampled_counter, horizon=4, timing=timing, domain=Domain.SCOTT
-          )
-        with self.assertRaisesRegex(NotImplementedError, 'Domain.SCOTT'):
-          GraphBuilder(timing, domain=Domain.SCOTT)
-        with self.assertRaisesRegex(NotImplementedError, 'Domain.SCOTT'):
-          with psyre_equations(timing=timing, domain=Domain.SCOTT):
-            pass
-        self.assertFalse(is_building())
-    # Under `Timing.SYNC`, `Domain.SCOTT` builds and runs.
-    graph = build_graph(_sampled_counter, domain=Domain.SCOTT)
-    self.assertIs(graph.domain, Domain.SCOTT)
-    self.assertEqual(
-        Scheduler.run(_sampled_counter, horizon=4, domain=Domain.SCOTT),
-        _TRACES[Timing.SYNC],
-    )
-
-  def test_scott_domain_guard_at_run(self):
-    for timing in (Timing.ASYNC,):
-      with self.subTest(timing=timing):
-        graph = _graph_with_one_stream(timing, Domain.SCOTT)
-        with self.assertRaisesRegex(NotImplementedError, 'Domain.SCOTT'):
-          Scheduler.run_graph(graph, horizon=2)
-        with self.assertRaisesRegex(NotImplementedError, 'Domain.SCOTT'):
-          Scheduler(timing, domain=Domain.SCOTT)
-        with self.assertRaisesRegex(NotImplementedError, 'Domain.SCOTT'):
-          GraphBuilder(graph=graph)
-    # Under `Timing.SYNC`, `Domain.SCOTT` runs.
-    graph = _graph_with_one_stream(Timing.SYNC, Domain.SCOTT)
-    self.assertEqual(Scheduler.run_graph(graph, horizon=2), [1, 2])
-    self.assertIs(Scheduler.domain, Domain.SCOTT)
-
   def test_graph_copies_keep_timing_and_domain(self):
     for timing in (None, *Timing):
       for domain in Domain:
@@ -347,6 +307,7 @@ class TimingDomainTest(absltest.TestCase):
         (Timing.SYNC, Domain.KAHN, 'SYNC + KAHN'),
         (Timing.ASYNC, Domain.KAHN, 'ASYNC + KAHN'),
         (Timing.SYNC, Domain.SCOTT, 'SYNC + SCOTT'),
+        (Timing.ASYNC, Domain.SCOTT, 'ASYNC + SCOTT'),
     ):
       with self.subTest(timing=timing, domain=domain):
         graph = build_graph(_sampled_counter, timing=timing, domain=domain)

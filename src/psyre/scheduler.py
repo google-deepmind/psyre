@@ -62,7 +62,6 @@ from psyre.common import (
     is_builtin_primitive_step,
     is_side_effect_step_func,
     logger,
-    require_implemented_domain,
     require_timing_and_domain,
     validate_non_negative_int,
 )
@@ -351,7 +350,6 @@ class Scheduler:
     """Initializes a Scheduler instance with its own Stage-2 runtime state."""
     require_timing_and_domain('Scheduler', timing, domain)
     validate_non_negative_int(horizon, 'horizon')
-    require_implemented_domain(timing, domain)
     self._timing: Timing = timing
     self._domain: Domain = domain
     self._horizon: int = horizon

@@ -20,8 +20,9 @@ event loop:
   optional sibling-`merge` fusion) backed by dense `SlotChannel`s supporting
   Tier-2 sliding-window eviction.
 * Under `Domain.SCOTT`, stateless standard readers and `any_order` nodes
-  (`post`) run per tick and stateful nodes run as persistent in-order drivers,
-  backed by sparse `SlotChannel`s.
+  (`post`) run per tick, stateful nodes run as persistent in-order drivers, and
+  under `Timing.ASYNC` `when`/`whennot`/`merge` split selector scanning from
+  per-slot data copying, backed by sparse `SlotChannel`s.
 
 Persistent drivers suspend at the current horizon without closing their
 generators, enabling incremental `advance(horizon)` stepping and deterministic
@@ -46,6 +47,7 @@ import dataclasses
 import enum
 import inspect
 import itertools
+import operator
 from typing import Any, NamedTuple
 
 # pylint: disable=g-importing-member,g-multiple-import
@@ -59,7 +61,6 @@ from psyre.common import (
     is_any_order_step_func,
     nth_active_tick,
     pull,
-    require_implemented_domain,
     require_timing_and_domain,
     when_selector_matches_const,
 )
@@ -245,7 +246,6 @@ class RuntimeEngine:
   ):
     """Initializes a Stage-2 runtime engine across `(Timing, Domain)` modes."""
     require_timing_and_domain('RuntimeEngine', timing, domain)
-    require_implemented_domain(timing, domain)
     self._nodes: tuple[Node, ...] = tuple(nodes)
     self._horizon: int = 0
     self._timing: Timing = timing
@@ -269,6 +269,7 @@ class RuntimeEngine:
     )
     self._producers: dict[int, Node] = {}
     self._channels: dict[int, SlotChannel] = {}
+    split_nodes: set[int] = set()
     per_tick: set[int] = set()
     any_order_streams: set[int] = set()
     open_plan: list[tuple[Node, bool]] = []
@@ -281,20 +282,31 @@ class RuntimeEngine:
         )
       is_per_tick = False
       if self._sparse:
-        sf = step_func_for(node)
-        is_per_tick = is_any_order_step_func(sf) or (
-            not node.is_stateful and is_standard_reader(node)
-        )
-        if is_per_tick:
-          per_tick.add(node.id)
-          if node.is_stateful:
-            any_order_streams.add(out_s.id)
-            if out_s.id not in self._clock_conditions:
-              raise ValueError(
-                  f'No clock conditions given for {node}, run per tick.'
-              )
+        if (
+            timing is Timing.ASYNC
+            and is_standard_reader(node)
+            and node.is_primitive('when', 'whennot', 'merge')
+        ):
+          split_nodes.add(node.id)
+        else:
+          sf = step_func_for(node)
+          is_per_tick = is_any_order_step_func(sf) or (
+              not node.is_stateful and is_standard_reader(node)
+          )
+          if is_per_tick:
+            per_tick.add(node.id)
+            if node.is_stateful:
+              any_order_streams.add(out_s.id)
+              if (
+                  timing is Timing.SYNC
+                  and out_s.id not in self._clock_conditions
+              ):
+                raise ValueError(
+                    f'No clock conditions given for {node}, run per tick.'
+                )
       if node.id not in fused_skip:
         open_plan.append((node, is_per_tick))
+    self._split_nodes: frozenset[int] = frozenset(split_nodes)
     self._per_tick: frozenset[int] = frozenset(per_tick)
     self._any_order_streams: frozenset[int] = frozenset(any_order_streams)
     self._open_plan: tuple[tuple[Node, bool], ...] = tuple(open_plan)
@@ -373,6 +385,10 @@ class RuntimeEngine:
 
     for node in self._nodes:
       if node.id in self._per_tick or node.id in fused_skip:
+        continue
+      if node.id in self._split_nodes:
+        driver = Computation(node, 0)
+        self._park_driver(driver, self._drive_split(driver))
         continue
       grp = self._fused_by_spawn_id.get(node.id)
       if grp is not None:
@@ -463,7 +479,9 @@ class RuntimeEngine:
     ch = self._channels.get(stream.id)
     if ch is None:
       return [] if self._timing is Timing.ASYNC else [Bottom] * self._horizon
-    return ch.trace(self._horizon, pad_bottom=self._timing is Timing.SYNC)
+    if self._timing is Timing.ASYNC:
+      return ch.trace(self._horizon, elide_trailing=True)
+    return ch.trace(self._horizon, pad_bottom=True)
 
   def suspended(self) -> list[Computation]:
     """Returns computations waiting on a slot or horizon, in arrival order."""
@@ -679,6 +697,13 @@ class RuntimeEngine:
       return None
     if node.id in self._stopped and tick >= self._stopped[node.id]:
       return None
+    if node.id in self._split_nodes:
+      per_tick = self._owners.per_tick.get((node.id, tick))
+      if per_tick is not None:
+        return per_tick
+      if tick < self._emitted.get(node.id, 0):
+        return None
+      return self._owners.drivers.get(node.id)
     if node.id in self._per_tick:
       return self._owners.per_tick.get((node.id, tick))
     driver = self._owners.drivers.get(node.id)
@@ -751,6 +776,11 @@ class RuntimeEngine:
           'step function marked @psyre_loop(any_order=True); got a port of '
           f'{tag}.'
       )
+    if self._timing is Timing.ASYNC:
+      target = tick + n
+      while target >= self._horizon:
+        await _Wait((stream.id, target), target)
+      return target
     conditions = self._clock_conditions[stream.id]
     if not conditions and tick + n < self._horizon:
       return tick + n
@@ -1022,3 +1052,70 @@ class RuntimeEngine:
             for idx, arm_port in enumerate(arm_ports):
               if idx != sel:
                 arm_port.skip_absent()
+
+  async def _copy_slot(
+      self, out_ch: SlotChannel, out_idx: int, src_port: StreamPort
+  ) -> None:
+    """Copies one slot from `src_port` to `(out_ch, out_idx)`."""
+    # Do not pass `_checked=True`: another queued computation may fill
+    # `src_port` between `emit()` and `_copy_slot` starting.
+    out_ch.push(await self.pull(src_port), out_idx)
+
+  async def _drive_split(self, driver: Computation) -> None:
+    """Runs an `ASYNC` `when`/`whennot`/`merge` by splitting control from data."""
+    node = driver.node
+    out_ch = self.channel_of(node.output)
+    assert out_ch is not None
+    sel_port = self._port_of(node.inputs[0])
+
+    def emit(
+        slot: int, src: Stream, src_ch: SlotChannel | None, src_idx: int
+    ) -> None:
+      src_port = StreamPort(src, src_ch, src_idx)
+      if (val := src_port.try_pull_ready()) is not UNREADY:
+        out_ch.push(val, slot)
+        return
+      self._ready.append(
+          Computation(node, slot, self._copy_slot(out_ch, slot, src_port))
+      )
+
+    if node.is_primitive('merge'):
+      arm_streams = node.inputs[1:]
+      arm_chs = tuple(
+          None if s.static else self.channel_of(s) for s in arm_streams
+      )
+      lookup = node.kwargs['lookup']
+      is_bool = lookup.is_boolean
+      arm_counts = [0] * len(arm_streams)
+      for tick in itertools.count():
+        driver.tick = tick
+        while tick > self._opened:
+          await _NEXT_TICK
+        if (tag := sel_port.try_pull_ready()) is UNREADY:
+          tag = await self.pull(sel_port, _checked=True)
+        arm_idx = (0 if tag else 1) if is_bool else lookup(tag)
+        src_idx = arm_counts[arm_idx]
+        arm_counts[arm_idx] = src_idx + 1
+        self._emitted[node.id] = tick + 1
+        emit(tick, arm_streams[arm_idx], arm_chs[arm_idx], src_idx)
+    i_stream = node.inputs[1]
+    i_ch = None if i_stream.static else self.channel_of(i_stream)
+    selector = node.kwargs.get('selector')
+    if node.is_primitive('whennot'):
+      pred = operator.not_
+    elif selector is None:
+      pred = bool
+    else:
+      pred = selector
+    emitted = 0
+    for tick in itertools.count():
+      driver.tick = tick
+      while tick > self._opened:
+        await _NEXT_TICK
+      if (cond := sel_port.try_pull_ready()) is UNREADY:
+        cond = await self.pull(sel_port, _checked=True)
+      if pred(cond):
+        slot = emitted
+        emitted += 1
+        self._emitted[node.id] = emitted
+        emit(slot, i_stream, i_ch, tick)

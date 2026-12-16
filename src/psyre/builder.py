@@ -103,7 +103,6 @@ from psyre.common import (
     node_scope_stack,
     prefix_stack,
     pull_all,
-    require_implemented_domain,
     require_timing_and_domain,
     reset_stack,
     shift_reg,
@@ -381,8 +380,6 @@ class GraphBuilder:
     Raises:
       TypeError: If `timing` is neither a `Timing` nor `None`, or `domain` is
         not a `Domain`.
-      NotImplementedError: If the Graph's domain is not implemented under its
-        timing (see `require_implemented_domain`).
     """
     require_timing_and_domain(
         'GraphBuilder', timing, domain, timing_may_be_none=True
@@ -390,7 +387,6 @@ class GraphBuilder:
     self._graph = (
         Graph(timing=timing, domain=domain) if graph is None else graph
     )
-    require_implemented_domain(self._graph.timing, self._graph.domain)
     self._pending: dict[int, tuple[tuple[Any, ...], tuple[Any, ...]]] = {}
     self._pending_scopes: list[_PendingNodeScope] = []
     self._scope_by_id: dict[int, _PendingNodeScope] = {}
@@ -2145,8 +2141,8 @@ def build_graph(
     main_func: Stage-1 Python callable instantiating Psyre streams and nodes.
     *args: Positional arguments forwarded to `main_func`.
     timing: Whether streams carry `Absent` (`Timing.SYNC` or `Timing.ASYNC`).
-    domain: In which order stream values are computed (`Domain.KAHN`; or
-      `Domain.SCOTT`, implemented under `Timing.SYNC` only).
+    domain: In which order stream values are computed (`Domain.KAHN` or
+      `Domain.SCOTT`).
     optimize: When `True` (default), runs `optimize_graph` after finalization.
     extra_roots: Optional iterable of additional root streams, nodes, or names
       to retain during optimization / dead-code elimination.
@@ -2164,7 +2160,6 @@ def build_graph(
       not a `Domain`.
     RuntimeError: If called re-entrantly inside an active Stage-1 graph build
       or Stage-2 `Scheduler` execution.
-    NotImplementedError: If `domain` is not implemented under `timing`.
   """
   require_timing_and_domain(
       'build_graph',

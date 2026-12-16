@@ -781,6 +781,7 @@ class SlotChannel:
       horizon: int,
       *,
       pad_bottom: bool = False,
+      elide_trailing: bool = False,
   ) -> list[Any]:
     """Materializes a trace list up to `horizon` from this channel."""
     validate_non_negative_int(horizon, 'horizon')
@@ -795,14 +796,18 @@ class SlotChannel:
         )
     if self._sparse:
       assert self._slots is not None
-      return [self._slots.get(k, Bottom) for k in range(horizon)]
+      if elide_trailing:
+        end = max((k for k in self._slots if k < horizon), default=-1) + 1
+      else:
+        end = horizon
+      return [self._slots.get(k, Bottom) for k in range(end)]
     if self._seq_base or self._head:
       raise RuntimeError(
           'Full trace unavailable for evicted intermediate stream.'
       )
     seq = self._seq
     assert seq is not None
-    if pad_bottom:
+    if pad_bottom and not elide_trailing:
       if horizon < len(seq):
         raise ValueError(
             f'Cannot pad trace to horizon {horizon} < pushed count {len(seq)}.'

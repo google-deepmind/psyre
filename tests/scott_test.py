@@ -492,18 +492,15 @@ def _post_cycle() -> Stream:
 class ScottEngineTest(absltest.TestCase):
   """Behaviour of the Scott engine itself."""
 
-  def test_domain_guard(self):
-    with self.assertRaisesRegex(NotImplementedError, 'Timing.ASYNC'):
-      Scheduler.run(_lustre_basics, timing=Timing.ASYNC, domain=Domain.SCOTT)
-    with self.assertRaisesRegex(NotImplementedError, 'Timing.ASYNC'):
-      build_graph(_lustre_basics, timing=Timing.ASYNC, domain=Domain.SCOTT)
-    with self.assertRaisesRegex(NotImplementedError, 'Timing.ASYNC'):
-      Scheduler(Timing.ASYNC, domain=Domain.SCOTT)
-    graph = build_graph(_lustre_basics, domain=Domain.SCOTT)
-    self.assertIs(graph.domain, Domain.SCOTT)
-    traces = Scheduler.run_graph(graph, horizon=8)
-    self.assertIs(Scheduler.domain, Domain.SCOTT)
-    self.assertEqual(traces['o'], [0, 1, 2, 4, 5, 7, 9, 10])
+  def test_domain_runs_under_both_timings(self):
+    for timing in Timing:
+      with self.subTest(timing=timing):
+        graph = build_graph(_lustre_basics, timing=timing, domain=Domain.SCOTT)
+        self.assertEqual((graph.timing, graph.domain), (timing, Domain.SCOTT))
+        traces = Scheduler.run_graph(graph, horizon=8)
+        self.assertIs(Scheduler.timing, timing)
+        self.assertIs(Scheduler.domain, Domain.SCOTT)
+        self.assertEqual(traces['o'], [0, 1, 2, 4, 5, 7, 9, 10])
 
   def test_requested_internal_streams(self):
     def prog() -> Stream:
@@ -1016,6 +1013,7 @@ class PostCycleTest(absltest.TestCase):
         (Timing.SYNC, Domain.KAHN),
         (Timing.ASYNC, Domain.KAHN),
         (Timing.SYNC, Domain.SCOTT),
+        (Timing.ASYNC, Domain.SCOTT),
     ):
       with self.subTest(timing=timing, domain=domain):
         graph = build_graph(

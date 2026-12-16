@@ -183,32 +183,12 @@ class Domain(enum.Enum):
 
   * `KAHN`: in index order (Kahn, *IFIP* 1974): value k+1 of a stream is
     computed after value k.
-  * `SCOTT`: slot by slot, in any order: value k may wait for value k+1.
-    Implemented under `Timing.SYNC` only (`psyre.scott`).
+  * `SCOTT`: slot by slot, in any order: value k may wait for value k+1
+    (`psyre.scott`). Implemented under both `Timing.SYNC` and `Timing.ASYNC`.
   """
 
   KAHN = enum.auto()
   SCOTT = enum.auto()
-
-
-def require_implemented_domain(timing: Timing | None, domain: Domain) -> None:
-  """Raises NotImplementedError unless `domain` can run under `timing`.
-
-  Called when a `GraphBuilder` or a `Scheduler` is created. `Domain.KAHN` is
-  implemented under either timing, `Domain.SCOTT` under `Timing.SYNC` only.
-
-  Args:
-    timing: Timing of the graph (`None` stands for the default `Timing.SYNC`).
-    domain: Domain of the graph.
-
-  Raises:
-    NotImplementedError: If `domain` is `Domain.SCOTT` and `timing` is
-      `Timing.ASYNC`.
-  """
-  if domain is Domain.SCOTT and timing is Timing.ASYNC:
-    raise NotImplementedError(
-        'Domain.SCOTT is not implemented under Timing.ASYNC.'
-    )
 
 
 def require_timing_and_domain(
