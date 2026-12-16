@@ -353,7 +353,10 @@ class GraphTest(absltest.TestCase):
         and not name.startswith('__')
         and isinstance(value, bool)
     }
-    self.assertEqual(private_bool_attrs, {'_deadlocked', '_running'})
+    self.assertEqual(
+        private_bool_attrs,
+        {'_closed', '_deadlocked', '_retain_all', '_running'},
+    )
 
     bad_stream: Any = 123
     with self.assertRaisesRegex(TypeError, 'Expected Stream'):
@@ -2488,7 +2491,7 @@ class GraphTest(absltest.TestCase):
 
   def test_kahn_stateful_primitives_reject_uninitialized_first_tick(self):
     async def check() -> None:
-      sched = Scheduler(timing=Timing.ASYNC, horizon=1)
+      sched = Scheduler(timing=Timing.ASYNC)
       tok = active_scheduler.set(sched)
       try:
         for make_gen in (

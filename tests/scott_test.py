@@ -661,17 +661,33 @@ class ScottEngineTest(absltest.TestCase):
         self.assertEqual(traces['p'], [5, 5, 5, 5, Bottom, Bottom])
         self.assertEqual(traces['q'], [6, 6, 6, 6, Bottom, Bottom])
         self.assertFalse(Scheduler.deadlocked)
+        self.assertTrue(Scheduler.truncated)
     engine = engines[-1]
     suspended = engine.suspended()
     # The driver suspends at tick 4 waiting for horizon > 6, while downstream
     # `p + 1` per-tick computations at ticks 4 and 5 wait for `p@4` and `p@5`.
-    by_op = {comp.node.op: comp for comp in suspended}
-    self.assertIn('static_lookahead', by_op)
-    self.assertEqual(by_op['static_lookahead'].tick, 4)
-    self.assertEqual(
-        by_op['static_lookahead'].waiting,
-        (by_op['static_lookahead'].node.output.id, 6),
+    self.assertLen(suspended, 3)
+    (driver_comp,) = [c for c in suspended if c.node.op == 'static_lookahead']
+    add_comps = sorted(
+        (c for c in suspended if c.node.op != 'static_lookahead'),
+        key=lambda c: c.tick,
     )
+    self.assertEqual(driver_comp.tick, 4)
+    self.assertEqual(driver_comp.waiting, (driver_comp.node.output.id, 6))
+    self.assertEqual([c.tick for c in add_comps], [4, 5])
+    self.assertEqual(
+        [c.waiting for c in add_comps],
+        [(driver_comp.node.output.id, 4), (driver_comp.node.output.id, 5)],
+    )
+    # Resuming the custom `wait_horizon()` operator incrementally resolves
+    # earlier `Bottom` slots cleanly under `Domain.SCOTT`.
+    with Scheduler.open(prog, domain=Domain.SCOTT, op=static_lookahead) as s:
+      t4 = s.resume(horizon=4)
+      self.assertEqual(t4['p'], [5, 5, Bottom, Bottom])
+      t6 = s.resume(horizon=6)
+      self.assertEqual(t6['p'], [5, 5, 5, 5, Bottom, Bottom])
+      t8 = s.resume(horizon=8)
+      self.assertEqual(t8['q'], [6, 6, 6, 6, 6, 6, Bottom, Bottom])
 
   def test_other_generator_that_stops_fails_the_run(self):
     @psyre_loop

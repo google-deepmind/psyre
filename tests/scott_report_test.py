@@ -342,6 +342,7 @@ class VerdictTest(absltest.TestCase):
     }
     self.assertEqual(Scheduler.run(_stopping_post, horizon=6), expected)
     self.assertFalse(Scheduler.deadlocked)
+    self.assertTrue(Scheduler.truncated)
     with self.assertLogs(logger, level=logging.DEBUG) as logs:
       traces, engine = _run_with_engine(_stopping_post, 6)
     self.assertEqual(traces, expected)
@@ -473,7 +474,7 @@ class VerdictTest(absltest.TestCase):
         },
     )
     # The step functions reach the engine through the active Scheduler.
-    sched = Scheduler(Timing.SYNC, 3, graph, domain=Domain.SCOTT)
+    sched = Scheduler(Timing.SYNC, graph=graph, domain=Domain.SCOTT)
     sched._engine = engine  # pylint: disable=protected-access
     token = active_scheduler.set(sched)
     try:

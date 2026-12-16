@@ -240,6 +240,32 @@ class BpttTest(absltest.TestCase):
             self._assert_close(actual[: 2 * _DIM], expected[: 2 * _DIM], field)
             self.assertEqual(actual[2 * _DIM :], [Bottom] * 3)
 
+  def test_incremental_resume_resolves_truncated_pass(self):
+    expected = Scheduler.run(
+        bptt.train, _SAMPLES, _PARAMS, lr=_LR, horizon=_PASSES * _DIM, **_SCOTT
+    )
+    with Scheduler.open(
+        bptt.train, _SAMPLES, _PARAMS, lr=_LR, **_SCOTT
+    ) as sched:
+      mid = sched.resume(horizon=2 * _DIM + 3)
+      self.assertTrue(sched.truncated)
+      self.assertFalse(sched.deadlocked)
+      self.assertEqual(mid.grads.wxh[2 * _DIM :], [Bottom] * 3)
+
+      pass3 = sched.resume(horizon=3 * _DIM)
+      self.assertFalse(sched.truncated)
+      self.assertFalse(sched.deadlocked)
+      self._assert_close(
+          pass3.grads.wxh, expected.grads.wxh[: 3 * _DIM], 'grads.wxh'
+      )
+
+      full = sched.resume(horizon=_PASSES * _DIM)
+      self.assertFalse(sched.truncated)
+      self.assertFalse(sched.deadlocked)
+      self._assert_close(full.h, expected.h, 'h')
+      self._assert_close(full.grads.wxh, expected.grads.wxh, 'grads.wxh')
+      self._assert_close(full.updated.wxh, expected.updated.wxh, 'updated.wxh')
+
   def test_cycles_through_post_need_the_scott_domain(self):
     def backfill() -> Stream:
       return bptt.backfill(Stream([1, 2, 3]), Stream([False, False, True]))

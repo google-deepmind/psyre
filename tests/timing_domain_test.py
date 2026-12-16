@@ -117,9 +117,16 @@ class TimingDomainTest(absltest.TestCase):
           self.assertIs(Scheduler.timing, timing)
           self.assertIs(Scheduler.domain, domain)
 
-          sched = Scheduler(timing, 7, domain=domain)
+          with Scheduler.open(
+              _sampled_counter, timing=timing, domain=domain
+          ) as opened:
+            self.assertEqual((opened.timing, opened.domain), (timing, domain))
+            self.assertEqual(opened.resume(horizon=4), expected)
+
+          sched = Scheduler(timing, domain=domain)
           self.assertEqual((sched.timing, sched.domain), (timing, domain))
-          self.assertEqual(sched._horizon, 7)  # pylint: disable=protected-access
+          self.assertEqual(sched.horizon, 0)
+          self.assertFalse(sched.is_open)
           self.assertEqual(
               (sched.graph.timing, sched.graph.domain), (timing, domain)
           )
@@ -172,12 +179,13 @@ class TimingDomainTest(absltest.TestCase):
   def test_timing_and_domain_are_type_checked(self):
     calls = {
         'Scheduler.run': lambda **kw: Scheduler.run(_sampled_counter, **kw),
+        'Scheduler.open': lambda **kw: Scheduler.open(_sampled_counter, **kw),
         'build_graph': lambda **kw: build_graph(_sampled_counter, **kw),
         'Scheduler': lambda **kw: Scheduler(**kw),
         'GraphBuilder': lambda **kw: GraphBuilder(**kw),
         'Graph': lambda **kw: Graph(**kw),
     }
-    forwards_kwargs = ('Scheduler.run', 'build_graph')
+    forwards_kwargs = ('Scheduler.run', 'Scheduler.open', 'build_graph')
     for name, call in calls.items():
       for arg, value, expected in (
           ('timing', 3, 'Timing'),
@@ -206,6 +214,8 @@ class TimingDomainTest(absltest.TestCase):
         Scheduler.run(_sampled_counter, horizon=4, timing=None),
         _TRACES[Timing.SYNC],
     )
+    with Scheduler.open(_sampled_counter, timing=None) as opened:
+      self.assertEqual(opened.resume(horizon=4), _TRACES[Timing.SYNC])
     self.assertIsNone(build_graph(_sampled_counter, timing=None).timing)
     self.assertIsNone(GraphBuilder(timing=None).timing)
     self.assertIsNone(Graph(timing=None).timing)
@@ -213,6 +223,9 @@ class TimingDomainTest(absltest.TestCase):
         TypeError, r'^Scheduler\(timing=\.\.\.\) must be a Timing value'
     ):
       Scheduler(None)  # type: ignore[arg-type]
+    g_async = build_graph(_sampled_counter, timing=Timing.ASYNC)
+    with self.assertRaisesRegex(ValueError, 'does not match graph.timing'):
+      Scheduler(Timing.SYNC, graph=g_async)
 
   def test_clock_calculus_false_needs_async_timing(self):
     # `timing=None` runs as `Timing.SYNC`, so clock analysis stays mandatory.
@@ -221,6 +234,10 @@ class TimingDomainTest(absltest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Clock analysis is mandatory'):
           Scheduler.run(
               _sampled_counter, horizon=4, timing=timing, clock_calculus=False
+          )
+        with self.assertRaisesRegex(ValueError, 'Clock analysis is mandatory'):
+          Scheduler.open(
+              _sampled_counter, timing=timing, clock_calculus=False
           )
         self.assertFalse(is_building())
     self.assertEqual(

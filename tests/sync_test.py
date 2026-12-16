@@ -1306,8 +1306,8 @@ class SyncTest(absltest.TestCase):
         dyn.trace(2, pad_bottom=True)
       with self.assertRaisesRegex(RuntimeError, 'after a Scheduler run'):
         sparse_dyn.trace(2)
-      with self.assertRaisesRegex(RuntimeError, 'after a Scheduler run'):
-        Scheduler.current().extract_traces(pad_bottom=True)
+      with self.assertRaisesRegex(RuntimeError, 'Stage-2 step is active'):
+        Scheduler.current().traces()
       return x
 
     self.assertEqual(
@@ -1361,7 +1361,7 @@ class SyncTest(absltest.TestCase):
     ) -> tuple[list[Any], list[Any]]:
       async def run_one() -> tuple[list[Any], list[Any]]:
         h = len(start_seq)
-        sched = Scheduler(timing=Timing.SYNC, horizon=h)
+        sched = Scheduler(timing=Timing.SYNC)
         tok = common.active_scheduler.set(sched)
         try:
           # Direct O(1) multi-stage fby_step.

@@ -24,8 +24,10 @@ from typing import Any
 from absl.testing import absltest
 
 # pylint: disable=g-importing-member,g-multiple-import
+from psyre.common import Domain, Timing
 from examples.src import gmoe, systolic
 from examples.tests import gmoe_test, systolic_test
+from psyre.scheduler import Scheduler
 from tests import scott_test
 
 # pylint: enable=g-importing-member,g-multiple-import
@@ -102,6 +104,31 @@ class ScottMatchesKahnOnExamplesTest(absltest.TestCase):
       with self.subTest(program=build.__name__):
         program, horizon = build()
         scott_test.assert_scott_matches_kahn(self, program, horizon)
+
+  def test_examples_incremental_resume_matches_one_shot(self):
+    systolic_prog, systolic_horizon = _systolic_weight_stationary()
+    cases = (
+        ('gmoe_demo', gmoe.mixture_of_experts_demo, 8, (0, 3, 6, 8)),
+        (
+            'systolic_ws',
+            systolic_prog,
+            systolic_horizon,
+            (4, systolic_horizon // 2, systolic_horizon),
+        ),
+    )
+    for name, prog, horizon, steps in cases:
+      for domain in (Domain.KAHN, Domain.SCOTT):
+        with self.subTest(program=name, domain=domain):
+          expected = Scheduler.run(
+              prog, horizon=horizon, timing=Timing.SYNC, domain=domain
+          )
+          with Scheduler.open(
+              prog, timing=Timing.SYNC, domain=domain
+          ) as sched:
+            got = None
+            for h in steps:
+              got = sched.resume(horizon=h)
+          self.assertEqual(got, expected)
 
 
 if __name__ == '__main__':
