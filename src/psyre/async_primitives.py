@@ -25,7 +25,6 @@ import sys
 # pylint: disable=g-importing-member,g-multiple-import
 from psyre.common import (
     Absent,
-    RingBuffer,
     Timing,
     prepare_buffer,
     prepare_merge,
@@ -38,32 +37,26 @@ from psyre.common import (
     register_primitives,
 )
 from psyre.common_primitives import (
-    ifthenelse,
-    is_,
-    is_not,
-    pack_stream,
-    to_bool,
-    to_float,
-    to_int,
-    unpack_stream,
-)
-# Re-export stateful/switch kernels shared with synchronous semantics: `ASYNC`
-# streams never emit `Absent`, so every `is Absent` check in these
-# `sync_primitives` kernels is a never-taken pointer-identity compare. Under
-# `ASYNC`, `lower_resets` lifts any strictly slower `current` data input via
-# nested `merge` + presence gating before Stage-2 execution.
-from psyre.sync_primitives import (
+    buffer_step,
     counter,
     current,
     fby,
     fby_step,
     fby_step_1,
+    ifthenelse,
+    is_,
+    is_not,
     morph,
+    pack_stream,
     post,
     pre,
     prefix_sum,
     scan,
     switch,
+    to_bool,
+    to_float,
+    to_int,
+    unpack_stream,
 )
 
 # pylint: enable=g-importing-member,g-multiple-import
@@ -123,29 +116,20 @@ async def merge(o_stream, s_stream, *arm_streams, lookup):
   o_stream.push(await pull(arm_streams[lookup(tag)]))
 
 
-@psyre_loop(prepare=prepare_buffer)
-async def buffer(
+@psyre_loop(prepare=prepare_buffer, stateful=True)
+def buffer(
     o_stream, i_stream, i_p_stream, o_p_stream, *, size=1, ordering='legacy'
 ):
   """Bounded lossless FIFO buffer supporting `legacy`, `moore`, and `mealy`."""
-  buf = RingBuffer(size)
-  while True:
-    if (yield):
-      buf = RingBuffer(size)
-    write_p, read_p = await pull_all(i_p_stream, o_p_stream)
-    do_write, do_read = bool(write_p), bool(read_p)
-    if ordering == 'mealy' and do_write and do_read and buf.is_empty:
-      o_stream.push(await pull(i_stream))
-    elif ordering in ('moore', 'mealy'):
-      if do_read:
-        o_stream.push(buf.dequeue())
-      if do_write:
-        buf.enqueue(await pull(i_stream))
-    else:
-      if do_write:
-        buf.enqueue(await pull(i_stream))
-      if do_read:
-        o_stream.push(buf.dequeue())
+  return buffer_step(
+      o_stream,
+      i_stream,
+      i_p_stream,
+      o_p_stream,
+      size=size,
+      ordering=ordering,
+      emit_absent=False,
+  )
 
 
 @psyre_loop(prepare=prepare_shift_reg)

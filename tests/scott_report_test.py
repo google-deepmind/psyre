@@ -332,11 +332,10 @@ class VerdictTest(absltest.TestCase):
           self.assertIs(why.verdict, Verdict.HORIZON)
           self.assertEqual(why.end, (post_id, 6))
 
-  def test_post_generator_that_stops_is_cut_by_the_horizon(self):
-    # The `post` of `sync_primitives`, called directly, runs in tick order and
-    # stops where its constant input reaches the horizon, as under
-    # `Domain.KAHN`, where the run ends cleanly. Its slots from that tick on,
-    # and the slots that wait for them, are cut by the horizon.
+  def test_static_post_is_cut_by_the_horizon(self):
+    # `sync_primitives.post` called directly is dispatched by Stage-2 Scott
+    # execution just like `psyre.post`, suspending at the horizon without
+    # stopping its generator.
     expected = {
         'p': [5, 5, 5, 5, Bottom, Bottom],
         'q': [6, 6, 6, 6, Bottom, Bottom],
@@ -360,13 +359,12 @@ class VerdictTest(absltest.TestCase):
     for stream in (p, q):
       whys = engine.unfinished(stream)
       self.assertEqual(sorted(whys), [4, 5])
-      for tick, why in whys.items():
+      for why in whys.values():
         self.assertIs(why.verdict, Verdict.HORIZON)
-        self.assertEqual(why.end, (p.id, tick))
+        self.assertEqual(why.end, (p.id, 6))
       self.assertRegex(
           engine.describe(whys[4]),
-          r'^wait for S\w+@4, which post#\d+ did not fill: its generator '
-          r'stopped where its static input reaches the horizon$',
+          r'^wait for S\w+@6, at or beyond the horizon$',
       )
 
   def test_ifthenelse_post_cycle_is_cut_by_the_horizon(self):
@@ -549,24 +547,35 @@ class FlagsTest(absltest.TestCase):
         self.assertFalse(Scheduler.truncated)
 
 
-class DomainMismatchTest(absltest.TestCase):
-  """A Scheduler runs a graph in the domain the graph was built for."""
+class CrossDomainGraphExecutionTest(absltest.TestCase):
+  """A single Stage-1 Graph can execute under either Domain.KAHN or SCOTT."""
 
-  def test_scheduler_rejects_a_graph_of_another_domain(self):
-    for graph_domain, sched_domain in (
-        (Domain.SCOTT, Domain.KAHN),
-        (Domain.KAHN, Domain.SCOTT),
+  def test_scheduler_runs_graph_in_overridden_domain(self):
+    for graph_domain in Domain:
+      graph = build_graph(_look_ahead, domain=graph_domain)
+      for exec_domain in Domain:
+        with self.subTest(graph_domain=graph_domain, exec_domain=exec_domain):
+          res = Scheduler.run_graph(graph, horizon=4, domain=exec_domain)
+          self.assertEqual(res['x'], [0, 1, 2, 3])
+          self.assertEqual(res['p'], [1, 2, 3, Bottom])
+          self.assertIs(Scheduler.domain, exec_domain)
+          self.assertEqual(Scheduler.truncated, exec_domain is Domain.SCOTT)
+          self.assertFalse(Scheduler.deadlocked)
+    # A `Domain.KAHN`-built `backfill` graph runs cleanly under `Domain.SCOTT`.
+    kahn_backfill = build_graph(_paper_backfill, domain=Domain.KAHN)
+    self.assertEqual(
+        Scheduler.run_graph(kahn_backfill, horizon=6, domain=Domain.SCOTT),
+        [8, 8, 8, 5, 4, 4],
+    )
+    self.assertIs(Scheduler.domain, Domain.SCOTT)
+    self.assertFalse(Scheduler.deadlocked)
+    self.assertFalse(Scheduler.truncated)
+    with self.assertRaisesRegex(
+        TypeError, r'Scheduler\.run_graph\(domain=\.\.\.\) must be a Domain'
     ):
-      with self.subTest(graph_domain=graph_domain):
-        graph = build_graph(_look_ahead, domain=graph_domain)
-        with self.assertRaisesRegex(
-            ValueError, f'{graph_domain}.*domain={sched_domain}'
-        ):
-          Scheduler(Timing.SYNC, 4, graph, domain=sched_domain)
-        sched = Scheduler(Timing.SYNC, 4, graph, domain=graph_domain)
-        self.assertIs(sched.graph, graph)
+      Scheduler.run_graph(kahn_backfill, horizon=4, domain='SCOTT')  # type: ignore[arg-type]
 
-  def test_entry_points_run_a_graph_in_its_domain(self):
+  def test_entry_points_default_to_graph_domain(self):
     for domain in Domain:
       with self.subTest(domain=domain):
         graph = build_graph(_look_ahead, domain=domain)

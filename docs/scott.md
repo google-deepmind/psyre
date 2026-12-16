@@ -18,11 +18,13 @@ orders the lowered nodes with
 [`causal_node_order`](analysis.md#causal_node_order), and runs them on a
 `ScottEngine` instead of one `asyncio.Task` per node.
 
-The step functions are those of `Domain.KAHN`, except `post`, which has its
-own in [`sync_scott_primitives`](sync_scott_primitives.md). They use a
-`ScottPort` in place of a [`StreamPort`](stream.md#streamport), and reach the
-engine through [`common.pull`](common.md#runtime-execution--decorators) and
-[`common.nth_active_tick`](common.md#later-active-ticks-nth_active_tick).
+The step functions are those of `Domain.KAHN`, except that built-in `post`
+nodes dispatch in Stage 2 (`step_func_for`) to the per-tick `_scott_post_step`
+kernel. Step functions use a `ScottPort` in place of a
+[`StreamPort`](stream.md#streamport), and reach the engine through
+[`common.pull`](common.md#runtime-execution--decorators),
+[`common.nth_active_tick`](common.md#later-active-ticks-nth_active_tick), and
+`common.wait_horizon`.
 
 ## Design & Key Invariants
 
@@ -336,6 +338,5 @@ conditions given for <node>, run per tick.'`).
 ## See Also
 
 - [`psyre.scheduler`](scheduler.md#scott-domain-runs-domainscott) — Engine selection, clock conditions, trace extraction, and the flags of a run
-- [`psyre.common`](common.md#execution-settings-timing--domain) — `Timing` and `Domain`, `pull`, `nth_active_tick`, `any_order`, and `next_start_flag`
+- [`psyre.common`](common.md#execution-settings-timing--domain) — `Timing` and `Domain`, `pull`, `nth_active_tick`, `wait_horizon`, `any_order`, and `next_start_flag`
 - [`psyre.stream`](stream.md#streamport) — `StreamPort`, whose interface `ScottPort` follows
-- [`psyre.sync_scott_primitives`](sync_scott_primitives.md) — The per-tick `post` of `Domain.SCOTT`, and recurrences through `post`

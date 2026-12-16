@@ -22,11 +22,12 @@ node run per tick) or its driver (a node run in tick order); see
 `ScottEngine._runs_per_tick`. A computation that reads an unfilled slot waits
 until the slot is filled.
 
-The step functions are those of `Domain.KAHN`, on `ScottPort`s, except
-`post` (`psyre.sync_scott_primitives`). A step function may await only
-`psyre.common.pull` and `psyre.common.nth_active_tick`. After a run, the
-unfilled slots read as `Bottom`, and `ScottEngine.unfinished` tells why each
-one is unfilled (`Verdict`).
+The step functions are those of `Domain.KAHN`, on `ScottPort`s, except that
+built-in `post` nodes dispatch to the per-tick `_scott_post_step` kernel here.
+A step function may await only `psyre.common.pull`, `psyre.common.pull_all`,
+`psyre.common.nth_active_tick`, and `psyre.common.wait_horizon`. After a run,
+the unfilled slots read as `Bottom`, and `ScottEngine.unfinished` tells why
+each one is unfilled (`Verdict`).
 """
 
 from __future__ import annotations
@@ -48,11 +49,14 @@ from psyre.common import (
     is_any_order_step_func,
     logger,
     next_start_flag,
+    nth_active_tick,
+    pull,
 )
 from psyre.graph import Node
 from psyre.payload import (
     BUILTIN_SCALAR_TYPES,
     reject_callable,
+    validate_non_negative_int,
     validate_positive_int,
 )
 from psyre.stream import Stream
@@ -63,6 +67,24 @@ from psyre.stream import Stream
 SlotKey = tuple[int, int]
 
 _DEBUG = logging.DEBUG
+
+
+async def _scott_post_step(o_stream, i_stream, *, n: int = 1):
+  """Per-tick `post` kernel dispatched under `Domain.SCOTT` (`SYNC` & `ASYNC`)."""
+  if (yield) is Absent:
+    o_stream.push(Absent)
+    return
+  i_stream.index = await nth_active_tick(o_stream, n)
+  o_stream.push(await pull(i_stream))
+
+
+setattr(_scott_post_step, '_psyre_any_order', True)
+setattr(_scott_post_step, '_psyre_stateful', True)
+
+
+def step_func_for(node: Node) -> Callable[..., Any]:
+  """Returns the Stage-2 step function for `node` under `Domain.SCOTT`."""
+  return _scott_post_step if node.is_primitive('post') else node.step_func
 
 
 class ClockCondition(NamedTuple):
@@ -92,6 +114,19 @@ class _Wait:
     self.key = key
 
   def __await__(self) -> Generator[_Wait, None, None]:
+    yield self
+
+
+class _WaitHorizon:
+  """Awaitable suspending the running computation until `horizon > target`."""
+
+  __slots__ = ('target', 'key')
+
+  def __init__(self, target: int, key: SlotKey | None = None):
+    self.target = target
+    self.key = key
+
+  def __await__(self) -> Generator[_WaitHorizon, None, None]:
     yield self
 
 
@@ -239,9 +274,9 @@ class Verdict(enum.Enum):
   """Why a slot is unfilled when a run ends (`ScottEngine.unfinished`).
 
   * `HORIZON`: what the slot waits for, followed from computation to
-    computation, ends on a slot at or beyond the horizon, or on a slot of a
-    `post` run in tick order from the tick where its generator stopped (see
-    `_drive`). A longer horizon may give the value.
+    computation, ends on a slot at or beyond the horizon, or past the finite
+    token count emitted below the horizon under `Timing.ASYNC`. A longer
+    horizon may give the value.
   * `CIRCULAR`: the waits come back to a computation already met (a circular
     wait), or end on a slot that nothing will fill: a slot of a stream that no
     operator produces, or a slot below the horizon that its operator passed
@@ -331,11 +366,10 @@ class ScottEngine:
         node.output.id: {} for node in self._nodes
     }
     self._waiters: dict[SlotKey, list[Computation]] = {}
+    self._horizon_waiters: dict[int, list[Computation]] = {}
     self._parked: dict[int, Computation] = {}
     self._ready: collections.deque[Computation] = collections.deque()
     self._opened: int = -1
-    # Nodes run in tick order whose generator stopped (a `post`, see
-    # `_drive`), by node id: the tick at which it stopped.
     self._stopped: dict[int, int] = {}
     # Built by `unfinished()`, once the run has ended.
     self._owners: _Owners | None = None
@@ -344,14 +378,15 @@ class ScottEngine:
   def _runs_per_tick(self, node: Node) -> bool:
     """Returns True when `node` gets a new computation and new ports per tick.
 
-    That is when its step function is marked `@psyre_loop(any_order=True)`,
-    or when the node has no memory and is a standard reader. Every other node
-    runs its ticks in order, on ports kept for the whole run.
+    That is when its effective Stage-2 step function is marked
+    `@psyre_loop(any_order=True)`, or when the node has no memory and is a
+    standard reader. Every other node runs its ticks in order, on ports kept
+    for the whole run.
 
     Args:
       node: Node of the lowered graph.
     """
-    if is_any_order_step_func(node.step_func):
+    if is_any_order_step_func(step_func_for(node)):
       return True
     return not node.is_stateful and self._is_standard_reader(node)
 
@@ -367,9 +402,11 @@ class ScottEngine:
     return [slots.get(k, Bottom) for k in range(self._horizon)]
 
   def suspended(self) -> list[Computation]:
-    """Returns the computations waiting for a slot, by slot then arrival."""
+    """Returns computations waiting on a slot or horizon, in arrival order."""
     suspended: list[Computation] = []
     for comps in self._waiters.values():
+      suspended.extend(comps)
+    for comps in self._horizon_waiters.values():
       suspended.extend(comps)
     return suspended
 
@@ -479,6 +516,8 @@ class ScottEngine:
     """Returns the suspended computation that owes slot `key`, if any."""
     assert self._owners is not None
     stream_id, tick = key
+    if tick >= self._horizon:
+      return None
     node = self._owners.producers.get(stream_id)
     if node is None:
       return None
@@ -525,6 +564,12 @@ class ScottEngine:
       await _Wait((port.stream.id, port.index))
     return value
 
+  async def wait_horizon(self, target: int) -> None:
+    """Suspends until `self._horizon > target`."""
+    validate_non_negative_int(target, 'index')
+    while target >= self._horizon:
+      await _WaitHorizon(target)
+
   async def nth_active_tick(self, stream: Stream, tick: int, n: int) -> int:
     """Returns the `n`-th tick after `tick` at which a node is active.
 
@@ -534,8 +579,7 @@ class ScottEngine:
     read from no slot. On a subclock, at each tick after `tick`, the
     conditions of the clock are read outermost first, up to the first that is
     `Absent` or does not select the node. When the count reaches the horizon,
-    on the base clock too, the computation waits for the node's own slot
-    there, which is never filled.
+    on the base clock too, the computation suspends on `_WaitHorizon`.
 
     Args:
       stream: Output stream of the node.
@@ -562,8 +606,8 @@ class ScottEngine:
       return tick + n
     while n:
       tick += 1
-      if tick >= self._horizon:
-        await _Wait((stream.id, tick))
+      while tick >= self._horizon:
+        await _WaitHorizon(tick, (stream.id, tick))
       for condition in conditions:
         value = await self.pull(ScottPort(self, condition.stream, tick))
         if value is Absent or not condition.selects(value):
@@ -660,11 +704,19 @@ class ScottEngine:
       request = comp.coro.send(None)
     except StopIteration:
       return
+    if isinstance(request, _WaitHorizon):
+      comp.waiting = (
+          (comp.node.output.id, request.target)
+          if request.key is None
+          else request.key
+      )
+      self._horizon_waiters.setdefault(request.target, []).append(comp)
+      return
     if not isinstance(request, _Wait):
       raise RuntimeError(
           f'{comp.node} awaited {request!r} at tick {comp.tick}; under '
           'Domain.SCOTT an operator may only await psyre.common.pull(), '
-          'pull_all() or nth_active_tick().'
+          'pull_all(), nth_active_tick() or wait_horizon().'
       )
     if request.key is None:
       self._parked[comp.node.id] = comp
@@ -683,16 +735,17 @@ class ScottEngine:
       node: Node run per tick.
       tick: Tick computed.
     """
+    step_func = step_func_for(node)
     o_port = ScottPort(self, node.output, tick)
     in_ports = [ScottPort(self, s, tick) for s in node.inputs]
     if not node.is_stateful:
-      await node.step_func(o_port, *in_ports, **node.kwargs)
+      await step_func(o_port, *in_ports, **node.kwargs)
       return
     reset_values = [
         await self.pull(ScottPort(self, s, tick)) for s in node.resets
     ]
     active, _ = next_start_flag(True, reset_values)
-    agen = node.step_func(o_port, *in_ports, **node.kwargs)
+    agen = step_func(o_port, *in_ports, **node.kwargs)
     try:
       try:
         await anext(agen)
@@ -715,19 +768,16 @@ class ScottEngine:
 
     The async generator of a node with memory is created once and stepped once
     per tick with the `start` flag derived from its resets; any other step
-    function is called once per tick, as `Scheduler._run_node` does. As there,
-    a generator that stops is a clean end for `post` only (the `post` of
-    `psyre.sync_primitives`, called directly): the driver finishes, and the
-    slots of the node from that tick on stay unfilled (`Verdict.HORIZON`).
+    function is called once per tick, as `Scheduler._run_node` does.
 
     Args:
       driver: The node's driver, updated with the tick it computes.
 
     Raises:
-      RuntimeError: If the generator of a node other than `post` stops.
+      RuntimeError: If a stateful node's generator stops unexpectedly.
     """
     node = driver.node
-    step_func, kwargs = node.step_func, node.kwargs
+    step_func, kwargs = step_func_for(node), node.kwargs
     o_port = ScottPort(self, node.output, 0)
     in_ports = [ScottPort(self, s, 0) for s in node.inputs]
     if not node.is_stateful:
@@ -747,11 +797,8 @@ class ScottEngine:
         try:
           await agen.asend(step_start)
         except StopAsyncIteration as err:
-          if not node.is_primitive('post'):
-            raise RuntimeError(
-                f'Stateful node {node.name!r} generator stopped unexpectedly.'
-            ) from err
-          self._stopped[node.id] = tick
-          return
+          raise RuntimeError(
+              f'Stateful node {node.name!r} generator stopped unexpectedly.'
+          ) from err
     finally:
       await agen.aclose()

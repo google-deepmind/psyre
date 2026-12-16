@@ -79,7 +79,7 @@ from psyre.graph import (
     Node,
     map_output_leaves,
 )
-from psyre.scott import ClockCondition, ScottEngine, Verdict
+from psyre.scott import ClockCondition, ScottEngine, Verdict, step_func_for
 from psyre.stream import Stream, StreamPort
 
 # pylint: enable=g-importing-member,g-multiple-import
@@ -164,7 +164,7 @@ def _clock_conditions(
   per_tick = [
       node
       for node in nodes
-      if node.is_stateful and is_any_order_step_func(node.step_func)
+      if node.is_stateful and is_any_order_step_func(step_func_for(node))
   ]
   if not per_tick:
     return {}
@@ -427,17 +427,10 @@ class Scheduler:
     Raises:
       TypeError: If `timing` is not a `Timing` or `domain` not a `Domain`.
       NotImplementedError: If `domain` is not implemented under `timing`.
-      ValueError: If `graph` was built for another domain than `domain`.
     """
     require_timing_and_domain('Scheduler', timing, domain)
     validate_non_negative_int(horizon, 'horizon')
     require_implemented_domain(timing, domain)
-    if graph is not None and graph.domain is not domain:
-      # A graph's step functions are chosen for its domain when it is built.
-      raise ValueError(
-          f'The graph is built for {graph.domain}, but the Scheduler is given '
-          f'domain={domain}; run a graph in the domain it was built for.'
-      )
     self._timing: Timing = timing
     self._domain: Domain = domain
     self._horizon: int = horizon
@@ -450,6 +443,7 @@ class Scheduler:
     )
     self._tasks: set[asyncio.Task[Any]] = set()
     self._blocked: dict[asyncio.Task[Any], StreamPort] = {}
+    self._horizon_waiting: set[asyncio.Task[Any]] = set()
     self._producer_tasks: dict[int, asyncio.Task[Any]] = {}
     self._task_nodes: dict[asyncio.Task[Any], Node] = {}
     self._eof_cancelled: set[asyncio.Task[Any]] = set()
@@ -563,13 +557,15 @@ class Scheduler:
       graph: Graph | None = None,
       *,
       horizon: int = _DEFAULT_HORIZON,
+      domain: Domain | None = None,
       streams: Iterable[str] | None = None,
       clocks: ClockAnalysis | None = None,
   ) -> Any:
     """Executes Stage 2 scheduling on a fresh Scheduler instance.
 
     Runs under the graph's `timing` (`Timing.SYNC` when unspecified) and
-    `domain`. Under `Timing.SYNC`, static clock analysis (`check_clocks`) and
+    `domain` (defaulting to `graph.domain`, or overridden via `domain=`).
+    Under `Timing.SYNC`, static clock analysis (`check_clocks`) and
     `lower_resets()` always run when `clocks` is omitted. Under
     `Timing.ASYNC`, omitting `clocks` skips static clock checking unless the
     graph requires `lower_resets()`.
@@ -580,9 +576,12 @@ class Scheduler:
     if graph is None:
       graph = cls.current().graph
     graph.require_finalized()
+    exec_timing = graph.timing or Timing.SYNC
+    exec_domain = graph.domain if domain is None else domain
+    require_timing_and_domain('Scheduler.run_graph', exec_timing, exec_domain)
     sched = cls(
-        timing=graph.timing or Timing.SYNC,
-        domain=graph.domain,
+        timing=exec_timing,
+        domain=exec_domain,
         horizon=horizon,
         graph=graph,
     )
@@ -730,7 +729,7 @@ class Scheduler:
         )
       exec_graph = self._graph
 
-    ordered_nodes = causal_node_order(exec_graph)
+    ordered_nodes = causal_node_order(exec_graph, domain=self._domain)
     if self._domain is Domain.SCOTT:
       return self._execute_scott(exec_graph, ordered_nodes, named)
     has_mutations = any(
@@ -858,6 +857,7 @@ class Scheduler:
         self._cycle_barrier = None
         self._tasks.clear()
         self._blocked.clear()
+        self._horizon_waiting.clear()
         self._producer_tasks.clear()
         self._task_nodes.clear()
         self._eof_cancelled.clear()
@@ -1007,12 +1007,31 @@ class Scheduler:
       raise RuntimeError('nth_active_tick() requires a Domain.SCOTT run.')
     return await self._scott.nth_active_tick(port.stream, port.index, n)
 
+  async def wait_horizon(self, index: int) -> None:
+    """Suspends until `self._horizon > index`."""
+    validate_non_negative_int(index, 'index')
+    if self._scott is not None:
+      await self._scott.wait_horizon(index)
+      return
+    if index < self._horizon:
+      return
+    task = asyncio.current_task()
+    assert task is not None
+    fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    self._horizon_waiting.add(task)
+    try:
+      self._check_deadlock()
+      await fut
+    finally:
+      self._horizon_waiting.discard(task)
+
   def _complete_task(self) -> None:
     """Marks the current task completed and checks remaining tasks."""
     task = asyncio.current_task()
     if task is not None and task in self._tasks:
       self._tasks.discard(task)
       self._blocked.pop(task, None)
+      self._horizon_waiting.discard(task)
       if self._cycle_barrier is not None:
         self._cycle_barrier.maybe_release()
       self._check_deadlock()
@@ -1071,8 +1090,9 @@ class Scheduler:
         self._deadlocked
         or self._failed
         or not self._tasks
-        or not self._blocked
-        or len(self._blocked) + waiting < len(self._tasks)
+        or (not self._blocked and not self._horizon_waiting)
+        or len(self._blocked) + len(self._horizon_waiting) + waiting
+        < len(self._tasks)
         # Wait while an already-issued EOF cancellation unwinds asynchronously.
         or any(task.cancelling() for task in self._tasks)
         or any(_stream_ready(port) for port in self._blocked.values())
@@ -1081,7 +1101,8 @@ class Scheduler:
     eof_tasks = [
         task
         for task in self._tasks
-        if self._is_waiting_on_completed_producer(task)
+        if task in self._horizon_waiting
+        or self._is_waiting_on_completed_producer(task)
     ]
     if eof_tasks:
       for task in eof_tasks:
@@ -1149,12 +1170,9 @@ class Scheduler:
             try:
               await agen.asend(step_start)
             except StopAsyncIteration as err:
-              if not node.is_primitive('post'):
-                raise RuntimeError(
-                    f'Stateful node {name!r} generator stopped unexpectedly.'
-                ) from err
-              self._eof_streams.add(node.output.id)
-              break
+              raise RuntimeError(
+                  f'Stateful node {name!r} generator stopped unexpectedly.'
+              ) from err
           if self._cycle_barrier is not None and k + 1 < self._horizon:
             await self._cycle_barrier.wait(order_idx)
         except asyncio.CancelledError:
@@ -1182,20 +1200,13 @@ class Scheduler:
           stream.remove_reader(entry)
         self._complete_task()
 
-  async def _pull_fast(self, port: StreamPort) -> Any:
-    """Fast-path pull using `try_pull_ready()` before awaiting `self.pull()`."""
-    val = port.try_pull_ready()
-    if val is UNREADY:
-      val = await self.pull(port)
-    return val
-
   async def _step_resets(
       self, rst_ports: tuple[StreamPort, ...], start: bool
   ) -> tuple[bool | object, bool]:
     """Pulls `rst_ports` for one tick and returns `(step_start, next_start)`."""
     if not rst_ports:
       return start, False
-    reset_values = [await self._pull_fast(r_port) for r_port in rst_ports]
+    reset_values = [await self.pull(r_port) for r_port in rst_ports]
     return next_start_flag(start, reset_values)
 
   async def _run_fused_merges(
@@ -1214,13 +1225,13 @@ class Scheduler:
     try:
       for _ in range(self._horizon):
         try:
-          tag = await self._pull_fast(sel_port)
+          tag = await self.pull(sel_port)
           sel = None if (is_sync and tag is Absent) else lookup(tag)
           for o_port, arm_ports in members:
             if sel is None:
               o_port.push(Absent)
             else:
-              o_port.push(await self._pull_fast(arm_ports[sel]))
+              o_port.push(await self.pull(arm_ports[sel]))
             if is_sync:
               for idx, arm_port in enumerate(arm_ports):
                 if idx != sel:

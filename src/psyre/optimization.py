@@ -671,10 +671,7 @@ def _set_node_primitive(
 ) -> None:
   """Rewrites `node` in place to registered builtin primitive `op`."""
   timing = graph.timing or common.Timing.SYNC
-  step_func = common.get_step_func(
-      common._registered_primitive(timing, graph.domain, op)  # pylint: disable=protected-access
-  )
-  assert step_func is not None
+  step_func = common.get_primitive_step_func(timing, op)
   node.op = op
   node.step_func = step_func
   node.kwargs = kwargs

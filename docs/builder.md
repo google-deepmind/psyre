@@ -8,9 +8,9 @@ lowering (`lower_resets`, `requires_clock_analysis`).
 
 `psyre.builder` owns the boundary between user Python code (Stage 1) and the
 pure [`Graph`](graph.md) IR consumed by static analyses and [`Scheduler`](scheduler.md)
-(Stage 2). Importing `psyre.builder` also loads `psyre.sync_primitives`,
-`psyre.async_primitives`, and `psyre.sync_scott_primitives` so every entry of
-the primitive registry is populated before any build starts.
+(Stage 2). Importing `psyre.builder` also loads `psyre.sync_primitives` and
+`psyre.async_primitives` so every entry of the primitive registry is populated
+before any build starts.
 
 Its two primary responsibilities are:
 

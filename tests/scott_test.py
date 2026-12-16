@@ -37,7 +37,8 @@ import unittest
 from absl.testing import absltest
 
 # pylint: disable=g-importing-member,g-multiple-import
-from psyre import builder, scott, sync_primitives, sync_scott_primitives
+from psyre import scott
+from psyre import sync_primitives
 from psyre.analysis import CausalityError
 from psyre.automaton import automaton, state, unless, until
 from psyre.builder import build_graph
@@ -62,6 +63,7 @@ from psyre.common import (
     psyre_sequ,
     pull,
     reset,
+    wait_horizon,
     when,
     whennot,
 )
@@ -619,11 +621,25 @@ class ScottEngineTest(absltest.TestCase):
     self.assertEqual(kahn, [Absent, 4, 6, Absent, Bottom, Bottom])
     self.assertEqual(scott_trace, [Absent, 4, 6, Absent, Bottom, Absent])
 
-  def test_post_generator_that_stops_ends_cleanly(self):
-    # The `post` of `sync_primitives` stops its generator when its static
-    # input reaches the horizon. Under Scott it runs in tick order when a
-    # program calls it directly. Its remaining slots stay unfilled, and only the
-    # computations that read them stay suspended.
+  def test_in_order_wait_horizon_suspends_cleanly(self):
+    # A stateful operator that awaits `wait_horizon()` suspends cleanly once
+    # its lookahead reaches the horizon under both `Domain.KAHN` and
+    # `Domain.SCOTT`, without stopping its generator.
+    @psyre_loop
+    async def static_lookahead(o_port, i_port, *, n: int = 2):
+      primed = False
+      while True:
+        if (yield) is Absent:
+          o_port.push(Absent)
+          continue
+        if not primed:
+          await wait_horizon(i_port.index + n)
+          primed = True
+          i_port.index += n
+        else:
+          await wait_horizon(i_port.index)
+        o_port.push(await pull(i_port))
+
     engines: list[scott.ScottEngine] = []
     run = scott.ScottEngine.run
 
@@ -638,9 +654,10 @@ class ScottEngineTest(absltest.TestCase):
     for domain, op in (
         (Domain.KAHN, post),
         (Domain.SCOTT, post),
-        (Domain.SCOTT, sync_primitives.post),
+        (Domain.KAHN, static_lookahead),
+        (Domain.SCOTT, static_lookahead),
     ):
-      with self.subTest(domain=domain, op=op.__module__):
+      with self.subTest(domain=domain, op=op.__name__):
         with mock.patch.object(scott.ScottEngine, 'run', spy):
           traces = Scheduler.run(prog, horizon=6, domain=domain, op=op)
         self.assertEqual(traces['p'], [5, 5, 5, 5, Bottom, Bottom])
@@ -648,10 +665,15 @@ class ScottEngineTest(absltest.TestCase):
         self.assertFalse(Scheduler.deadlocked)
     _, engine = engines
     suspended = engine.suspended()
-    self.assertEqual([comp.tick for comp in suspended], [4, 5])
-    for comp in suspended:
-      self.assertFalse(comp.node.is_primitive('post'))
-      self.assertEqual(comp.waiting, (comp.node.inputs[0].id, comp.tick))
+    # The driver suspends at tick 4 waiting for horizon > 6, while downstream
+    # `p + 1` per-tick computations at ticks 4 and 5 wait for `p@4` and `p@5`.
+    by_op = {comp.node.op: comp for comp in suspended}
+    self.assertIn('static_lookahead', by_op)
+    self.assertEqual(by_op['static_lookahead'].tick, 4)
+    self.assertEqual(
+        by_op['static_lookahead'].waiting,
+        (by_op['static_lookahead'].node.output.id, 6),
+    )
 
   def test_other_generator_that_stops_fails_the_run(self):
     @psyre_loop
@@ -986,43 +1008,32 @@ class PostCycleTest(absltest.TestCase):
         traces['static_n3'], [4, 5, 6, 7, 8, 8, 8, Bottom, Bottom, Bottom]
     )
 
-  def test_each_domain_selects_its_post_step_func(self):
+  def test_stage2_dispatches_scott_post_independently_of_graph_domain(self):
     kahn_step_func = getattr(sync_primitives.post, '_psyre_step_func')
-    scott_step_func = getattr(sync_scott_primitives.post, '_psyre_step_func')
     self.assertFalse(is_any_order_step_func(kahn_step_func))
-    self.assertTrue(is_any_order_step_func(scott_step_func))
-    for timing, domain, step_func in (
-        (Timing.SYNC, Domain.KAHN, kahn_step_func),
-        (Timing.ASYNC, Domain.KAHN, kahn_step_func),
-        (Timing.SYNC, Domain.SCOTT, scott_step_func),
+    for timing, domain in (
+        (Timing.SYNC, Domain.KAHN),
+        (Timing.ASYNC, Domain.KAHN),
+        (Timing.SYNC, Domain.SCOTT),
     ):
       with self.subTest(timing=timing, domain=domain):
         graph = build_graph(
             lambda: post(fby(0, counter())), timing=timing, domain=domain
         )
         by_op = {node.op: node for node in graph.nodes}
-        self.assertIs(by_op['post'].step_func, step_func)
-        # Both step functions are the builtin `post`, with memory; under Scott
-        # the other primitives are those of `Timing.SYNC`.
+        # Stage-1 Graph always records the timing-indexed `post` step_func.
+        self.assertIs(by_op['post'].step_func, kahn_step_func)
         self.assertTrue(by_op['post'].is_primitive('post'))
         self.assertTrue(by_op['post'].is_stateful)
+        # Stage-2 `scott.step_func_for` dispatches built-in `post` to an
+        # `any_order` per-tick kernel while leaving other primitives intact.
+        self.assertTrue(
+            is_any_order_step_func(scott.step_func_for(by_op['post']))
+        )
         self.assertIs(
-            by_op['fby'].step_func,
+            scott.step_func_for(by_op['fby']),
             getattr(sync_primitives.fby, '_psyre_step_func'),
         )
-
-  def test_builder_imports_the_scott_primitives(self):
-    # `psyre.builder` imports the modules of primitives, the Scott one
-    # included, so that its `build_graph` gives `post` the Scott step function.
-    self.assertIs(
-        getattr(builder, '_sync_scott_primitives'), sync_scott_primitives
-    )
-    graph = builder.build_graph(lambda: post(counter()), domain=Domain.SCOTT)
-    (post_node,) = [node for node in graph.nodes if node.op == 'post']
-    self.assertIs(
-        post_node.step_func,
-        getattr(sync_scott_primitives.post, '_psyre_step_func'),
-    )
 
 
 def _post_n(x: Any, n: int, chained: bool) -> Stream:

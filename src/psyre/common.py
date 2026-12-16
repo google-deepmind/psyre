@@ -916,8 +916,7 @@ def unwrap_inst_func(fn: Callable[..., Any]) -> Callable[..., Any]:
         if builder is not None and builder.timing is not None
         else Timing.SYNC
     )
-    domain = Domain.KAHN if builder is None else builder.domain
-    prim = _registered_primitive(timing, domain, prim_name)
+    prim = _registered_primitive(timing, prim_name)
     if prim is not None:
       inst = getattr(prim, '_psyre_inst_func', None)
       if inst is not None:
@@ -935,73 +934,6 @@ def prepare_scan(
         f'scan op must be callable, got {type(op).__name__}.'
     )
   return (data,), {'bin_op': raw_op}
-
-
-class RingBuffer:
-  """Strict fixed-capacity ring buffer for the `buffer` primitive.
-
-  Circular-slice invariant: live buffered items (`slot is not Bottom`) always
-  occupy the contiguous modular range `[push_idx, pull_idx) mod size`, where
-  `pull_idx` is the write (enqueue) cursor and `push_idx` is the read (dequeue)
-  cursor. Storing `Bottom` in empty/drained slots separates an empty slot from a
-  valid buffered `None` payload *and* distinguishes empty
-  (`slots[push_idx] is Bottom`) from full (`slots[pull_idx] is not Bottom`) when
-  `pull_idx == push_idx` without a separate occupancy counter.
-
-  Under `ordering='legacy'` (the default for concrete 3-arg `buffer`), both
-  `sync_primitives.buffer` and `async_primitives.buffer` write (`enqueue`) from
-  `i_stream` *before* reading (`dequeue`) to `o_stream` on each active tick, so
-  simultaneous write and read passes through on a non-full buffer and raises
-  `BufferError` on a full buffer. Under `ordering='moore'`, `dequeue` precedes
-  `enqueue` (strictly delayed; simultaneous read/write on a full buffer
-  succeeds, while simultaneous read/write on an empty buffer underflows). Under
-  `ordering='mealy'`, simultaneous read/write bypasses directly when empty and
-  otherwise dequeues before enqueuing (full-buffer simultaneous read/write
-  succeeds). `enqueue()` rejects `Absent`/`Bottom` and raises `BufferError` on
-  overflow; `dequeue()` resets the popped slot to `Bottom` and raises
-  `BufferError` on underflow so `Bottom` never escapes the buffer.
-  `pull`/`push` are compatibility aliases matching the stream-port perspective
-  (pull from `i_stream` into the buffer; push from the buffer to `o_stream`).
-  """
-
-  def __init__(self, size: int = 1):
-    if not is_int_ge(size, 1):
-      raise ValueError(f'RingBuffer size must be >= 1, got {size!r}.')
-    self.size: int = size
-    self.slots: list[Any] = [Bottom] * size
-    self.pull_idx: int = 0
-    self.push_idx: int = 0
-
-  @property
-  def is_empty(self) -> bool:
-    """Returns True when the ring buffer holds zero elements."""
-    return self.slots[self.push_idx] is Bottom
-
-  def enqueue(self, val: Any) -> None:
-    """Writes `val` at `pull_idx` and advances `pull_idx`."""
-    reject_sentinel(val, label='RingBuffer value')
-    if self.slots[self.pull_idx] is not Bottom:
-      raise BufferError(
-          f'RingBuffer overflow: enqueue into occupied slot {self.pull_idx} '
-          f'(size={self.size}).'
-      )
-    self.slots[self.pull_idx] = val
-    self.pull_idx = (self.pull_idx + 1) % self.size
-
-  def dequeue(self) -> Any:
-    """Reads `push_idx`, resets it to `Bottom`, and advances `push_idx`."""
-    val = self.slots[self.push_idx]
-    if val is Bottom:
-      raise BufferError(
-          f'RingBuffer underflow: dequeue from empty slot {self.push_idx} '
-          'before matching enqueue.'
-      )
-    self.slots[self.push_idx] = Bottom
-    self.push_idx = (self.push_idx + 1) % self.size
-    return val
-
-  pull = enqueue
-  push = dequeue
 
 
 active_builder: contextvars.ContextVar[Any] = contextvars.ContextVar(
@@ -1052,7 +984,7 @@ async def nth_active_tick(port: _StreamPort, n: int) -> int:
   `port` is its output port. The answer comes from the node's clock: on the base
   clock it is the cursor plus `n`; on a subclock it is read from the conditions
   of the steps of the clock. A tick at or past the horizon is never known, on
-  the base clock too, so the call then waits until the run ends.
+  the base clock too, so the call then waits until the horizon advances.
 
   Args:
     port: Output port of the calling step function.
@@ -1070,6 +1002,24 @@ async def nth_active_tick(port: _StreamPort, n: int) -> int:
   return await _require_scheduler('nth_active_tick()').nth_active_tick(
       port, n
   )
+
+
+async def wait_horizon(index: int) -> None:
+  """Suspends until the active Scheduler's horizon exceeds `index`.
+
+  Used by lookahead operators reading unbounded static inputs (such as
+  `sync_primitives.post`) so they pause at the current horizon instead of
+  terminating their generator.
+
+  Args:
+    index: Non-negative slot index required to lie below `horizon`.
+
+  Raises:
+    RuntimeError: Outside an active Scheduler run.
+    ValueError: If `index` is not a non-negative integer.
+  """
+  validate_non_negative_int(index, 'index')
+  await _require_scheduler('wait_horizon()').wait_horizon(index)
 
 
 def next_start_flag(
@@ -1409,10 +1359,8 @@ def require_open_arm_context(expected_kind: str, caller: str) -> BlockContext:
 reset = push_reset
 
 PrepareFn = Callable[..., tuple[tuple[Any, ...], dict[str, Any]]]
-# Primitive namespaces by timing, and by (timing, domain) for the primitives
-# whose step function differs in one domain. `_registered_primitive` looks a
-# name up under (timing, domain) first, then under timing.
-primitives_registry: dict[Timing | tuple[Timing, Domain], dict[str, Any]] = {}
+# Primitive namespaces by timing (`Timing.SYNC` and `Timing.ASYNC`).
+primitives_registry: dict[Timing, dict[str, Any]] = {}
 
 
 def is_pure_step_func(step_func: Callable[..., Any]) -> bool:
@@ -1456,12 +1404,12 @@ def get_step_func(wrapper: Any) -> Callable[..., Any] | None:
 
 
 def get_primitive_step_func(
-    timing: Timing, op: str, domain: Domain = Domain.KAHN
+    timing: Timing, op: str
 ) -> Callable[..., Any]:
   """Returns the Stage-2 step function for builtin primitive `op`."""
-  wrapper = _registered_primitive(timing, domain, op)
+  wrapper = _registered_primitive(timing, op)
   if wrapper is None:
-    raise KeyError(f'Unknown primitive {op!r} for ({timing}, {domain}).')
+    raise KeyError(f'Unknown primitive {op!r} for {timing}.')
   step = get_step_func(wrapper)
   return wrapper if step is None else step
 
@@ -1514,33 +1462,9 @@ def register_primitives(timing: Timing, module: Any) -> None:
   primitives_registry[timing] = _exported_primitives(module)
 
 
-def register_domain_primitives(
-    timing: Timing, domain: Domain, module: Any
-) -> None:
-  """Registers a primitives module for `timing` in `domain` only.
-
-  A primitive that `module` exports (the names of its `__all__` when it has
-  one, as for `register_primitives`) replaces, in `domain`, the one registered
-  for `timing`; every other primitive is taken from the module registered for
-  `timing`.
-
-  Args:
-    timing: Timing of the primitives.
-    domain: The one domain in which they apply.
-    module: Module defining them.
-  """
-  primitives_registry[timing, domain] = _exported_primitives(module)
-
-
-def _registered_primitive(timing: Timing, domain: Domain, name: str) -> Any:
-  """Returns the primitive registered as `name`, or None.
-
-  Looks `name` up under `(timing, domain)` first, then under `timing`.
-  """
-  prim = primitives_registry.get((timing, domain), {}).get(name)
-  if prim is None:
-    prim = primitives_registry.get(timing, {}).get(name)
-  return prim
+def _registered_primitive(timing: Timing, name: str) -> Any:
+  """Returns the primitive registered as `name` for `timing`, or None."""
+  return primitives_registry.get(timing, {}).get(name)
 
 
 def is_building() -> bool:
@@ -2235,7 +2159,7 @@ def make_primitive(
   def dispatch(*args, **kwargs) -> Any:
     builder = require_builder()
     timing = builder.timing or Timing.SYNC
-    prim = _registered_primitive(timing, builder.domain, name)
+    prim = _registered_primitive(timing, name)
     if prim is None:
       raise RuntimeError(
           f'{name} is not supported under Timing.{timing.name}.'

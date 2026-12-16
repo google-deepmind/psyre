@@ -28,6 +28,7 @@ from absl.testing import absltest
 
 # pylint: disable=g-importing-member,g-multiple-import
 from psyre import common
+from psyre import common_primitives
 from psyre import payload as payload_lib
 from psyre import scheduler
 from psyre import sync_primitives
@@ -1166,11 +1167,11 @@ class SyncTest(absltest.TestCase):
 
   def test_ring_buffer_bottom_slots_and_strict_bounds(self):
     with self.assertRaisesRegex(ValueError, 'size must be >= 1'):
-      common.RingBuffer(0)
+      common_primitives.RingBuffer(0)
     with self.assertRaisesRegex(ValueError, 'size must be >= 1'):
-      common.RingBuffer(True)
+      common_primitives.RingBuffer(True)
 
-    buf = common.RingBuffer(2)
+    buf = common_primitives.RingBuffer(2)
     self.assertTrue(all(slot is Bottom for slot in buf.slots))
     # Empty buffer underflows without moving push_idx or leaking Bottom.
     with self.assertRaisesRegex(BufferError, 'RingBuffer underflow'):
@@ -1208,7 +1209,7 @@ class SyncTest(absltest.TestCase):
 
     # Identity-based sentinel check tolerates objects with custom `__eq__`.
     tok = test_utils.EqAll()
-    eq_buf = common.RingBuffer(1)
+    eq_buf = common_primitives.RingBuffer(1)
     eq_buf.pull(tok)
     with self.assertRaisesRegex(BufferError, 'RingBuffer overflow'):
       eq_buf.pull(tok)

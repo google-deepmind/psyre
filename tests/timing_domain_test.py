@@ -153,7 +153,7 @@ class TimingDomainTest(absltest.TestCase):
 
     self.assertEqual(
         set(common.primitives_registry),
-        {Timing.SYNC, Timing.ASYNC, (Timing.SYNC, Domain.SCOTT)},
+        {Timing.SYNC, Timing.ASYNC},
     )
     fake = types.ModuleType('fake_primitives')
     with mock.patch.dict(common.primitives_registry):

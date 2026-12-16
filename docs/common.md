@@ -11,7 +11,7 @@ start-flag rule of stateful nodes, the request for later active ticks, and the
 `psyre.common` is the shared contract layer sitting directly above
 [`psyre.payload`](payload.md). Both Stage-1 modules (`stream`, `graph`,
 `builder`, `match`, `automaton`, `clock`, `optimization`) and Stage-2 modules
-(`sync_primitives`, `async_primitives`, `sync_scott_primitives`, `scheduler`,
+(`sync_primitives`, `async_primitives`, `scheduler`,
 `scott`) depend on `psyre.common`, while `psyre.common` avoids circular
 imports back into `stream`, `graph`, or `scheduler` by communicating through
 `ContextVar` slots (`active_builder`, `active_scheduler`) and internal
@@ -51,21 +51,18 @@ Two independent enums configure graph construction and execution. A
   `Domain.KAHN` (the default) computes them in index order, value `k + 1` after
   value `k`; `Domain.SCOTT` computes them slot by slot, in any order, value `k`
   possibly waiting for value `k + 1`.
-- **Primitive registry by timing and domain**: `primitives_registry` maps each
-  `Timing` to a primitives module (`sync_primitives` registers under
-  `Timing.SYNC`, `async_primitives` under `Timing.ASYNC`), and a
-  `(Timing, Domain)` pair to a module whose primitives replace those of the
-  timing in that domain only (`register_domain_primitives`;
-  [`sync_scott_primitives`](sync_scott_primitives.md), holding `post`,
-  registers under `(Timing.SYNC, Domain.SCOTT)`). Each `make_primitive`
-  dispatcher takes the active `GraphBuilder`'s timing (an unspecified `None`
-  timing dispatches as `Timing.SYNC`) and domain, looks the name up under
-  `(timing, domain)` first, then under `timing`, so the step function is
-  chosen when the graph is built, and raises `RuntimeError` (`'<name> is not
-  supported under Timing.<X>.'`) when no implementation is registered.
-  `unwrap_inst_func` (on a primitive dispatcher) and the optimizer's in-place
-  rewrites to `switch` / `ifthenelse` look the name up in the same way, with
-  the builder's or the graph's timing and domain (`_registered_primitive`).
+- **Primitive registry by timing**: `primitives_registry` maps each `Timing` to
+  a primitives module (`sync_primitives` registers under `Timing.SYNC`,
+  `async_primitives` under `Timing.ASYNC`). Each `make_primitive` dispatcher
+  takes the active `GraphBuilder`'s timing (an unspecified `None` timing
+  dispatches as `Timing.SYNC`), looks the name up under `timing`, and raises
+  `RuntimeError` (`'<name> is not supported under Timing.<X>.'`) when no
+  implementation is registered. Under `Domain.SCOTT`, Stage-2 execution
+  dispatches built-in `post` nodes to the per-tick kernel in
+  [`psyre.scott`](scott.md), so any Stage-1 `Graph` can execute under either
+  domain. `unwrap_inst_func` (on a primitive dispatcher) and the optimizer's
+  in-place rewrites to `switch` / `ifthenelse` look the name up by timing
+  (`_registered_primitive` / `get_primitive_step_func`).
   `require_sync_semantics` likewise tests the timing.
 - **`Domain.SCOTT` under `Timing.SYNC` only**:
   `require_implemented_domain(timing, domain)` raises `NotImplementedError` for
@@ -229,9 +226,8 @@ run.'` when there is no active scheduler, `'nth_active_tick() requires a
 Domain.SCOTT run.'` when it runs no Scott engine, and a message naming
 `@psyre_loop(any_order=True)` for any other port. In a `Domain.SCOTT` run, an
 `n` that is not an integer >= 1 raises `ValueError`
-(`'n must be an integer >= 1, got <n>.'`). `post` calls it, and is registered
-for `Domain.SCOTT` only
-([`sync_scott_primitives`](sync_scott_primitives.md)).
+(`'n must be an integer >= 1, got <n>.'`). `post` calls it when executed by
+[`psyre.scott`](scott.md).
 
 ## Public API Reference
 
@@ -246,12 +242,9 @@ for `Domain.SCOTT` only
   `require_timing_and_domain(caller: str, timing: Any, domain: Any, *, timing_may_be_none: bool = False, forwards_kwargs: bool = False) -> None`.
 - `logger`: Module logger `'psyre'` *(re-exported from `psyre`)*.
 - `BOOL_PRODUCER_OPS`, `BOOL_BINARY_OPS`, `BOOL_DOMAIN`, `TagKey`, `PrepareFn`,
-  `primitives_registry: dict[Timing | tuple[Timing, Domain], dict[str, Any]]`.
+  `primitives_registry: dict[Timing, dict[str, Any]]`.
 - `register_primitives(timing: Timing, module: Any) -> None`
   *(re-exported from `psyre`)*.
-- `register_domain_primitives(timing: Timing, domain: Domain, module: Any) -> None`:
-  Registers `module` under `(timing, domain)`; its primitives replace those
-  registered for `timing`, in `domain` only.
 
 ### Thunks, Tags & Validation
 
@@ -303,6 +296,8 @@ for `Domain.SCOTT` only
   tick after the cursor of `port` at which its node is active, under
   `Domain.SCOTT` only (see
   [Later Active Ticks](#later-active-ticks-nth_active_tick)).
+- `async def wait_horizon(index: int) -> None`: Suspends until the active
+  scheduler's horizon exceeds `index`.
 - `next_start_flag(pending: bool, reset_values: Iterable[Any]) -> tuple[bool | object, bool]`:
   Returns `(flag, pending)` for one tick of a stateful node (see
   [Start Flag](#start-flag-of-stateful-nodes-next_start_flag)).
@@ -327,8 +322,7 @@ for `Domain.SCOTT` only
 All 22 built-in stream combinators expose attached `inspect.Signature` objects
 matching their Stage-1 keyword parameter names and dispatch dynamically to the
 active `GraphBuilder`'s registered `Timing` implementation (`sync_primitives`
-or `async_primitives`; `post` from `sync_scott_primitives` under
-`Timing.SYNC` + `Domain.SCOTT`):
+or `async_primitives`):
 
 `buffer`, `counter`, `current`, `fby`, `ifthenelse`, `is_`, `is_not`, `merge`,
 `morph`, `pack_stream`, `post`, `pre`, `prefix_sum`, `scan`, `shift_reg`,
@@ -338,6 +332,5 @@ or `async_primitives`; `post` from `sync_scott_primitives` under
 
 - [`psyre.payload`](payload.md) — First-order payload validation and `CombCallPlan`
 - [`psyre.sync_primitives`](sync_primitives.md) and [`psyre.async_primitives`](async_primitives.md) — Stage-2 kernel implementations
-- [`psyre.sync_scott_primitives`](sync_scott_primitives.md) — The `post` of `Timing.SYNC` + `Domain.SCOTT`, registered by domain
 - [`psyre.builder`](builder.md) — Stage-1 `GraphBuilder` and `lower_resets`
-- [`psyre.scott`](scott.md) — Scott-domain engine for `Timing.SYNC` + `Domain.SCOTT`, which answers `nth_active_tick`
+- [`psyre.scott`](scott.md) — Scott-domain engine, which dispatches per-tick `post` and answers `nth_active_tick`

@@ -11,37 +11,75 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Timing-independent pure combinational Psyre stream primitives.
+"""Timing-independent Psyre stream primitives shared by SYNC and ASYNC.
 
-Re-exported by both `psyre.sync_primitives` and `psyre.async_primitives` so
-stateless `@psyre_comb` and PyTree packing primitives are defined
-once and shared identically across `Timing.SYNC` and `Timing.ASYNC`.
+Defines all stateless `@psyre_comb` / PyTree-packing primitives, `RingBuffer`,
+`buffer_step`, and the stateful / same-clock kernels (`switch`, `fby`, `pre`,
+`morph`, `current`, `counter`, `prefix_sum`, `scan`, `post`) shared verbatim
+across `Timing.SYNC` (`psyre.sync_primitives`) and `Timing.ASYNC`
+(`psyre.async_primitives`). Under `Timing.ASYNC`, streams never emit `Absent`,
+so every `is Absent` check in the shared stateful kernels is a never-taken
+pointer-identity check.
 """
 
+import collections
+from collections.abc import AsyncGenerator
 from typing import Any
 
 # pylint: disable=g-importing-member,g-multiple-import
 from psyre.common import (
+    Absent,
+    Bottom,
+    UNSET,
     emit_comb_node,
     make_comb_step_func,
     mark_builtin_scalar_op,
+    prepare_counter,
+    prepare_current,
+    prepare_fby,
+    prepare_morph,
+    prepare_post,
+    prepare_pre,
+    prepare_prefix_sum,
+    prepare_scan,
+    prepare_switch,
     psyre_comb,
+    psyre_loop,
+    psyre_sequ,
+    pull,
+    pull_all,
+    reject_sentinel,
+    wait_horizon,
 )
 from psyre.payload import (
     DynamicSlot,
     PyTreeSpec,
     compile_pytree_spec,
+    is_int_ge,
     validate_positive_int,
 )
-from psyre.stream import resolve_stream, wrap_const_literals
+from psyre.stream import StreamPort, resolve_stream, wrap_const_literals
 
 # pylint: enable=g-importing-member,g-multiple-import
 
 __all__ = (
+    'RingBuffer',
+    'buffer_step',
+    'counter',
+    'current',
+    'fby',
+    'fby_step',
+    'fby_step_1',
     'ifthenelse',
     'is_',
     'is_not',
+    'morph',
     'pack_stream',
+    'post',
+    'pre',
+    'prefix_sum',
+    'scan',
+    'switch',
     'to_bool',
     'to_float',
     'to_int',
@@ -137,3 +175,397 @@ def unpack_stream(stream: Any, spec: Any, *, name: str = '') -> Any:
   )
   leaves = (emitted,) if tree_spec.num_leaves == 1 else emitted
   return tree_spec.unflatten(leaves)
+
+
+class RingBuffer:
+  """Strict fixed-capacity ring buffer for `buffer_step`.
+
+  Circular-slice invariant: live buffered items (`slot is not Bottom`) always
+  occupy the contiguous modular range `[push_idx, pull_idx) mod size`, where
+  `pull_idx` is the write (enqueue) cursor and `push_idx` is the read (dequeue)
+  cursor. Storing `Bottom` in empty/drained slots separates an empty slot from a
+  valid buffered `None` payload *and* distinguishes empty
+  (`slots[push_idx] is Bottom`) from full (`slots[pull_idx] is not Bottom`) when
+  `pull_idx == push_idx` without a separate occupancy counter.
+
+  Under `ordering='legacy'` (the default for concrete 3-arg `buffer`),
+  `buffer_step` writes (`enqueue`) from `i_stream` *before* reading (`dequeue`)
+  to `o_stream` on each active tick, so simultaneous write and read passes
+  through on a non-full buffer and raises `BufferError` on a full buffer. Under
+  `ordering='moore'`, `dequeue` precedes `enqueue` (strictly delayed;
+  simultaneous read/write on a full buffer succeeds, while simultaneous
+  read/write on an empty buffer underflows). Under `ordering='mealy'`,
+  simultaneous read/write bypasses directly when empty and otherwise dequeues
+  before enqueuing (full-buffer simultaneous read/write succeeds). `enqueue()`
+  rejects `Absent`/`Bottom` and raises `BufferError` on overflow; `dequeue()`
+  resets the popped slot to `Bottom` and raises `BufferError` on underflow so
+  `Bottom` never escapes the buffer. `pull`/`push` are compatibility aliases
+  matching the stream-port perspective (pull from `i_stream` into the buffer;
+  push from the buffer to `o_stream`).
+  """
+
+  def __init__(self, size: int = 1):
+    if not is_int_ge(size, 1):
+      raise ValueError(f'RingBuffer size must be >= 1, got {size!r}.')
+    self.size: int = size
+    self.slots: list[Any] = [Bottom] * size
+    self.pull_idx: int = 0
+    self.push_idx: int = 0
+
+  @property
+  def is_empty(self) -> bool:
+    """Returns True when the ring buffer holds zero elements."""
+    return self.slots[self.push_idx] is Bottom
+
+  def enqueue(self, val: Any) -> None:
+    """Writes `val` at `pull_idx` and advances `pull_idx`."""
+    reject_sentinel(val, label='RingBuffer value')
+    if self.slots[self.pull_idx] is not Bottom:
+      raise BufferError(
+          f'RingBuffer overflow: enqueue into occupied slot {self.pull_idx} '
+          f'(size={self.size}).'
+      )
+    self.slots[self.pull_idx] = val
+    self.pull_idx = (self.pull_idx + 1) % self.size
+
+  def dequeue(self) -> Any:
+    """Reads `push_idx`, resets it to `Bottom`, and advances `push_idx`."""
+    val = self.slots[self.push_idx]
+    if val is Bottom:
+      raise BufferError(
+          f'RingBuffer underflow: dequeue from empty slot {self.push_idx} '
+          'before matching enqueue.'
+      )
+    self.slots[self.push_idx] = Bottom
+    self.push_idx = (self.push_idx + 1) % self.size
+    return val
+
+  pull = enqueue
+  push = dequeue
+
+
+@psyre_loop(prepare=prepare_switch)
+async def switch(o_stream, s_stream, *arm_streams, lookup):
+  """Selects among same-clock streams using a selector stream."""
+  vals = await pull_all(s_stream, *arm_streams)
+  o_stream.push(
+      Absent
+      if any(val is Absent for val in vals)
+      else vals[1 + lookup(vals[0])]
+  )
+
+
+async def buffer_step(
+    o_stream: StreamPort,
+    i_stream: StreamPort,
+    i_p_stream: StreamPort,
+    o_p_stream: StreamPort,
+    *,
+    size: int = 1,
+    ordering: str = 'legacy',
+    emit_absent: bool = True,
+) -> AsyncGenerator[None, Any]:
+  """Shared bounded FIFO kernel for `Timing.SYNC` and `Timing.ASYNC`."""
+  buf = RingBuffer(size)
+  while True:
+    start = yield
+    if emit_absent and start is Absent:
+      i_stream.skip_absent()
+      i_p_stream.skip_absent()
+      o_p_stream.skip_absent()
+      o_stream.push(Absent)
+      continue
+    write_p, read_p = await pull_all(i_p_stream, o_p_stream)
+    if start:
+      buf = RingBuffer(size)
+    do_write = write_p is not Absent and bool(write_p)
+    do_read = read_p is not Absent and bool(read_p)
+    if ordering == 'mealy' and do_write and do_read and buf.is_empty:
+      o_stream.push(await pull(i_stream))
+    elif ordering in ('moore', 'mealy'):
+      if do_read:
+        o_stream.push(buf.dequeue())
+      elif emit_absent:
+        o_stream.push(Absent)
+      if do_write:
+        buf.enqueue(await pull(i_stream))
+      elif emit_absent:
+        i_stream.skip_absent()
+    else:
+      if do_write:
+        buf.enqueue(await pull(i_stream))
+      elif emit_absent:
+        i_stream.skip_absent()
+      if do_read:
+        o_stream.push(buf.dequeue())
+      elif emit_absent:
+        o_stream.push(Absent)
+
+
+async def fby_step_1(
+    o_stream: StreamPort,
+    i_stream: StreamPort | None,
+    j_stream: StreamPort,
+) -> AsyncGenerator[None, Any]:
+  """Delays `j_stream` by 1 active tick, initialized from `i_stream`.
+
+  When the start/reset signal is `Absent`, skips `i_stream` (if present),
+  pushes `Absent` to `o_stream`, and skips `j_stream` without updating state.
+  Otherwise, loads `i_stream` (or `None` for `pre`) on start/reset, pushes the
+  held state to `o_stream`, and updates state from `j_stream`.
+
+  Args:
+    o_stream: Output stream receiving the delayed values (or `Absent`).
+    i_stream: Initial value stream sampled on start/reset, or `None` for `pre`.
+    j_stream: Input stream delayed by 1 active tick.
+
+  Yields:
+    None at each tick while receiving the start/reset flag (`bool` or `Absent`).
+  """
+  state: Any = Bottom
+  while True:
+    start = yield
+    if start is Absent:
+      if i_stream is not None:
+        i_stream.skip_absent()
+      o_stream.push(Absent)
+      j_stream.skip_absent()
+      continue
+    if start:
+      state = None if i_stream is None else await pull(i_stream)
+    elif i_stream is not None:
+      i_stream.skip()
+    o_stream.push(state)
+    state = await pull(j_stream)
+
+
+async def fby_step(
+    o_stream: StreamPort,
+    i_stream: StreamPort | None,
+    j_stream: StreamPort,
+    *,
+    n: int = 1,
+) -> AsyncGenerator[None, Any]:
+  """Delays `j_stream` by `n` active ticks, initialized from `i_stream`.
+
+  Equivalent to `n` chained synchronous 1-stage `fby`/`pre` delays sharing the
+  same `i_stream` (or `None` for `pre`) and reset signal, preserving `Absent`
+  ticks without corrupting stage state and deferring the first `n - 1` pulls of
+  `j_stream`.
+
+  Args:
+    o_stream: Output stream receiving the delayed values (or `Absent`).
+    i_stream: Initial value stream sampled on start/reset, or `None` for `pre`.
+    j_stream: Input stream delayed by `n` active ticks.
+    n: Number of delay stages (`n >= 1`).
+
+  Yields:
+    None at each tick while receiving the start/reset flag (`bool` or `Absent`).
+  """
+  # O(1)-per-tick and O(n)-space equivalent of `n` chained `fby_step_1` stages:
+  # - `absent_after`: run-length-encoded deque storing the count of contiguous
+  #   deferred `Absent` ticks following each queued active tick (`len <= n`),
+  #   keeping `j_stream.skip_absent()` behind the `n - 1` active-tick lag.
+  # - `init_held`/`rem`: active reset fill counter emitting `init_held` for `n`
+  #   active ticks after start or any reset before releasing `state`.
+  # - `state`: tail register emitted once `rem == 0`.
+  absent_after: collections.deque[int] = collections.deque()
+  init_held: Any = Bottom
+  state: Any = Bottom
+  rem = 0
+
+  while True:
+    start = yield
+    if start is Absent:
+      if i_stream is not None:
+        i_stream.skip_absent()
+      o_stream.push(Absent)
+      if absent_after:
+        # Defer the `Absent` skip until buffered active ticks drain past `j`.
+        absent_after[-1] += 1
+      else:
+        j_stream.skip_absent()
+      continue
+    if start:
+      init_held = None if i_stream is None else await pull(i_stream)
+      rem = n
+    elif i_stream is not None:
+      i_stream.skip()
+    if rem > 0:
+      rem -= 1
+      o_stream.push(init_held)
+    else:
+      o_stream.push(state)
+    absent_after.append(0)
+    if len(absent_after) == n:
+      # Lag of `n - 1` active ticks is full: advance `state` by one `j` tick
+      # and drain any contiguous deferred `Absent` ticks immediately behind it.
+      deferred_absents = absent_after.popleft()
+      state = await pull(j_stream)
+      for _ in range(deferred_absents):
+        j_stream.skip_absent()
+
+
+@psyre_loop(prepare=prepare_fby, stateful=True)
+def fby(o_stream, i_stream, j_stream, *, n: int = 1):
+  """Followed-by delay node equivalent to n chained `fby` stages."""
+  if n == 1:
+    return fby_step_1(o_stream, i_stream, j_stream)
+  return fby_step(o_stream, i_stream, j_stream, n=n)
+
+
+@psyre_loop(prepare=prepare_pre, stateful=True)
+def pre(o_stream, i_stream, *, n: int = 1):
+  """Stateful delay node equivalent to n chained `pre` stages."""
+  if n == 1:
+    return fby_step_1(o_stream, None, i_stream)
+  return fby_step(o_stream, None, i_stream, n=n)
+
+
+@psyre_loop(prepare=prepare_morph)
+async def morph(
+    o_stream: StreamPort,
+    i_stream: StreamPort,
+    j_stream: StreamPort,
+    *,
+    n: int = 1,
+) -> AsyncGenerator[None, Any]:
+  """Emits `i_stream` for `n` active ticks after start/reset, then `j_stream`."""
+  rem = n
+  while True:
+    start = yield
+    if start is Absent:
+      o_stream.push(Absent)
+      i_stream.skip_absent()
+      j_stream.skip_absent()
+      continue
+    if start:
+      rem = n
+    if rem > 0:
+      rem -= 1
+      o_stream.push(await pull(i_stream))
+      j_stream.skip()
+    else:
+      o_stream.push(await pull(j_stream))
+      i_stream.skip()
+
+
+@psyre_loop(prepare=prepare_current)
+async def current(o_stream, b_stream, i_stream, default_stream):
+  """Sample-and-hold latch projecting `i_stream` onto `b_stream`'s clock.
+
+  Enforced statically by mandatory `psyre.clock.check_clocks`:
+  `clk(b_stream) == clk(default_stream) == clk(o_stream)` and
+  `clk(b_stream).is_prefix_of(clk(i_stream))`. Under `Timing.ASYNC`,
+  `lower_resets` lifts any strictly slower `i_stream` via nested `merge` +
+  presence gating before Stage-2 execution.
+  """
+  memory: Any = Bottom
+  while True:
+    start = yield
+    if start is Absent:
+      b_stream.skip_absent()
+      i_stream.skip_absent()
+      default_stream.skip_absent()
+      o_stream.push(Absent)
+      continue
+    b_val = await pull(b_stream)
+    if start:
+      memory = await pull(default_stream)
+    else:
+      default_stream.skip()
+    if b_val:
+      i_val = await pull(i_stream)
+      if i_val is not Absent:
+        memory = i_val
+      o_stream.push(memory)
+    else:
+      o_stream.push(memory)
+      i_stream.skip()
+
+
+@psyre_sequ(prepare=prepare_counter, static_literals=False)
+def counter(init_val, tick_val=True, max_val=UNSET, mod_val=UNSET):
+  """Resettable integer counter enabled by `tick_val` from `init_val`."""
+  has_max = max_val is not UNSET
+  has_mod = mod_val is not UNSET
+  if has_mod:
+    if has_max and max_val is not None:
+      raise ValueError('counter cannot specify both max_val and mod_val.')
+    if init_val < 0:
+      raise ValueError(
+          'counter start must be non-negative when mod_val is set, '
+          f'got {init_val!r}.'
+      )
+  cur = init_val
+  while True:
+    if has_mod and mod_val is not None:
+      if isinstance(mod_val, bool) or mod_val <= 0:
+        raise ValueError(f'counter mod_val must be positive, got {mod_val!r}.')
+      cur = cur % mod_val
+    elif has_max and max_val is not None:
+      cur = min(cur, max_val)
+    out = cur
+    if tick_val:
+      cur = cur + 1
+    sent = yield out
+    if has_mod:
+      _, tick_val, _, mod_val = sent
+    elif has_max:
+      _, tick_val, max_val = sent
+    else:
+      _, tick_val = sent
+
+
+@psyre_sequ(prepare=prepare_prefix_sum, static_literals=False)
+def prefix_sum(data_val, init_val=UNSET):
+  """Resettable running sum of `data_val`, optionally seeded by `init_val`."""
+  has_init = init_val is not UNSET
+  acc = init_val + data_val if has_init else data_val
+  while True:
+    sent = yield acc
+    data_val = sent[0] if has_init else sent
+    acc = acc + data_val
+
+
+@psyre_sequ(
+    prepare=prepare_scan, static_argnames=('bin_op',), static_literals=False
+)
+def scan(data_val, *, bin_op):
+  """Applies binary stream operator bin_op cumulatively across data_val."""
+  acc = data_val
+  while True:
+    data_val = yield acc
+    acc = bin_op(acc, data_val)
+
+
+@psyre_loop(prepare=prepare_post)
+async def post(o_stream, i_stream, *, n: int = 1):
+  """Post node equivalent to n chained `post` stages."""
+  # `post` stays stateful (`async def` generator) so `lower_resets` delivers
+  # `start is Absent` on inactive `SYNC` ticks and `primed` persists across
+  # ticks. Lookahead crosses reset boundaries without rewinding `i_stream`
+  # (rewinding to `o_stream.index` and re-skipping `n` active ticks lands on
+  # the exact slot `i_stream` already occupies under both `SYNC` and `ASYNC`).
+  is_static = i_stream.stream.static
+  primed = False
+  while True:
+    start = yield
+    if start is Absent:
+      o_stream.push(Absent)
+      continue
+    if is_static:
+      if not primed:
+        primed = True
+        i_stream.index += n
+      await wait_horizon(i_stream.index)
+      o_stream.push(await pull(i_stream))
+      continue
+    if not primed:
+      primed = True
+      for _ in range(n):
+        while (await pull(i_stream)) is Absent:
+          pass
+    while (i_val := await pull(i_stream)) is Absent:
+      pass
+    o_stream.push(i_val)

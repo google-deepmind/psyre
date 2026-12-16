@@ -87,7 +87,6 @@ from psyre.clock_solver import (
 from psyre.common import (
     ArmScope,
     CapturedEnv,
-    Domain,
     Timing,
     WhenSelector,
     active_builder,
@@ -1608,15 +1607,14 @@ def lower_buffers(
     return graph
 
   timing = graph.timing or Timing.SYNC
-  domain = graph.domain or Domain.KAHN
   lowered = graph.clone_unfinalized()
   builder = GraphBuilder(graph=lowered)
   start_idx = len(lowered.nodes)
   orig_cloned = list(lowered.nodes)
   helper = _LoweringHelper(graph, lowered, clocks)
 
-  conc_buf_step = get_primitive_step_func(timing, 'buffer', domain)
-  conc_sr_step = get_primitive_step_func(timing, 'shift_reg', domain)
+  conc_buf_step = get_primitive_step_func(timing, 'buffer')
+  conc_sr_step = get_primitive_step_func(timing, 'shift_reg')
 
   def _resolve_pred_on(
       target_clk: Clock,

@@ -39,7 +39,6 @@ from typing import Any
 # pylint: disable=g-importing-member,g-multiple-import
 from psyre import async_primitives as _async_primitives  # pylint: disable=unused-import
 from psyre import sync_primitives as _sync_primitives  # pylint: disable=unused-import
-from psyre import sync_scott_primitives as _sync_scott_primitives  # pylint: disable=unused-import
 from psyre.clock import (
     BASE_CLOCK,
     Clock,
@@ -87,7 +86,6 @@ from psyre.common import (
     MergeSelector,
     PrepareFn,
     Timing,
-    UNREADY,
     WhenSelector,
     active_builder,
     active_scheduler,
@@ -104,7 +102,7 @@ from psyre.common import (
     merge,
     node_scope_stack,
     prefix_stack,
-    pull,
+    pull_all,
     require_implemented_domain,
     require_timing_and_domain,
     reset_stack,
@@ -150,12 +148,7 @@ async def _reset_latch_step(
       continue
     if start:
       pending = False
-    c_val = curr_stream.try_pull_ready()
-    if c_val is UNREADY:
-      c_val = await pull(curr_stream)
-    s_val = sel_stream.try_pull_ready()
-    if s_val is UNREADY:
-      s_val = await pull(sel_stream)
+    c_val, s_val = await pull_all(curr_stream, sel_stream)
     if c_val is Absent or s_val is Absent:
       o_stream.push(Absent)
       continue

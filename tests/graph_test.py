@@ -29,6 +29,7 @@ import psyre
 from psyre import async_primitives
 from psyre import clock
 from psyre import common
+from psyre import common_primitives
 from psyre import math as psyre_math
 from psyre import optimization
 from psyre import payload
@@ -2979,7 +2980,7 @@ class GraphTest(absltest.TestCase):
     self.assertIn('fby', common.primitives_registry[Timing.SYNC])
 
     # `RingBuffer.enqueue`/`dequeue` work alongside `pull`/`push` aliases.
-    rb = common.RingBuffer(2)
+    rb = common_primitives.RingBuffer(2)
     rb.enqueue('a')
     self.assertEqual(rb.dequeue(), 'a')
 
