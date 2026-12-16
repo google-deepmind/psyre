@@ -27,6 +27,7 @@ from psyre.common import (
     Bottom,
     Domain,
     Timing,
+    auto,
     buffer,
     counter,
     current,
@@ -186,7 +187,7 @@ class IncrementalEquivalenceTest(absltest.TestCase):
       r = Stream(P('0(1.1.0)*'))
       return {
           'buf_concrete': buffer(when(w, src), w, r, size=4),
-          'buf_abstract': buffer(when(w, src), to=P('0(1.1.0)*')),
+          'buf_abstract': auto(when(w, src), to=P('0(1.1.0)*')),
           'sreg': shift_reg(src, stages=2),
       }
 
@@ -197,16 +198,16 @@ class IncrementalEquivalenceTest(absltest.TestCase):
           m.out = counter(10)
         with case(False):
           m.out = counter(100)
-      with automaton(init='up') as auto:
+      with automaton(init='up') as aut:
         with state('up'):
           cnt = counter(0)
-          auto.out = cnt
+          aut.out = cnt
           until(cnt >= 2, 'down')
         with state('down'):
           cnt = counter(10)
-          auto.out = cnt
+          aut.out = cnt
           until(cnt >= 11, 'up')
-      return {'match': m.out, 'auto': auto.out}
+      return {'match': m.out, 'auto': aut.out}
 
     def prog_setitem() -> tuple[Stream, Stream]:
       @psyre_comb
@@ -933,13 +934,13 @@ class PullOnDemandScottTest(absltest.TestCase):
     calls.clear()
 
     def prog_automaton() -> Stream:
-      with automaton(init='stay') as auto:
+      with automaton(init='stay') as aut:
         with state('stay'):
-          auto.out = record_a(counter(0))
+          aut.out = record_a(counter(0))
           until(Stream(False), 'unreachable')
         with state('unreachable'):
-          auto.out = record_b(counter(0))
-      return auto.out
+          aut.out = record_b(counter(0))
+      return aut.out
 
     self.assertEqual(
         Scheduler.run(

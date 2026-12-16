@@ -271,7 +271,7 @@ def format_stream_step(
 ) -> str:
   """Formats a dependent stream sampling step in unified Psyre clock syntax."""
   if not values:
-    return 'base' if negated else 'f*'
+    return 'base' if negated else '(f)*'
   if is_boolean and not negated and len(values) == 1:
     ((_, truth),) = tuple(values)
     return f'clock({sel_label})' if truth else f'clock(~{sel_label})'
@@ -476,7 +476,7 @@ def as_clock_expr(value: Any) -> ClockExpr:
 
 
 def chain_clocks(*items: Any) -> ClockExpr:
-  """Composes clock expressions left-to-right with `base`/f* normalization."""
+  """Composes clock expressions left-to-right with `base`/`(f)*` normalization."""
   flat: list[ClockExpr] = []
   for raw in items:
     expr = as_clock_expr(raw)

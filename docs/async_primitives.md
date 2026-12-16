@@ -2,14 +2,14 @@
 
 Asynchronous Kahn Process Network (`Timing.ASYNC`) Stage-2 primitive kernels
 implementing the 5 dense, `Absent`-free rate-changing operators (`when`,
-`whennot`, `merge`, `buffer`, `shift_reg`) and re-exporting all 19
+`whennot`, `merge`, `buffer`, `shift_reg`) and re-exporting all 20
 timing-independent kernels directly from
 [`psyre.common_primitives`](common_primitives.md).
 
 ## Overview & Role
 
 `psyre.async_primitives` provides the `Timing.ASYNC` implementations of Psyre's
-22 reactive primitives and registers itself at import time via
+23 reactive primitives and registers itself at import time via
 `register_primitives(Timing.ASYNC, sys.modules[__name__])`. It depends only on
 `psyre.common` and `psyre.common_primitives` (no dependency on
 `psyre.sync_primitives`).
@@ -37,13 +37,13 @@ diverge at finite `horizon`.
 
 ### Shared Kernels via Direct Re-Export
 
-19 of the 24 exported symbols are **re-exported directly from
+20 of the 25 exported symbols are **re-exported directly from
 [`psyre.common_primitives`](common_primitives.md)** with zero duplication:
 
 - **Stateless combinational & PyTree packing** (8): `ifthenelse`, `is_`,
   `is_not`, `pack_stream`, `to_bool`, `to_float`, `to_int`, and
   `unpack_stream`.
-- **Stateful & same-clock kernels** (11): `counter`, `current`, `fby`,
+- **Stateful & same-clock kernels** (12): `auto`, `counter`, `current`, `fby`,
   `fby_step`, `fby_step_1`, `morph`, `post`, `pre`, `prefix_sum`, `scan`, and
   `switch`.
 
@@ -80,7 +80,7 @@ implementations because they alter token counts instead of emitting `Absent`:
 
 ## Public API Reference
 
-All 24 symbols in `psyre.async_primitives.__all__`:
+All 25 symbols in `psyre.async_primitives.__all__`:
 
 - **KPN-specific implementations**:
   - `when(o_stream, c_stream, i_stream, *, selector=None)`
@@ -89,7 +89,7 @@ All 24 symbols in `psyre.async_primitives.__all__`:
   - `buffer(o_stream, i_stream, i_p_stream, o_p_stream, *, size=1, ordering='legacy')`
   - `shift_reg(o_stream, i_stream, present_stream=None, *, stages=1)`
 - **Re-exported from [`psyre.common_primitives`](common_primitives.md)**:
-  - `ifthenelse`, `is_`, `is_not`, `pack_stream`, `to_bool`, `to_float`,
+  - `auto`, `ifthenelse`, `is_`, `is_not`, `pack_stream`, `to_bool`, `to_float`,
     `to_int`, `unpack_stream`, `counter`, `current`, `fby`, `fby_step`,
     `fby_step_1`, `morph`, `post`, `pre`, `prefix_sum`, `scan`, `switch`.
 

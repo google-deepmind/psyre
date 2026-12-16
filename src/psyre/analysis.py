@@ -53,9 +53,9 @@ class CausalityError(RuntimeError):
     super().__init__(f'Instantaneous causality cycle detected: {chain}')
 
 
-def _abstract_buffer_plan(node: Node, clocks: Any) -> Any:
-  """Returns inferred `BufferPlan` for an abstract `buffer`, or `None`."""
-  if clocks is None or not node.is_abstract_buffer():
+def _auto_buffer_plan(node: Node, clocks: Any) -> Any:
+  """Returns inferred `BufferPlan` for an `auto` node, or `None`."""
+  if clocks is None or not node.is_auto():
     return None
   if isinstance(clocks, Mapping):
     return clocks.get(node.id)
@@ -101,7 +101,7 @@ def node_instantaneous_inputs(
     domain: Domain = Domain.KAHN,
 ) -> Sequence[Any]:
   """Returns streams read instantaneously by `node` given optional `clocks`."""
-  plan = _abstract_buffer_plan(node, clocks)
+  plan = _auto_buffer_plan(node, clocks)
   if plan is not None:
     base_inputs = (
         node.resets
@@ -228,7 +228,7 @@ def _find_nonpositive_delay_cycle(
     delay = int(node.kwargs.get('n', 1))
     is_fby = node.is_primitive('fby')
     is_post = node.is_primitive('post')
-    plan = _abstract_buffer_plan(node, clocks)
+    plan = _auto_buffer_plan(node, clocks)
     if node.is_primitive('pre'):
       base_w = delay
     elif is_post:
@@ -298,7 +298,7 @@ def find_instantaneous_cycle(
     domain: Domain in which edges are classified (see
       `Node.instantaneous_input_streams`); defaults to `graph.domain`.
     clocks: Optional `ClockAnalysis` enabling cycle-breaking recognition of
-      strictly Moore / shift-register abstract `buffer` nodes.
+      strictly Moore / shift-register `auto` nodes.
 
   Returns:
     A non-empty tuple of `Node`s forming an elementary non-causal cycle
@@ -327,7 +327,7 @@ def check_causality(
     domain: Domain in which edges are classified (see
       `Node.instantaneous_input_streams`); defaults to `graph.domain`.
     clocks: Optional `ClockAnalysis` enabling cycle-breaking recognition of
-      strictly Moore / shift-register abstract `buffer` nodes.
+      strictly Moore / shift-register `auto` nodes.
 
   Raises:
     RuntimeError: If `graph` has not been finalized.
@@ -348,7 +348,7 @@ def topological_sort(
     domain: Domain in which edges are classified (see
       `Node.instantaneous_input_streams`); defaults to `graph.domain`.
     clocks: Optional `ClockAnalysis` enabling cycle-breaking recognition of
-      strictly Moore / shift-register abstract `buffer` nodes.
+      strictly Moore / shift-register `auto` nodes.
 
   Returns:
     All `Node`s of `graph` ordered so every instantaneous predecessor precedes
@@ -381,7 +381,7 @@ def causal_node_order(
     domain: Domain in which edges are classified (see
       `Node.instantaneous_input_streams`); defaults to `graph.domain`.
     clocks: Optional `ClockAnalysis` or `Mapping[int, BufferPlan]` enabling
-      cycle-breaking recognition of Moore / shift-register abstract `buffer`s.
+      cycle-breaking recognition of Moore / shift-register `auto` nodes.
 
   Returns:
     Tuple of all `Node`s in `graph` starting with the peeled causal prefix.

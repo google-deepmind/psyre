@@ -15,7 +15,7 @@
 
 import enum
 import types
-from typing import Any
+from typing import Any, NamedTuple
 from unittest import mock
 
 from absl.testing import absltest
@@ -24,7 +24,14 @@ import psyre
 # pylint: disable=g-importing-member,g-multiple-import
 from psyre.analysis import CausalityError, check_causality, topological_sort
 from psyre.builder import build_graph, requires_clock_analysis
-from psyre.clock import BASE_CLOCK, Clock, ClockError, ClockStep, check_clocks
+from psyre.clock import (
+    BASE_CLOCK,
+    Clock,
+    ClockError,
+    ClockStep,
+    _ClockAnalyzer,
+    check_clocks,
+)
 from psyre.clock_expr import (
     BASE_CLOCK_EXPR,
     ClockEqConstraint,
@@ -44,10 +51,12 @@ from psyre.clock_expr import (
     is_clock_expr_like,
     with_clock,
 )
+from psyre.clock_lowering import lower_buffers
 from psyre.common import (
     Absent,
     Domain,
     Timing,
+    auto,
     buffer,
     counter,
     current,
@@ -55,6 +64,7 @@ from psyre.common import (
     merge,
     post,
     pre,
+    psyre_node,
     reset,
     shift_reg,
     when,
@@ -65,6 +75,7 @@ from psyre.match import case, match
 from psyre.optimization import eliminate_dead_code
 from psyre.periodic_clock import ALWAYS_FALSE, ALWAYS_TRUE, P, delay, every
 from psyre.scheduler import Scheduler
+from psyre.scott import RuntimeEngine
 from psyre.stream import Stream
 from psyre.trace import present_values
 
@@ -94,13 +105,13 @@ class ClockExprTest(absltest.TestCase):
     self.assertEqual(str(s_fast), 'clock(fast)')
     self.assertEqual(str(s_slow), 'clock(~fast)')
 
-    # Spine chaining drops `base`, absorbs `f*`, and fuses adjacent periods.
+    # Spine chaining drops `base`, absorbs `(f)*`, and fuses adjacent periods.
     spine = delay(3) >> b1 >> P('(tf)*') >> every(2, 1)
-    self.assertEqual(str(spine), 'f3t* >> ?b >> (f2tf)*')
+    self.assertEqual(str(spine), 'f3(t)* >> ?b >> (f2tf)*')
     self.assertEqual(BASE_CLOCK >> P('(tf)*'), P('(tf)*'))
     self.assertEqual(delay(2) >> BASE_CLOCK, delay(2))
     self.assertEqual(BASE_CLOCK_EXPR >> b1, b1)
-    self.assertEqual(b1 >> P('f*'), P('f*'))
+    self.assertEqual(b1 >> P('(f)*'), P('(f)*'))
 
     # Equality/hash symmetry & transitivity across Base/Periodic forms.
     all_true_expr = PeriodicClockExpr(ALWAYS_TRUE)
@@ -140,7 +151,7 @@ class ClockExprTest(absltest.TestCase):
     self.assertEqual(step >> delay(1), clock(c) >> delay(1))
     self.assertEqual(delay(1) >> step, delay(1) >> clock(c))
     self.assertEqual(
-        PeriodicClockExpr(P('ft*')) >> step, delay(1) >> clock(c)
+        PeriodicClockExpr(P('f(t)*')) >> step, delay(1) >> clock(c)
     )
     # `Stream(BASE_CLOCK_EXPR)` yields constant True; non-periodic `ClockExpr`
     # values are rejected as stream payloads.
@@ -199,13 +210,13 @@ class ClockExprTest(absltest.TestCase):
       x = counter(1, name='x')
       dead = with_clock(x + 99, clock(c))
       del dead
-      y = buffer(x, to=clock(c), name='y')
+      y = auto(x, to=clock(c), name='y')
       return y
 
     g_opt = build_graph(dce_prog, optimize=True)
     # Dead annotation is pruned; `c` referenced in `y.to` survives DCE.
     self.assertEmpty(g_opt.clock_annotations)
-    buf_node = next(n for n in g_opt.nodes if n.is_abstract_buffer())
+    buf_node = next(n for n in g_opt.nodes if n.is_auto())
     self.assertTrue(g_opt.has_stream(buf_node.kwargs['to'].selector))
     # Uncorrelated `x` (base) -> `clock(c)` raises `ClockError`.
     with self.assertRaises(ClockError):
@@ -240,33 +251,65 @@ class ClockExprTest(absltest.TestCase):
     self.assertEqual(k_alt, present_values(s_alt))
     self.assertEqual(k_q, present_values(s_q))
 
-  def test_abstract_buffer_stage1_and_validation(self):
+  def test_auto_stage1_pytree_and_validation(self):
     def prog():
       x = counter(1, name='x')
-      y = buffer(x, delay=2, max_size=2, ordering='moore', name='d_x')
-      z = buffer(x, to=lambda: delay(1) >> clk(y), name='to_y')
+      y = auto(x, delay=2, max_size=2, ordering='moore', name='d_x')
+      z = auto(x, to=lambda: delay(1) >> clk(y), name='to_y')
       return y, z
 
     g = build_graph(prog, optimize=False)
-    bufs = [n for n in g.nodes if n.is_abstract_buffer()]
+    bufs = [n for n in g.nodes if n.is_auto()]
     self.assertLen(bufs, 2)
     self.assertEqual(bufs[0].kwargs['delay'], 2)
     self.assertEqual(bufs[0].kwargs['max_size'], 2)
     self.assertEqual(bufs[0].kwargs['ordering'], 'moore')
-    self.assertEqual(str(bufs[1].kwargs['to']), 'ft* >> clk(d_x)')
+    self.assertEqual(str(bufs[1].kwargs['to']), 'f(t)* >> clk(d_x)')
 
-    # Validation errors on bad arguments.
-    def bad_size():
-      return buffer(counter(0), size=2)
+    # PyTree mapping across tuple, list, dict, NamedTuple, and constant tuples.
+    def pytree_prog():
+      a = counter(1, name='a')
+      b = counter(10, name='b')
+      tup = auto((a, b), delay=(1, 2), name='lane')
+      dct = auto({'k': a}, delay=1, name='map')
+      const_tup = auto((0.0, 1.0), delay=1, name='const_tup')
+      return tup, dct, const_tup
 
-    with self.assertRaisesRegex(ValueError, 'max_size='):
-      build_graph(bad_size)
+    g_pt = build_graph(pytree_prog, optimize=False)
+    pt_autos = [n for n in g_pt.nodes if n.is_auto()]
+    self.assertEqual(
+        [(n.name, n.kwargs.get('delay')) for n in pt_autos],
+        [('lane_0', 1), ('lane_1', 2), ('map', 1), ('const_tup', 1)],
+    )
+    tup_out, dct_out, const_out = Scheduler.run_graph(g_pt, horizon=4)
+    self.assertEqual(tup_out[0], [Absent, 1, 2, 3])
+    self.assertEqual(tup_out[1], [Absent, Absent, 10, 11])
+    self.assertEqual(dct_out['k'], [Absent, 1, 2, 3])
+    self.assertEqual(const_out, [Absent, (0.0, 1.0), (0.0, 1.0), (0.0, 1.0)])
 
-    def bad_mixed():
-      return buffer(counter(0), Stream(True), Stream(True), delay=1)
+    # Mismatched PyTree kwarg structure is rejected.
+    with self.assertRaisesRegex(ValueError, 'PyTree structure'):
+      build_graph(
+          lambda: auto((counter(0), counter(1)), delay=(1,)), optimize=False
+      )
 
-    with self.assertRaisesRegex(ValueError, 'cannot specify'):
-      build_graph(bad_mixed)
+    # Concrete 3-arg `buffer()` rejects 1-arg / abstract kwargs / invalid modes.
+    with self.assertRaises(TypeError):
+      build_graph(lambda: buffer(counter(0)))  # pylint: disable=no-value-for-parameter
+    with self.assertRaises(TypeError):
+      build_graph(lambda: buffer(counter(0), size=2))  # pylint: disable=no-value-for-parameter
+    with self.assertRaises(TypeError):
+      build_graph(
+          lambda: buffer(counter(0), Stream(True), Stream(True), delay=1)  # pylint: disable=unexpected-keyword-arg
+      )
+    with self.assertRaisesRegex(ValueError, 'buffer ordering'):
+      build_graph(
+          lambda: buffer(
+              counter(0), Stream(True), Stream(True), ordering='auto'
+          )
+      )
+    with self.assertRaisesRegex(ValueError, 'auto ordering'):
+      build_graph(lambda: auto(counter(0), ordering='legacy'))
 
   def test_shift_reg_sync_kahn_reset_and_cycle_breaking(self):
     def basic_prog():
@@ -369,7 +412,7 @@ class ClockExprTest(absltest.TestCase):
       Scheduler.run(cyclic_prog, horizon=6, timing=Timing.ASYNC)
 
     def well_clocked_cyclic_sr():
-      sel = P('ft*')
+      sel = P('f(t)*')
       x = counter(10)
       y = merge(
           sel,
@@ -427,20 +470,36 @@ class ClockExprTest(absltest.TestCase):
     )
     check_causality(g_ok_pre_sr_post)
 
-    # Abstract 1-input `buffer(...)` requires clock analysis under KAHN even
-    # when `clock_calculus=False`, raising `ClockError` instead of `TypeError`.
-    def abstract_buf_prog():
-      return buffer(counter(1), to=P('(tf)*'))
+    # `auto(...)` requires extended clock inference (`_ClockAnalyzer` guard)
+    # and raises a clean `RuntimeError` if executed unlowered in Stage 2.
+    def auto_prog():
+      return auto(counter(1), to=P('(tf)*'))
 
-    g_abs = build_graph(abstract_buf_prog, optimize=False)
+    g_abs = build_graph(auto_prog, optimize=False)
     self.assertTrue(requires_clock_analysis(g_abs))
-    with self.assertRaises(ClockError):
-      Scheduler.run(
-          abstract_buf_prog,
-          horizon=4,
-          timing=Timing.ASYNC,
-          clock_calculus=False,
+    with self.assertRaisesRegex(
+        ClockError, r'auto\(\) clock adapter requires extended clock inference'
+    ):
+      _ClockAnalyzer(g_abs).run()
+
+    eng = RuntimeEngine(
+        g_abs.nodes,
+        is_standard_reader=lambda _: False,
+        timing=Timing.SYNC,
+        domain=Domain.KAHN,
+    )
+    try:
+      with self.assertRaises(ExceptionGroup) as eg:
+        eng.advance(4)
+      self.assertTrue(
+          any(
+              isinstance(e, RuntimeError)
+              and 'must be lowered via lower_buffers' in str(e)
+              for e in eg.exception.exceptions
+          )
       )
+    finally:
+      eng.close()
 
     # Concrete 3-arg `buffer` supports `ordering='moore'` and `'mealy'`.
     def moore_mealy_buf():
@@ -489,7 +548,7 @@ class ClockExprTest(absltest.TestCase):
     self.assertEqual(
         by_name,
         {
-            'y': 'ft* >> clk(z)',
+            'y': 'f(t)* >> clk(z)',
             'z': '?b',
             'w': '(tf)*',
         },
@@ -499,6 +558,7 @@ class ClockExprTest(absltest.TestCase):
     self.assertIsInstance(psyre.clock, types.ModuleType)
     self.assertIs(psyre.clock_on, clock)
     self.assertIs(psyre.P, P)
+    self.assertIs(psyre.auto, auto)
     self.assertIs(psyre.shift_reg, shift_reg)
 
     # Class objects (`Clock`, `ClockStep`) are NOT clock expressions.
@@ -507,7 +567,7 @@ class ClockExprTest(absltest.TestCase):
     with self.assertRaises(TypeError):
       as_clock_expr(Clock)
     with self.assertRaises(TypeError):
-      build_graph(lambda: buffer(counter(0), to=Clock))
+      build_graph(lambda: auto(counter(0), to=Clock))
 
     # Ordinary typing annotation `ck: Clock = BASE_CLOCK` inside equations works
     # without being misread as a stream clock annotation.
@@ -600,7 +660,7 @@ class ClockExprTest(absltest.TestCase):
 
     def bad_to_and_delay():
       x = Stream([1, 2])
-      return buffer(x, to=P('(ft)*'), delay=1)
+      return auto(x, to=P('(ft)*'), delay=1)
 
     with self.assertRaises(TypeError):
       build_graph(bad_partial_ip, optimize=False)
@@ -618,7 +678,7 @@ class ClockExprTest(absltest.TestCase):
           class _Pipeline:
             x = Stream([1, 2, 3, 4, 5, 6], period=[7], name='x')
             even: P('(tf)*') = when(P('(tf)*'), x)
-            odd: P('(ft)*') = buffer(even, to=P('(ft)*'))
+            odd: P('(ft)*') = auto(even, to=P('(ft)*'))
             delayed = shift_reg(odd, stages=1)
             __output__ = delayed
 
@@ -682,6 +742,132 @@ class ClockExprTest(absltest.TestCase):
         self.assertTrue(
             any(isinstance(e, BufferError) for e in eg.exception.exceptions)
         )
+
+  def test_auto_pytree_naming_and_equations_feedback(self):
+    class _Pair(NamedTuple):
+      a: Any
+      b: Any
+
+    # 1. Unnamed `auto()` gets default name `'auto'` and keeps `@psyre_node`
+    #    prefix (`'pe/auto'`).
+    def naming_prog():
+      @psyre_node('pe')
+      def pe(x):
+        return auto(x, delay=1)
+
+      x = Stream([1, 2, 3, 4], name='x')
+      return auto(x, delay=1), pe(x)
+
+    g_nm = build_graph(naming_prog, optimize=False)
+    self.assertEqual(
+        [n.name for n in g_nm.nodes if n.is_auto()],
+        ['auto', 'pe/auto'],
+    )
+
+    # 2. Full PyTree `auto()` across NamedTuple, list, nested dict/tuple,
+    #    mixed dynamic/constant leaves, PyTree kwargs, thunks, and `reset(r)`.
+    def pytree_prog():
+      r = Stream.on_base([False, False, False, True, False, False], name='r')
+      x = Stream.on_base([1, 2, 3, 4, 5, 6], name='x')
+      y = Stream.on_base([10, 20, 30, 40, 50, 60], name='y')
+      with reset(r):
+        ev_x = when(P('(tf)*'), x)
+        ev_y = when(P('(tf)*'), y)
+        pair_out = auto(
+            _Pair(ev_x, ev_y),
+            to=_Pair(P('(ft)*'), P('(ft)*')),
+            max_size=_Pair(None, 1),
+            ordering=_Pair('moore', 'mealy'),
+            name='pair',
+        )
+        nested = auto(
+            {'l': [x, 42], 't': (lambda: x + 1, y)},
+            delay={'l': [1, 1], 't': (1, 2)},
+            name='nest',
+        )
+      return {
+          'pa': pair_out.a,
+          'pb': pair_out.b,
+          'lx': nested['l'][0],
+          'lc': nested['l'][1],
+          'tx': nested['t'][0],
+          'ty': nested['t'][1],
+      }
+
+    ref_sync = Scheduler.run(pytree_prog, horizon=6, timing=Timing.SYNC)
+    self.assertEqual(
+        ref_sync['pa'], [Absent, 1, Absent, Absent, 4, Absent]
+    )
+    self.assertEqual(ref_sync['pb'], [Absent, 10, Absent, Absent, 40, Absent])
+    self.assertEqual(ref_sync['lx'], [Absent, 1, 2, Absent, 4, 5])
+    self.assertEqual(ref_sync['lc'], [Absent, 42, 42, Absent, 42, 42])
+    self.assertEqual(ref_sync['tx'], [Absent, 2, 3, Absent, 5, 6])
+    self.assertEqual(ref_sync['ty'], [Absent, Absent, 10, Absent, Absent, 40])
+    for timing in (Timing.SYNC, Timing.ASYNC):
+      for domain in (Domain.KAHN, Domain.SCOTT):
+        with self.subTest(case='pytree', timing=timing, domain=domain):
+          g_pt = build_graph(
+              pytree_prog, timing=timing, domain=domain, optimize=False
+          )
+          c_pt = check_clocks(g_pt)
+          want = (
+              ref_sync
+              if timing is Timing.SYNC
+              else {k: present_values(v) for k, v in ref_sync.items()}
+          )
+          self.assertEqual(
+              Scheduler.run_graph(g_pt, horizon=6, clocks=c_pt), want
+          )
+          low_pt = lower_buffers(g_pt, c_pt)
+          self.assertFalse(any(n.is_auto() for n in low_pt.nodes))
+          self.assertEqual(
+              Scheduler.run_graph(
+                  low_pt, horizon=6, clocks=check_clocks(low_pt)
+              ),
+              want,
+          )
+
+    # 3. Negative PyTree kwarg structure mismatches raise `ValueError` without
+    #    leaking `'unpack_stream'`, including nested containers in leaf slots.
+    for kw in (
+        {'to': (P('(ft)*'),)},
+        {'max_size': [1, 2]},
+        {'ordering': {'a': 'moore', 'b': 'mealy'}},
+        {'delay': ((1, 2), 3)},
+    ):
+      with self.subTest(case='pytree_mismatch', kw=kw):
+        def bad_kw(kwargs=tuple(kw.items())):
+          return auto((counter(1), counter(2)), **dict(kwargs))
+
+        with self.assertRaises(ValueError) as ctx_err:
+          build_graph(bad_kw, optimize=False)
+        self.assertNotIn('unpack_stream', str(ctx_err.exception))
+
+    # 4. `psyre_equations` forward-ref `Thunk` feedback cycles broken by
+    #    `auto()` (both scalar and PyTree of forward-ref `Thunk`s).
+    # pylint: disable=undefined-variable,unused-variable,used-before-assignment
+    for timing in (Timing.SYNC, Timing.ASYNC):
+      with self.subTest(case='equations_auto_feedback', timing=timing):
+        with psyre_equations(optimize=False, timing=timing) as eq_fb:
+
+          class _AutoFeedback:
+            sel = P('t(f)*')
+            s_prev = auto(s_next, delay=1)
+            s_cur = merge(sel, Stream(1), s_prev)
+            s_next = s_cur + 10
+            p_prev = auto((p0_next, p1_next), delay=1)
+            p0_cur = merge(sel, Stream(1), p_prev[0])
+            p1_cur = merge(sel, Stream(2), p_prev[1])
+            p0_next = p0_cur + 1
+            p1_next = p1_cur + 2
+            __output__ = (s_cur, p0_cur, p1_cur)
+
+        assert eq_fb.graph is not None
+        got = Scheduler.run_graph(
+            eq_fb.graph, horizon=4, clocks=check_clocks(eq_fb.graph)
+        )
+        self.assertEqual(got, ([1, 11, 21, 31], [1, 2, 3, 4], [2, 4, 6, 8]))
+    # pylint: enable=undefined-variable,unused-variable,used-before-assignment
 
 
 if __name__ == '__main__':

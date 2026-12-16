@@ -42,6 +42,7 @@ from psyre.common import (
     Absent,
     Bottom,
     Timing,
+    auto,
     fby,
     ifthenelse,
     is_,
@@ -50,10 +51,12 @@ from psyre.common import (
     psyre_comb,
     psyre_node,
     push_prefix,
+    shift_reg,
     unpack_stream,
     when,
 )
 from psyre.match import case, default, match
+from psyre.periodic_clock import P
 from psyre.scheduler import Scheduler
 from psyre.stream import Stream
 
@@ -488,6 +491,32 @@ class PsyreJaxJitTest(absltest.TestCase):
     self.assertLen(i1, 1)
     _, i2 = pjax.fuse_jit_islands(f1, min_nodes=1)
     self.assertEmpty(i2)
+
+    # 5. `shift_reg` and `auto` behind `post` sit in distinct EOF cones so
+    #    sibling `post` EOF never truncates delayed defined ticks.
+    def post_delayed_eof_prog(use_auto: bool):
+      y = fby(jnp.array(1.0, jnp.float32), lambda: y + 1.0)
+      p = post(y, 1)
+      delayed = auto(p, delay=1) if use_auto else shift_reg(p, stages=1)
+      p_sub = when(P('f(t)*'), p)
+      v_del = pjax.jnp.sin(pjax.jnp.cos(delayed))
+      v_sub = pjax.jnp.cos(pjax.jnp.sin(p_sub))
+      return v_del, v_sub
+
+    for use_auto in (False, True):
+      with self.subTest(case='post_delayed_eof', use_auto=use_auto):
+        g_pd = build_graph(
+            lambda ua=use_auto: post_delayed_eof_prog(ua), timing=Timing.SYNC
+        )
+        fused_pd, _ = pjax.fuse_jit_islands(g_pd)
+        ref_del, ref_sub = Scheduler.run_graph(g_pd, horizon=4)
+        got_del, got_sub = Scheduler.run_graph(fused_pd, horizon=4)
+        self.assertIs(got_del[0], Absent)
+        self.assertIs(got_sub[3], Bottom)
+        for t in (1, 2, 3):
+          np.testing.assert_allclose(got_del[t], ref_del[t], atol=1e-5)
+        for t in (1, 2):
+          np.testing.assert_allclose(got_sub[t], ref_sub[t], atol=1e-5)
 
   def test_fuse_core_pack_and_unpack_stream_with_jax_nodes(self):
     def prog():

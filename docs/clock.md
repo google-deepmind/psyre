@@ -118,16 +118,16 @@ visualization metadata all share one unified clock expression syntax:
 | Construct | Clock Syntax | Example |
 |---|---|---|
 | Base clock (`BASE_CLOCK`) | `base` | `base` (identity of `>>`, omitted when refined) |
-| Empty / never-active clock | `f*` | `f*` (absorbing zero of `>>`) |
+| Empty / never-active clock | `(f)*` | `(f)*` (absorbing zero of `>>`) |
 | Polymorphic clock variable | `?a`, `?b`, … | `?a` (renumbered locally per signature) |
 | Boolean dependent step | `clock(c)` / `clock(~c)` | `clock(c1)`, `clock(~valid)` |
 | Tagged / enum step | `clock(s == C)` / `clock(s != C)` / `clock(s in {…})` / `clock(s not in {…})` | `clock(train/pns == 'GRAD_DESCENT')` |
-| Anonymous boolean periodic word | Symbolic `u(v)*` in `O(\|DAG\|)` time | `(tf)*`, `f4tf*`, `f5(f4t)3f*` |
+| Anonymous boolean periodic word | Symbolic `u(v)*` in `O(\|DAG\|)` time | `(tf)*`, `f4t(f)*`, `f5(f4t)3(f)*` |
 | Nested subclock chaining | `>>` (associative right-chaining) | `clock(train/pns == 'GRAD_DESCENT') >> clock(c1)` |
 | DCE-pruned output port | `<pruned>` | `row_out: <pruned>` |
 
 Anonymous boolean periodic streams created inside `with reset(r):` (`static_stream`
-nodes) still format as periodic words (`(tf)*`, `f4tf*`)—understood as
+nodes) still format as periodic words (`(tf)*`, `f4t(f)*`)—understood as
 "periodic up to the next reset"—while clock unification continues to key on
 distinct selector stream IDs so differently-reset sequences never unify.
 
@@ -142,7 +142,7 @@ BASE_CLOCK: Clock = Clock()
 NEVER_CLOCK: Clock = Clock(steps=(PeriodicStep(ALWAYS_FALSE),))
 ```
 
-Concrete root base clock (`'base'`) and never-active clock (`'f*'`). Note that
+Concrete root base clock (`'base'`) and never-active clock (`'(f)*'`). Note that
 `bool(Clock)` is always `True` even though `len(BASE_CLOCK) == 0`.
 
 ### `ClockStep`
@@ -182,7 +182,7 @@ class Clock:
     left_steps: tuple[ClockStepLike, ...] = ()
 ```
 
-Immutable synchronous / extended clock (`base`, `f*`, `?a`, or
+Immutable synchronous / extended clock (`base`, `(f)*`, `?a`, or
 `<step1> >> <step2> >> ...`), where `ClockStepLike` covers `ClockStep`,
 [`PeriodicStep`](periodic_clock.md#solver--step-types-re-exported-from-psyre),
 and `ClockSymStep`.
@@ -220,15 +220,15 @@ Immutable query table returned by `check_clocks(graph)`:
   `unifiers -> tuple[StreamUnifier, ...]`,
   `clock_context -> ClockContext | None`.
 - `buffer_plan(node: Node) -> BufferPlan | None`: Returns the inferred
-  [`BufferPlan`](periodic_clock.md#clock-adapting-buffer--shift_reg) for an
-  abstract `buffer` node, or `None` for other nodes.
+  [`BufferPlan`](periodic_clock.md#clock-adapting-auto--shift_reg) for an
+  `auto` node, or `None` for other nodes.
 - `stream_clock(stream: Stream) -> Clock`: Resolves stream aliases; raises
   `ValueError` if `stream` does not belong to `graph`.
 - `node_clock(node: Node) -> Clock`: Validates node ownership.
 - `input_clock(node: Node, port_index: int) -> Clock`: Returns the expected
   clock of `node.inputs[port_index]` (differing from `node_clock` on `merge`
-  arms, `buffer` data port `0` and strictly subclocked predicate ports `1`/`2`,
-  and strictly subclocked `current` port `1`).
+  arms, `auto` data port `0`, `buffer` data port `0` and strictly subclocked
+  predicate ports `1`/`2`, and strictly subclocked `current` port `1`).
 - `reset_clock(node: Node, reset_index: int) -> Clock`: Returns the clock of
   `node.resets[reset_index]`.
 - `arm_prefix_clocks(node: Node) -> tuple[Clock, ...]`: Selector evaluation
@@ -275,7 +275,7 @@ Immutable query table returned by `check_clocks(graph)`:
   in unified syntax (`clock(c)`, `clock(~c)`, `clock(s == C)`, or a symbolic
   periodic boolean word `u(v)*`).
 - `format_clock_expr(clk, *, graph=None, var_map=None) -> str`: Formats a full
-  `Clock` in unified syntax (`base`, `f*`, `?a`, or `>>`-chained steps).
+  `Clock` in unified syntax (`base`, `(f)*`, `?a`, or `>>`-chained steps).
 - `PortClock`: Frozen dataclass describing one port on a `@psyre_node` boundary
   (`name`, `stream`, `clock`, `clock_expr`, `is_live=True`, `static_repr=''`).
 - `SubgraphStreamInfo`: Frozen dataclass describing one stream in a subgraph
@@ -302,7 +302,7 @@ Infers and validates synchronous clocks across `graph`. Raises `RuntimeError` if
 
 When a `Graph` contains `ClockAnnotation`s (`with_clock`, `check_clock`),
 `ClockConstraint`s (`clock_eq`, `assume_exclusive`, `check_exclusive`,
-`check_partition`), or abstract clock-adapting `buffer(...)` nodes,
+`check_partition`), or explicit clock-adapting `auto(...)` nodes,
 `check_clocks(graph)` automatically dispatches to the extended dependent and
 polymorphic periodic solver (`psyre.clock_solver`), computing `BufferPlan`s,
 synthesizing `RIGHT_DRAIN` / `LEFT_DRAIN` `StreamUnifier`s, and proving

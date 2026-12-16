@@ -38,6 +38,7 @@ from psyre.builder import build_graph
 from psyre.clock_expr import ClockVar, with_clock
 from psyre.common import (
     Timing,
+    auto,
     buffer as psyre_buffer,
     counter,
     current,
@@ -3072,25 +3073,21 @@ class VisualizeTest(absltest.TestCase):
     self.assertIn('mclimit=0.25', dot_big)
     self.assertNotIn('_tap"', dot_big)
 
-  def test_shift_reg_and_abstract_buffer_visualization(self):
-    """Renders `shift_reg (k)`, abstract `buffer` plans, and Moore cycles."""
+  def test_shift_reg_and_auto_buffer_visualization(self):
+    """Renders `shift_reg (k)`, `auto` buffer plans, and Moore cycles."""
     def prog():
       data = Stream([1, 2, 3, 4], period=[5], name='data')
       c = Stream([True, False, True, True], name='c')
       x = when(P('(tftffttf)*'), data)
-      fifo_y = psyre_buffer(x, to=P('(ft)*'), name='adapt_fifo')
+      fifo_y = auto(x, to=P('(ft)*'), name='adapt_fifo')
       sr_y = shift_reg(fifo_y, stages=2, name='pipe_sr')
-      buf_sr = psyre_buffer(when(c, data), delay=1, name='align_sr')
-      wire_y = psyre_buffer(buf_sr, name='wire_buf')
+      buf_sr = auto(when(c, data), delay=1, name='align_sr')
+      wire_y = auto(buf_sr, name='wire_buf')
       # Cyclic pure Moore buffer (must NOT be highlighted as a causality cycle).
-      sel_init = with_clock(Stream(P('tf*')), P('(tf)*'))
+      sel_init = with_clock(Stream(P('t(f)*')), P('(tf)*'))
       loop_in = merge(sel_init, Stream(1), lambda: back)
-      b1 = psyre_buffer(
-          loop_in, to=P('(ft)*'), ordering='moore', name='moore_b1'
-      )
-      back = psyre_buffer(
-          b1 + 10, to=P('f2(tf)*'), ordering='moore', name='moore_b2'
-      )
+      b1 = auto(loop_in, to=P('(ft)*'), ordering='moore', name='moore_b1')
+      back = auto(b1 + 10, to=P('f2(tf)*'), ordering='moore', name='moore_b2')
       return (sr_y, wire_y, b1)
 
     g = build_graph(prog, timing=Timing.SYNC)
@@ -3166,7 +3163,7 @@ class VisualizeTest(absltest.TestCase):
           name='conc_moore',
       )
       fb = delayed_stage(
-          merge(P('tf*'), Stream(1), lambda: fb + 1)
+          merge(P('t(f)*'), Stream(1), lambda: fb + 1)
       )
       return (b_out, fb)
 

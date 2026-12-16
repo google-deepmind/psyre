@@ -56,8 +56,8 @@ pass:
      (`(x1, cy)` in `LR`, `(cx, y1)` in `TB`).
    - `sigma`: Highlighted summation box (`Σ` for `prefix_sum`).
    - `fifo`: Open-ended 3-sided shift-register frame with 3 internal slot
-     dividers (for `buffer`), with the node's display name (`psyre-fifo-label`)
-     centered immediately above the frame.
+     dividers (for `auto` and `buffer`), with the node's display name
+     (`psyre-fifo-label`) centered immediately above the frame.
    - `counter`: Digital counter block rectangle (`counter-rect`) with left-side
      interior pin labels (`psyre-counter-pin`) aligned to visible input/reset
      ports (`start`, edge-triggered clock caret `psyre-counter-clock` next to
@@ -75,13 +75,14 @@ pass:
      in the upper-right corner.
    - `other`: Ordinary/double-bordered nodes (shifting labels right of left-side
      reset pins when present).
-   - **Shared `LR` reset pin labels (`psyre-port-pin`)**: All non-`buffer`
-     stateful glyphs (`fby`, `post`, `current` inside its inner trapezoid wall,
-     `sigma`, `static_stream_node`, and double-bordered stateful `other`) share
-     `counter`'s left-side interior pin renderer in `LR` mode, displaying `rst`
-     aligned to each visible reset port (matching `spec.text_color`, e.g., white
-     on `post`) and shifting the node label right of the reserved pin column.
-     `fifo` (`buffer`) is excluded to preserve its open shift-register glyph.
+   - **Shared `LR` reset pin labels (`psyre-port-pin`)**: All non-`auto` /
+     non-`buffer` stateful glyphs (`fby`, `post`, `current` inside its inner
+     trapezoid wall, `sigma`, `static_stream_node`, and double-bordered stateful
+     `other`) share `counter`'s left-side interior pin renderer in `LR` mode,
+     displaying `rst` aligned to each visible reset port (matching
+     `spec.text_color`, e.g., white on `post`) and shifting the node label right
+     of the reserved pin column. `fifo` (`auto` / `buffer`) is excluded to
+     preserve its open shift-register glyph.
 4. **Optional rounded polyline fillets (`view.round_edge_corners`)**: When
    enabled (used by `splines='rounded'`), rewrites `M`/`L` and collinear cubic
    `C` polyline paths emitted by Graphviz `splines=polyline` into degree-≤-2

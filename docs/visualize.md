@@ -42,7 +42,7 @@ shares it immutably across all rendered expansion states:
   `ClockError` before layout.
 - **Causality cycles are rendered, not rejected**: Runs
   [`find_instantaneous_cycle(target_graph, clocks=clocks)`](analysis.md) so
-  cycle-breaking `shift_reg` and Moore abstract `buffer` nodes do not trigger
+  cycle-breaking `shift_reg` and Moore `auto` nodes do not trigger
   false cycle highlights. Nodes and directed edges participating in a genuine
   instantaneous causality cycle are highlighted in red (`gui.STYLE_CYCLE`,
   `CAUSALITY_CYCLE=true` in hover tooltips) and are never elided into
@@ -125,16 +125,16 @@ without a live Python kernel:
   `fby`/`pre`/`post`/`morph` nodes with `n > 1` append ` (n=k)` to the
   right-hand side of their label (and `n=k` to tooltips), `shift_reg` renders as
   a delay register labeled `<name> (k)` (with `stages=k` in tooltips), and
-  abstract clock-adapting `buffer` nodes annotate their inferred
-  [`BufferPlan`](periodic_clock.md#clock-adapting-buffer--shift_reg) above the
+  `auto` clock-adapting nodes annotate their inferred
+  [`BufferPlan`](periodic_clock.md#clock-adapting-auto--shift_reg) above the
   FIFO glyph (`(wire)`, `(sr:k)`, or `(L, moore|mealy)`) and in tooltips
   (`plan=...`). Primitive operators emit `gui.NodeShapeSpec` metadata for custom
   SVG shapes (`fby`/`pre`/`shift_reg`, `post`, `when`, `whennot`,
   `merge`/`switch`, double-bordered `current`, `ifthenelse`, `prefix_sum`,
-  `buffer`, `counter`, IEEE logic gates for `__and__` (`and_gate`), `__or__`
-  (`or_gate`), and `__invert__` (`not_gate`) retaining `∧`/`∨`/`¬` inside,
-  boxless inline `static_stream`, and single-bordered white `static_stream_node`
-  with upper-right `u(v)*`).
+  `auto`/`buffer`, `counter`, IEEE logic gates for `__and__` (`and_gate`),
+  `__or__` (`or_gate`), and `__invert__` (`not_gate`) retaining `∧`/`∨`/`¬`
+  inside, boxless inline `static_stream`, and single-bordered white
+  `static_stream_node` with upper-right `u(v)*`).
   Aggregate hierarchies use light pink (`STYLE_AGGREGATE` /
   `STYLE_AGGREGATE_CLUSTER`). Primitive identity is checked via
   `node.is_primitive(...)` rather than `node.op` string comparison so user

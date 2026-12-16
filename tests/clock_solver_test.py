@@ -42,6 +42,7 @@ from psyre.clock_expr import (
     clock_eq,
     with_clock,
 )
+from psyre.clock_lowering import lower_buffers
 from psyre.clock_solver import (
     BASE_SPINE,
     ClockContext,
@@ -57,13 +58,16 @@ from psyre.clock_solver import (
 )
 from psyre.common import (
     Absent,
+    Domain,
     Timing,
+    auto,
     buffer,
     counter,
     current,
     fby,
     merge,
     psyre_node,
+    push_prefix,
     reset,
     shift_reg,
     when,
@@ -93,7 +97,7 @@ class ClockSolverUnitTest(absltest.TestCase):
     p_tf = PeriodicStep(P('(tf)*'))
     p_ft = PeriodicStep(P('(ft)*'))
 
-    # Identity `t*` drops; `f*` absorbs; adjacent periodic steps fuse.
+    # Identity `(t)*` drops; `(f)*` absorbs; adjacent periodic steps fuse.
     self.assertEqual(make_spine((PeriodicStep(ALWAYS_TRUE),)), BASE_SPINE)
     self.assertEqual(
         make_spine((s_cond, PeriodicStep(ALWAYS_FALSE), p_tf)), NEVER_SPINE
@@ -198,17 +202,17 @@ class ClockSolverUnitTest(absltest.TestCase):
     ctx = ClockContext()
     b = VarRef(uid=1, name='b', is_user=True)
     s_a = ClockSymStep('a', 1)
-    # Finite periodic word `tf*` is NOT exclusive with itself!
+    # Finite periodic word `t(f)*` is NOT exclusive with itself!
     self.assertFalse(
         ctx.are_exclusive(
-            DepSpine((b, PeriodicStep(P('tf*')))),
-            DepSpine((b, PeriodicStep(P('tf*')))),
+            DepSpine((b, PeriodicStep(P('t(f)*')))),
+            DepSpine((b, PeriodicStep(P('t(f)*')))),
         )
     )
     self.assertTrue(
         ctx.are_exclusive(
-            DepSpine((b, PeriodicStep(P('tf*')))),
-            DepSpine((b, PeriodicStep(P('ftf*')))),
+            DepSpine((b, PeriodicStep(P('t(f)*')))),
+            DepSpine((b, PeriodicStep(P('ft(f)*')))),
         )
     )
     # Hierarchical partition: `(?b >> clock(a) >> (tf)*, ..., clock(~a))`.
@@ -242,7 +246,7 @@ class ClockSolverUnitTest(absltest.TestCase):
     self.assertEqual(p_sr.kind, 'shift_reg')
     self.assertEqual(p_sr.stages, 2)
     self.assertEqual(p_sr.ordering, 'moore')
-    # 3. Polymorphic bypass FIFO: `ft* >> ?b >> (tf3)* -> ?b >> (ftff)*`.
+    # 3. Polymorphic bypass FIFO: `f(t)* >> ?b >> (tf3)* -> ?b >> (ftff)*`.
     p_fifo = analyze_dep_edge(
         DepSpine((PeriodicStep(delay(1)), b, PeriodicStep(P('(tf3)*')))),
         DepSpine((b, PeriodicStep(P('(ftff)*')))),
@@ -288,18 +292,18 @@ class ExtendedClockInferenceTest(absltest.TestCase):
       d2 = when(P('(fftf)*'), x, name='d2')
       d3 = when(P('(f3t)*'), x, name='d3')
       acc0 = shift_reg(d0, stages=1, name='acc0')
-      buf0 = buffer(acc0, name='buf0')
+      buf0 = auto(acc0, name='buf0')
       acc1 = shift_reg(d1 + buf0, stages=1, name='acc1')
-      buf1 = buffer(acc1, name='buf1')
+      buf1 = auto(acc1, name='buf1')
       acc2 = shift_reg(d2 + buf1, stages=1, name='acc2')
-      buf2 = buffer(acc2, name='buf2')
+      buf2 = auto(acc2, name='buf2')
       out = check_clock(d3 + buf2, b >> P('(f3t)*'))
       return out
 
     g = build_graph(prog, optimize=False)
     clks = check_clocks(g)
     self.assertEqual(str(clks.stream_clock(g.output)), '?b >> (f3t)*')
-    buf_nodes = [n for n in g.nodes if n.is_abstract_buffer()]
+    buf_nodes = [n for n in g.nodes if n.is_auto()]
     self.assertLen(buf_nodes, 3)
     for bn in buf_nodes:
       plan = clks.buffer_plan(bn)
@@ -334,10 +338,10 @@ class ExtendedClockInferenceTest(absltest.TestCase):
         with_clock(in_s, s >> P('(tf)*'))
         rep = Stream(name='rep', clock=s)
         stutter = shift_reg(rep, stages=1, name='stutter')
-        buf0 = buffer(left2, delay=1, name='buf0')
-        buf1 = buffer(right1, delay=1, name='buf1')
-        buf2 = buffer(right2, delay=1, name='buf2')
-        # P3 LCP binds `?p1 := ft* >> ?b`.
+        buf0 = auto(left2, delay=1, name='buf0')
+        buf1 = auto(right1, delay=1, name='buf1')
+        buf2 = auto(right2, delay=1, name='buf2')
+        # P3 LCP binds `?p1 := f(t)* >> ?b`.
         clock_eq(p1 >> l1, clk(buf1))
         clock_eq(p1 >> i1, clk(stutter))
         check_exclusive(p1 >> l1, p1 >> i1)
@@ -352,7 +356,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
     clks = check_clocks(g)
     self.assertLen(clks.unifiers, 1)
     self.assertEqual(clks.unifiers[0].kind, 'RIGHT_DRAIN')
-    bufs = [n for n in g.nodes if n.is_abstract_buffer()]
+    bufs = [n for n in g.nodes if n.is_auto()]
     self.assertLen(bufs, 3)
     for bn in bufs:
       plan = clks.buffer_plan(bn)
@@ -375,7 +379,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
       fast = Stream.on_base([True, False, True, False, True], name='fast')
       fast_y = shift_reg(when(fast, x), stages=1, name='fast_y')
       slow_y = shift_reg(whennot(fast, x), stages=3, name='slow_y')
-      fast_aligned = buffer(fast_y, name='fast_buf')
+      fast_aligned = auto(fast_y, name='fast_buf')
       fast_d3 = shift_reg(fast, stages=3, name='fast_d3')
       out = merge(fast_d3, fast_aligned, slow_y, name='merged')
       check_partition(delay(3), clk(fast_aligned), clk(slow_y))
@@ -383,13 +387,13 @@ class ExtendedClockInferenceTest(absltest.TestCase):
 
     g = build_graph(concrete_diamond, optimize=False)
     clks = check_clocks(g)
-    buf_n = next(n for n in g.nodes if n.is_abstract_buffer())
+    buf_n = next(n for n in g.nodes if n.is_auto())
     plan = clks.buffer_plan(buf_n)
     assert plan is not None
     self.assertEqual(plan.kind, 'shift_reg')
     self.assertEqual(plan.stages, 2)
     self.assertEqual(plan.ordering, 'moore')
-    self.assertEqual(str(clks.stream_clock(g.output)), 'f3t*')
+    self.assertEqual(str(clks.stream_clock(g.output)), 'f3(t)*')
 
     # Polymorphic diamond with `ClockVar` + `ClockSym` + `check_partition`.
     b = ClockVar('b')
@@ -398,13 +402,13 @@ class ExtendedClockInferenceTest(absltest.TestCase):
     def poly_diamond():
       fy = Stream(name='fy', clock=delay(1) >> b >> s_fast)
       sy = Stream(name='sy', clock=delay(3) >> b >> ~s_fast)
-      fd = buffer(fy, to=delay(3) >> b >> s_fast, name='fd')
+      fd = auto(fy, to=delay(3) >> b >> s_fast, name='fd')
       check_partition(delay(3) >> b, clk(fd), clk(sy))
       return fd, sy
 
     gp = build_graph(poly_diamond, optimize=False)
     clks_p = check_clocks(gp)
-    p_buf = next(n for n in gp.nodes if n.is_abstract_buffer())
+    p_buf = next(n for n in gp.nodes if n.is_auto())
     p_plan = clks_p.buffer_plan(p_buf)
     assert p_plan is not None
     self.assertEqual(p_plan.kind, 'shift_reg')
@@ -418,7 +422,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
       x = Stream(name='x', clock=b)
       a = shift_reg(when(P('(tf3)*'), x), stages=1)
       c = when(P('(ftff)*'), x)
-      return buffer(a, name='ba') + buffer(c, name='bc')
+      return auto(a, name='ba') + auto(c, name='bc')
 
     g_j = build_graph(join_er_el, optimize=False)
     clks_j = check_clocks(g_j)
@@ -426,7 +430,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
     plans = {
         n.name: clks_j.buffer_plan(n)
         for n in g_j.nodes
-        if n.is_abstract_buffer()
+        if n.is_auto()
     }
     self.assertEqual(plans['ba'].kind, 'fifo')
     self.assertEqual(plans['ba'].size, 1)
@@ -437,15 +441,15 @@ class ExtendedClockInferenceTest(absltest.TestCase):
       x = counter(1)
       a = shift_reg(x, stages=1)
       c = shift_reg(x, stages=3)
-      return buffer(a, name='ba') + buffer(c, name='bc')
+      return auto(a, name='ba') + auto(c, name='bc')
 
     g_sk = build_graph(join_skew, optimize=False)
     clks_sk = check_clocks(g_sk)
-    self.assertEqual(str(clks_sk.stream_clock(g_sk.output)), 'f3t*')
+    self.assertEqual(str(clks_sk.stream_clock(g_sk.output)), 'f3(t)*')
     plans_sk = {
         n.name: clks_sk.buffer_plan(n)
         for n in g_sk.nodes
-        if n.is_abstract_buffer()
+        if n.is_auto()
     }
     self.assertEqual(plans_sk['ba'].kind, 'shift_reg')
     self.assertEqual(plans_sk['ba'].stages, 2)
@@ -453,7 +457,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
 
     # 3. Unseeded positive-delay loop rejected by Phase 2b Bellman-Ford.
     def bad_pos_loop():
-      a = buffer(lambda: d, name='a')  # pylint: disable=undefined-variable
+      a = auto(lambda: d, name='a')  # pylint: disable=undefined-variable
       d = shift_reg(a, stages=1, name='d')
       return d
 
@@ -463,7 +467,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
     # 4. Unseeded 0-delay Mealy loop rejected by causality (`wire` doesn't break
     #    cycles), and forcing `ordering='moore'` is rejected by `check_clocks`.
     def bad_zero_loop():
-      a = buffer(lambda: a + 1, name='a')  # pylint: disable=undefined-variable
+      a = auto(lambda: a + 1, name='a')  # pylint: disable=undefined-variable
       return a
 
     g_zero = build_graph(bad_zero_loop, optimize=False)
@@ -472,7 +476,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
       check_causality(g_zero, clocks=clks_zero)
 
     def bad_moore_zero_loop():
-      a = buffer(  # pylint: disable=undefined-variable
+      a = auto(  # pylint: disable=undefined-variable
           lambda: a + 1, ordering='moore', name='a'
       )
       return a
@@ -482,7 +486,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
 
     def bad_pinned_moore_same_clock():
       x = counter(1, name='x')
-      return buffer(x, to=clk(x), ordering='moore', name='b')
+      return auto(x, to=clk(x), ordering='moore', name='b')
 
     with self.assertRaisesRegex(ClockError, 'ordering="moore" on identical'):
       check_clocks(build_graph(bad_pinned_moore_same_clock, optimize=False))
@@ -494,14 +498,14 @@ class ExtendedClockInferenceTest(absltest.TestCase):
         s0 = fby(  # pylint: disable=undefined-variable
             1, when(P('(tf)*'), lambda: cur), name='s0'
         )
-      b_moore = buffer(s0, to=P('(ft)*'), name='b_moore')
+      b_moore = auto(s0, to=P('(ft)*'), name='b_moore')
       # `current` projects `(ft)*` onto base; `s0`'s `fby` breaks the return.
       cur = merge(P('(tf)*'), s0, b_moore)
       return b_moore
 
     g_cm = build_graph(valid_cyclic_moore, optimize=False)
     clks_cm = check_clocks(g_cm)
-    b_node = next(n for n in g_cm.nodes if n.is_abstract_buffer())
+    b_node = next(n for n in g_cm.nodes if n.is_auto())
     cm_plan = clks_cm.buffer_plan(b_node)
     assert cm_plan is not None
     self.assertEqual(cm_plan.kind, 'fifo')
@@ -558,7 +562,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
       x = counter(1)
       with reset(rst):
         a = when(P('(tf)*'), x)
-      return buffer(a, to=P('(ft)*'))
+      return auto(a, to=P('(ft)*'))
 
     with self.assertRaisesRegex(ClockError, 'different reset scopes'):
       check_clocks(build_graph(bad_reset_buf, optimize=False))
@@ -569,11 +573,11 @@ class ExtendedClockInferenceTest(absltest.TestCase):
       x = counter(1)
       with reset(rst):
         a = when(P('(tf)*'), x)
-        return buffer(a, to=P('(ft)*'))
+        return auto(a, to=P('(ft)*'))
 
     g_ok = build_graph(ok_reset_buf, optimize=False)
     clks_ok = check_clocks(g_ok)
-    bn = next(n for n in g_ok.nodes if n.is_abstract_buffer())
+    bn = next(n for n in g_ok.nodes if n.is_auto())
     self.assertEqual(clks_ok.buffer_plan(bn).size, 1)
     self.assertEqual(clks_ok.buffer_plan(bn).ordering, 'moore')
 
@@ -602,7 +606,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
       class _Pipe(x=Stream(name='x', clock=b)):
         d0: b >> P('(tf)*') = when(P('(tf)*'), x)
         d1: b >> P('(ft)*') = when(P('(ft)*'), x)
-        aligned = buffer(d0)
+        aligned = auto(d0)
         out: b >> P('(ft)*') = aligned + d1
         __output__ = out
 
@@ -610,7 +614,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
     assert eq.graph is not None
     clks = check_clocks(eq.graph)
     self.assertEqual(str(clks.stream_clock(eq.graph.output)), '?b >> (ft)*')
-    bn = next(n for n in eq.graph.nodes if n.is_abstract_buffer())
+    bn = next(n for n in eq.graph.nodes if n.is_auto())
     plan = clks.buffer_plan(bn)
     assert plan is not None
     self.assertEqual(plan.kind, 'fifo')
@@ -619,7 +623,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
 
   def test_soundness_and_completeness_regressions(self):
     # `shift_reg(when(c, x), 1)` (`c[t-1]`) must NOT unify with
-    # `when(when(P('ft*'), c), when(P('ft*'), x))` (`c[t]`).
+    # `when(when(P('f(t)*'), c), when(P('f(t)*'), x))` (`c[t]`).
     def make_shifted_mismatch(*, extended: bool):
       def prog():
         c = Stream.on_base([True, False, True, False], name='c')
@@ -627,7 +631,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
         if extended:
           with_clock(x, BASE_CLOCK_EXPR)
         p1 = shift_reg(when(c, x), stages=1)
-        p2 = when(when(P('ft*'), c), when(P('ft*'), x))
+        p2 = when(when(P('f(t)*'), c), when(P('f(t)*'), x))
         return p1 + p2
 
       return prog
@@ -675,14 +679,14 @@ class ExtendedClockInferenceTest(absltest.TestCase):
     with self.assertRaises(ClockError):
       check_clocks(build_graph(reset_shift_mismatch, optimize=False))
 
-    # Abstract buffer reset scope must match its periodic clocks.
+    # `auto()` reset scope must match its periodic clocks.
     def buf_outside_reset_bad():
       rst = Stream.on_base([False, True, False, False], name='rst')
       x = counter(1)
       with reset(rst):
         a = when(P('(tf)*'), x)
         b_t = when(P('(ft)*'), x)
-      return buffer(a, to=clk(b_t))
+      return auto(a, to=clk(b_t))
 
     with self.assertRaisesRegex(ClockError, 'reset scope'):
       check_clocks(build_graph(buf_outside_reset_bad, optimize=False))
@@ -693,7 +697,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
       a = when(P('(tf)*'), x)
       b_t = when(P('(ft)*'), x)
       with reset(rst):
-        return buffer(a, to=clk(b_t))
+        return auto(a, to=clk(b_t))
 
     with self.assertRaisesRegex(ClockError, 'reset scope'):
       check_clocks(build_graph(buf_inside_reset_bad, optimize=False))
@@ -702,11 +706,11 @@ class ExtendedClockInferenceTest(absltest.TestCase):
       rst = Stream.on_base([False, True, False, False], name='rst')
       x = counter(1)
       with reset(rst):
-        return buffer(x, delay=1)
+        return auto(x, delay=1)
 
     g_rst_d = build_graph(base_to_reset_delay_ok, optimize=False)
     clks_rst_d = check_clocks(g_rst_d)
-    bn_rst_d = next(n for n in g_rst_d.nodes if n.is_abstract_buffer())
+    bn_rst_d = next(n for n in g_rst_d.nodes if n.is_auto())
     self.assertEqual(clks_rst_d.buffer_plan(bn_rst_d).kind, 'shift_reg')
 
     # `buffer(w >> clock(flag), delay=1)` sizes as `shift_reg(stages=1)`.
@@ -714,15 +718,15 @@ class ExtendedClockInferenceTest(absltest.TestCase):
       x = when(P('(tf)*'), counter(1))
       flag = x > 0
       sub = when(flag, x)
-      return buffer(sub, delay=1)
+      return auto(sub, delay=1)
 
     g_pflag = build_graph(periodic_flag_delay_ok, optimize=False)
     clks_pflag = check_clocks(g_pflag)
-    bn_pflag = next(n for n in g_pflag.nodes if n.is_abstract_buffer())
+    bn_pflag = next(n for n in g_pflag.nodes if n.is_auto())
     self.assertEqual(clks_pflag.buffer_plan(bn_pflag).kind, 'shift_reg')
     self.assertEqual(clks_pflag.buffer_plan(bn_pflag).stages, 1)
 
-    # `parent.is_prefix_of(parent.on(step))` for `fkt*`.
+    # `parent.is_prefix_of(parent.on(step))` for `fk(t)*`.
     parent_c = Clock(steps=(PeriodicStep(delay(1)),))
     child_c = parent_c.on(ClockSymStep('c', 1))
     self.assertTrue(parent_c.is_prefix_of(child_c))
@@ -742,7 +746,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
     check_clocks(lower_resets(g_rf, clks_rf))
 
     # Symmetric `are_equal_modulo_laws`, fused `RIGHT_DRAIN` exclusivity,
-    # fused periodic `is_partition`, `ft* >> X` vs `tf*`, and Enum split.
+    # fused periodic `is_partition`, `f(t)* >> X` vs `t(f)*`, and Enum split.
     ctx = ClockContext()
     m = VarRef(uid=100, name='m', is_user=True)
     s = VarRef(uid=101, name='s', is_user=True)
@@ -762,7 +766,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
     self.assertTrue(
         ctx.are_exclusive(
             make_spine((PeriodicStep(delay(1)), s_load)),
-            DepSpine((PeriodicStep(P('tf*')),)),
+            DepSpine((PeriodicStep(P('t(f)*')),)),
         )
     )
     self.assertTrue(
@@ -854,7 +858,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
         with match(c) as m_h:
           with case(True):
             cnt = counter(1)
-            m_h.out = buffer(cnt)
+            m_h.out = auto(cnt)
           with case(False):
             m_h.out = 0
       return m_h.out
@@ -862,21 +866,21 @@ class ExtendedClockInferenceTest(absltest.TestCase):
     check_clocks(build_graph(scoped_reset_match_prog, optimize=False))
 
     with self.assertRaisesRegex(ValueError, 'either to= or delay='):
-      build_graph(lambda: buffer(counter(1), to=delay(1), delay=1))
+      build_graph(lambda: auto(counter(1), to=delay(1), delay=1))
 
     g_stat_m = build_graph(
-        lambda: buffer(Stream([1, 2]), delay=1, ordering='moore'),
+        lambda: auto(Stream([1, 2]), delay=1, ordering='moore'),
         optimize=False,
     )
     clks_sm = check_clocks(g_stat_m)
-    bn_sm = next(n for n in g_stat_m.nodes if n.is_abstract_buffer())
+    bn_sm = next(n for n in g_stat_m.nodes if n.is_auto())
     self.assertEqual(clks_sm.buffer_plan(bn_sm).kind, 'shift_reg')
 
     def pure_moore_cycle_no_fby():
       m_s = merge(  # pylint: disable=undefined-variable
           P('(tf)*'), Stream(1), lambda: b_cyc
       )
-      b_cyc = buffer(when(P('(tf)*'), m_s), to=P('(ft)*'), name='b_cyc')
+      b_cyc = auto(when(P('(tf)*'), m_s), to=P('(ft)*'), name='b_cyc')
       return b_cyc
 
     g_pmc = build_graph(pure_moore_cycle_no_fby, optimize=False)
@@ -890,24 +894,24 @@ class ExtendedClockInferenceTest(absltest.TestCase):
         x = counter(1)
         a = when(P('(t2f2)*'), x)
         b_s = when(P('(ft)*'), x)
-        ba = buffer(a, max_size=1)
-        bb = buffer(b_s, max_size=1)
+        ba = auto(a, max_size=1)
+        bb = auto(b_s, max_size=1)
         return (bb + ba) if flip else (ba + bb)
 
       check_clocks(build_graph(order_prog, optimize=False))
 
-    # Shifted concrete named static clocks `(ft)*` vs `ft* >> (tf)*`.
+    # Shifted concrete named static clocks `(ft)*` vs `f(t)* >> (tf)*`.
     def shifted_named_static_prog():
       p1 = Stream.periodic([], [False, True], name='p1')
       p2 = Stream.periodic([], [True, False], name='p2')
       x = counter(1)
       a = when(p1, x)
       b_sr = shift_reg(when(p2, x), stages=1)
-      return buffer(a, to=clk(b_sr))
+      return auto(a, to=clk(b_sr))
 
     g_sns = build_graph(shifted_named_static_prog, optimize=False)
     clks_sns = check_clocks(g_sns)
-    bn_sns = next(n for n in g_sns.nodes if n.is_abstract_buffer())
+    bn_sns = next(n for n in g_sns.nodes if n.is_auto())
     self.assertEqual(clks_sns.buffer_plan(bn_sns).kind, 'wire')
 
     # `clock(c) >> b` preserves `clock(c)` prefix in materialized `Clock`.
@@ -924,11 +928,11 @@ class ExtendedClockInferenceTest(absltest.TestCase):
     )
 
   def test_mealy_base_control_cycle_and_shifted_unification(self):
-    # Mealy abstract buffer with instantaneous `base_clock` selector feedback
+    # Mealy `auto()` with instantaneous `base_clock` selector feedback
     # (`c -> b -> cur -> c`) is rejected by `check_causality`.
     def mealy_ctrl_cycle():
       x = with_clock(Stream(), lambda: clock(c) >> P('(ttf)*'))  # pylint: disable=undefined-variable
-      b = buffer(x, to=lambda: clock(c) >> P('(tft)*'), ordering='mealy')  # pylint: disable=undefined-variable
+      b = auto(x, to=lambda: clock(c) >> P('(tft)*'), ordering='mealy')  # pylint: disable=undefined-variable
       cur = current(Stream(True), b, 0)
       c = cur == 0
       return cur
@@ -944,18 +948,18 @@ class ExtendedClockInferenceTest(absltest.TestCase):
       c = Stream.on_base([True, False, True, True], name='c')
       x = Stream.on_base([1, 2, 3, 4], name='x')
       y = Stream.on_base([10, 20, 30, 40], name='y')
-      b1 = buffer(when(c, x))
-      b2 = buffer(shift_reg(when(c, y), stages=2))
-      single = buffer(shift_reg(when(c, x), stages=2))
+      b1 = auto(when(c, x))
+      b2 = auto(shift_reg(when(c, y), stages=2))
+      single = auto(shift_reg(when(c, x), stages=2))
       return (b1 + b2, single)
 
     g_sr = build_graph(shifted_reconvergent_prog, optimize=False)
     clks_sr = check_clocks(g_sr)
     self.assertEqual(
-        str(clks_sr.stream_clock(g_sr.output[0])), 'f2t* >> clock(c)'
+        str(clks_sr.stream_clock(g_sr.output[0])), 'f2(t)* >> clock(c)'
     )
     self.assertEqual(
-        str(clks_sr.stream_clock(g_sr.output[1])), 'f2t* >> clock(c)'
+        str(clks_sr.stream_clock(g_sr.output[1])), 'f2(t)* >> clock(c)'
     )
 
     # Left-shift stripping/peeling preserves `ctx.apply(lhs) == ctx.apply(rhs)`
@@ -1015,7 +1019,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
           make_spine((PeriodicStep(delay(2)), c_d0)),
           None,
       )])
-    # Subclocking `f2t* >> ?v` (offset 0) accepts `f2t* >> c_d0` cleanly.
+    # Subclocking `f2(t)* >> ?v` (offset 0) accepts `f2(t)* >> c_d0` cleanly.
     ctx_sub = ClockContext()
     v_sub = VarRef(uid=406, name='sub', is_user=True)
     ctx_sub.solve_equations([(
@@ -1164,13 +1168,13 @@ class ExtendedClockInferenceTest(absltest.TestCase):
       c = Stream.on_base([True, False, True, True], name='c')
       x = counter(1)
       with reset(r):
-        b_del = buffer(when(c, x), delay=2)
-        b_moore = buffer(x, ordering='moore')
+        b_del = auto(when(c, x), delay=2)
+        b_moore = auto(x, ordering='moore')
       return (b_del, b_moore)
 
     g_rb = build_graph(reset_scoped_bufs, optimize=False)
     clks_rb = check_clocks(g_rb)
-    b_nodes = [n for n in g_rb.nodes if n.is_abstract_buffer()]
+    b_nodes = [n for n in g_rb.nodes if n.is_auto()]
     self.assertLen(b_nodes, 2)
     self.assertEqual(clks_rb.buffer_plan(b_nodes[0]).kind, 'shift_reg')
     self.assertEqual(clks_rb.buffer_plan(b_nodes[1]).kind, 'shift_reg')
@@ -1203,9 +1207,9 @@ class ExtendedClockInferenceTest(absltest.TestCase):
       e2 = when(P('(ft)*'), on_c)
       # Create a cluster B with an earlier direct edge from `e1`, plus an
       # upstream cluster A from `e2` feeding into B.
-      b_direct = buffer(e1)
-      a_up = buffer(e2)
-      b_from_a = buffer(a_up)
+      b_direct = auto(e1)
+      a_up = auto(e2)
+      b_from_a = auto(a_up)
       return b_direct + b_from_a
 
     check_clocks(build_graph(reconvergent_phase2a, optimize=False))
@@ -1276,7 +1280,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
     with self.assertRaisesRegex(ClockError, 'max_size'):
       check_clocks(
           build_graph(
-              lambda: buffer(
+              lambda: auto(
                   when(P('(t2f2)*'), counter(1)),
                   to=P('(f2t2)*'),
                   max_size=1,
@@ -1287,14 +1291,14 @@ class ExtendedClockInferenceTest(absltest.TestCase):
     with self.assertRaisesRegex(ClockError, 'asymptotic rates'):
       check_clocks(
           build_graph(
-              lambda: buffer(when(P('(tf)*'), counter(1)), to=P('(tff)*')),
+              lambda: auto(when(P('(tf)*'), counter(1)), to=P('(tff)*')),
               optimize=False,
           )
       )
     with self.assertRaisesRegex(ClockError, 'Non-causal'):
       check_clocks(
           build_graph(
-              lambda: buffer(when(P('(ft)*'), counter(1)), to=P('(tf)*')),
+              lambda: auto(when(P('(ft)*'), counter(1)), to=P('(tf)*')),
               optimize=False,
           )
       )
@@ -1323,7 +1327,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
     self.assertEqual(
         str(clks_pr.stream_clock(g_pr.output[2])), 'clock(c) >> ?b2'
     )
-    self.assertEqual(str(clks_pr.stream_clock(g_pr.output[3])), 'ft* >> ?b3')
+    self.assertEqual(str(clks_pr.stream_clock(g_pr.output[3])), 'f(t)* >> ?b3')
 
     # 2. Structural `_ClockAnalyzer._decompose` preserves `_LeftShiftTerm`
     #    prefix alignment when unifying a free stream with `shift_reg(when)`.
@@ -1337,7 +1341,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
     g_fs = build_graph(free_stream_shift_reg_prog, optimize=False)
     clks_fs = check_clocks(g_fs)
     fs_clk = clks_fs.stream_clock(g_fs.output[1])
-    self.assertEqual(str(fs_clk), 'ft* >> clock(c)')
+    self.assertEqual(str(fs_clk), 'f(t)* >> clock(c)')
     self.assertEqual(fs_clk.left_shift, 1)
     self.assertEqual(fs_clk.steps[0].delay_offset, 1)
 
@@ -1351,21 +1355,21 @@ class ExtendedClockInferenceTest(absltest.TestCase):
       with reset(r_sub):
         cnt = counter(1)
       w = when(when(c, d), cnt)
-      b1 = buffer(cnt, delay=1, name='b1')
-      b2 = buffer(w, delay=1, name='b2')
+      b1 = auto(cnt, delay=1, name='b1')
+      b2 = auto(w, delay=1, name='b2')
       return b1, b2
 
     g_sd = build_graph(scoped_default_delay_prog, optimize=False)
     clks_sd = check_clocks(g_sd)
     b1_clk = clks_sd.stream_clock(g_sd.output[0])
     b2_clk = clks_sd.stream_clock(g_sd.output[1])
-    self.assertEqual(str(b1_clk), 'ft* >> clock(c)')
+    self.assertEqual(str(b1_clk), 'f(t)* >> clock(c)')
     self.assertEqual(b1_clk.left_shift, 1)
     self.assertEqual(b1_clk.steps[0].delay_offset, 1)
-    self.assertEqual(str(b2_clk), 'ft* >> clock(c) >> clock(d)')
+    self.assertEqual(str(b2_clk), 'f(t)* >> clock(c) >> clock(d)')
     self.assertEqual(b2_clk.left_shift, 1)
     self.assertEqual([st.delay_offset for st in b2_clk.steps], [1, 1])
-    buf_nodes_sd = [n for n in g_sd.nodes if n.is_abstract_buffer()]
+    buf_nodes_sd = [n for n in g_sd.nodes if n.is_auto()]
     self.assertLen(buf_nodes_sd, 2)
     for bn in buf_nodes_sd:
       self.assertEqual(clks_sd.buffer_plan(bn).kind, 'shift_reg')
@@ -1376,16 +1380,16 @@ class ExtendedClockInferenceTest(absltest.TestCase):
     def cluster_shift_reconverge_prog():
       c = Stream.on_base([True, False, True, True], name='c')
       x = Stream.on_base([10, 20, 30, 40], name='x')
-      sr1 = shift_reg(buffer(when(c, x)), stages=1)
+      sr1 = shift_reg(auto(when(c, x)), stages=1)
       sr2 = shift_reg(when(c, x), stages=1)
-      j = buffer(sr1) + buffer(sr2)
+      j = auto(sr1) + auto(sr2)
       return j, sr1
 
     g_cs = build_graph(cluster_shift_reconverge_prog, optimize=False)
     clks_cs = check_clocks(g_cs)
     for out_s in g_cs.output:
       cs_clk = clks_cs.stream_clock(out_s)
-      self.assertEqual(str(cs_clk), 'ft* >> clock(c)')
+      self.assertEqual(str(cs_clk), 'f(t)* >> clock(c)')
       self.assertEqual(cs_clk.left_shift, 1)
       self.assertEqual(cs_clk.steps[0].delay_offset, 1)
 
@@ -1458,14 +1462,14 @@ class ExtendedClockInferenceTest(absltest.TestCase):
       )
       sr = shift_reg(when(c, x), stages=1)
       check_clock(sr, clk_shifted)
-      b_rt = buffer(src_tf, to=clk_periodic)
+      b_rt = auto(src_tf, to=clk_periodic)
       check_clock(b_rt, clk_periodic)
       return sr, b_rt
 
     g_rt = build_graph(roundtrip_delay_offset_prog, optimize=False)
     clks_rt = check_clocks(g_rt)
     sr_rt_clk = clks_rt.stream_clock(g_rt.output[0])
-    self.assertEqual(str(sr_rt_clk), 'ft* >> clock(c)')
+    self.assertEqual(str(sr_rt_clk), 'f(t)* >> clock(c)')
     self.assertEqual(sr_rt_clk.left_shift, 1)
     self.assertEqual(sr_rt_clk.steps[0].delay_offset, 1)
     b_rt_clk = clks_rt.stream_clock(g_rt.output[1])
@@ -1518,8 +1522,8 @@ class ExtendedClockInferenceTest(absltest.TestCase):
       x = when(P('(tf)*'), Stream.on_base([1, 2, 3, 4, 5, 6], name='x'))
       y = when(P('(ft)*'), Stream.on_base([10, 20, 30, 40, 50, 60], name='y'))
       with reset(False):
-        c1 = buffer(x) + buffer(fby(0, lambda: c2))
-        c2 = buffer(y) + buffer(c1)
+        c1 = auto(x) + auto(fby(0, lambda: c2))
+        c2 = auto(y) + auto(c1)
       return c1, c2
 
     g_tf = build_graph(cyclic_tf_ft, optimize=False)
@@ -1539,8 +1543,8 @@ class ExtendedClockInferenceTest(absltest.TestCase):
           Stream.on_base([10, 20, 30, 40, 50, 60, 70, 80], name='y'),
       )
       with reset(False):
-        c1 = buffer(x) + buffer(fby(0, lambda: c2))
-        c2 = buffer(y) + buffer(c1)
+        c1 = auto(x) + auto(fby(0, lambda: c2))
+        c2 = auto(y) + auto(c1)
       return c1, c2
 
     g_tt = build_graph(cyclic_ttff_tftf, optimize=False)
@@ -1560,8 +1564,8 @@ class ExtendedClockInferenceTest(absltest.TestCase):
           when(d, Stream.on_base([10, 20, 30, 40, 50, 60], name='y')),
       )
       with reset(False):
-        c1 = buffer(x) + buffer(fby(0, lambda: c2))
-        c2 = buffer(y) + buffer(c1)
+        c1 = auto(x) + auto(fby(0, lambda: c2))
+        c2 = auto(y) + auto(c1)
       return c1, c2
 
     g_dep = build_graph(cyclic_dep_tf_ft, optimize=False)
@@ -1635,7 +1639,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
   def test_review_and_ultra_review_regressions(self):
     # 1. `delay(k) >> b` / `delay(k) >> clk(...)` shift & unshift cleanly
     #    (both `ClockVar` and `clk(when(...))`, plus P2d soundness S2-1a and
-    #    subclocking on `fkt*` S2-1b).
+    #    subclocking on `fk(t)*` S2-1b).
     def delay_var_and_clk_ref():
       c = Stream.on_base([True, False, True, False], name='c')
       x = Stream.on_base([1, 2, 3, 4], name='x')
@@ -1716,18 +1720,18 @@ class ExtendedClockInferenceTest(absltest.TestCase):
     self.assertEqual(c_fused.relative_steps(c_p2), ())
     self.assertEqual(
         Clock.polymorphic(0).relative_steps(
-            Clock(steps=(PeriodicStep(P('f*')),))
+            Clock(steps=(PeriodicStep(P('(f)*')),))
         ),
-        (PeriodicStep(P('f*')),),
+        (PeriodicStep(P('(f)*')),),
     )
 
     # 3. `_ClockAnalyzer`: `shift_reg` on never-active periodic subclock
-    #    absorbs `f*`; `f*` never unsafely links distinct vars;
+    #    absorbs `(f)*`; `(f)*` never unsafely links distinct vars;
     #    `_LeftShiftTerm` does not swap left/right; `_term_from_steps`
     #    preserves `delay_offset`.
     def false_sr_prog():
       x = Stream.on_base([1, 2, 3], name='x')
-      never_x = when(P('ft*'), when(P('tf*'), x))
+      never_x = when(P('f(t)*'), when(P('t(f)*'), x))
       return shift_reg(never_x, stages=1) + never_x
 
     g_fsr = build_graph(false_sr_prog, optimize=False)
@@ -1737,8 +1741,8 @@ class ExtendedClockInferenceTest(absltest.TestCase):
       c = Stream.on_base([True, False, True, False], name='c')
       x = Stream(name='x')
       y = Stream(name='y')
-      a = when(P('ft*'), when(P('tf*'), x))
-      b = when(P('fft*'), when(P('ttf*'), y))
+      a = when(P('f(t)*'), when(P('t(f)*'), x))
+      b = when(P('f2(t)*'), when(P('t2(f)*'), y))
       u1 = x + fby(0, Stream(1))
       u2 = y + when(c, Stream(1))
       return a + b, u1, u2
@@ -1749,7 +1753,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
       c = Stream.on_base([True, False, True, False], name='c')
       x = Stream(name='x')
       y = shift_reg(x, stages=2)
-      z = when(P('fft*'), when(c, Stream(1)))
+      z = when(P('f2(t)*'), when(c, Stream(1)))
       return y + z
 
     with self.assertRaises(ClockError):
@@ -1803,9 +1807,9 @@ class ExtendedClockInferenceTest(absltest.TestCase):
     #    order-independent / unreset `shift_reg` reset scopes.
     def chained_dep_buffers():
       x = Stream.on_base([1, 2, 3, 4], name='x')
-      b1 = buffer(shift_reg(x, stages=2), ordering='moore')
+      b1 = auto(shift_reg(x, stages=2), ordering='moore')
       d = b1 > 0
-      b2 = buffer(when(d, b1))
+      b2 = auto(when(d, b1))
       return b2
 
     g_ch = build_graph(chained_dep_buffers, optimize=False)
@@ -1817,7 +1821,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
     def poly_reconvergent_buf():
       c = Stream.on_base([True, False, True, False], name='c')
       x = when(c, Stream.on_base([1, 2, 3, 4], name='x'))
-      return buffer(x) + buffer(Stream(1))
+      return auto(x) + auto(Stream(1))
 
     check_clocks(build_graph(poly_reconvergent_buf, optimize=False))
 
@@ -1826,7 +1830,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
       r = Stream.on_base([False, True, False, False], name='r')
       x_sr = shift_reg(u, stages=2)
       with reset(r):
-        b = buffer(x_sr)
+        b = auto(x_sr)
       return b
 
     g_ur = build_graph(unreset_sr_into_reset_buf, optimize=False)
@@ -1922,7 +1926,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
       c = Stream.on_base([True, False, True, False], name='c')
       a_v = ClockVar('a')
       clock_eq(a_v, clock(c))
-      return buffer(Stream([1, 2, 3]), to=a_v)
+      return auto(Stream([1, 2, 3]), to=a_v)
 
     g_bt = build_graph(lowered_buf_to_var_prog, optimize=False)
     low_bt = lower_resets(g_bt, check_clocks(g_bt))
@@ -1947,23 +1951,23 @@ class ExtendedClockInferenceTest(absltest.TestCase):
     check_clocks(lower_resets(g_kc, check_clocks(g_kc)))
 
     #   (b) Phase 2 incorporates buffer edges whose outputs were unified with
-    #       shifted (`ft* >> ?b1`) or refined (`?b1 >> (tf)*`) cluster vars.
+    #       shifted (`f(t)* >> ?b1`) or refined (`?b1 >> (tf)*`) cluster vars.
     def shifted_target_buf_prog():
       x = Stream.on_base([1, 2, 3, 4], name='x')
       y = shift_reg(x, stages=2)
-      b1 = buffer(x)
-      b2 = buffer(y)
+      b1 = auto(x)
+      b2 = auto(y)
       return shift_reg(b1, stages=1) + b2
 
     g_st = build_graph(shifted_target_buf_prog, optimize=False)
     clks_st = check_clocks(g_st)
-    self.assertEqual(str(clks_st.stream_clock(g_st.output)), 'f2t*')
+    self.assertEqual(str(clks_st.stream_clock(g_st.output)), 'f2(t)*')
 
     def refined_target_buf_prog():
       x = Stream.on_base([1, 2, 3, 4], name='x')
       y = when(P('(ft)*'), x)
-      b1 = buffer(x)
-      b2 = buffer(y)
+      b1 = auto(x)
+      b2 = auto(y)
       return when(P('(tf)*'), b1) + b2
 
     g_rt = build_graph(refined_target_buf_prog, optimize=False)
@@ -1976,7 +1980,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
       x = Stream.on_base([1, 2, 3, 4], name='x')
       with reset(r):
         ev = when(P('(tf)*'), x)
-        b = buffer(ev, ordering='moore')
+        b = auto(ev, ordering='moore')
         return b + shift_reg(ev, stages=1)
 
     g_rm = build_graph(reset_phase2_moore_prog, optimize=False)
@@ -2020,7 +2024,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
       c = Stream.on_base([True, False, True, False], name='c')
       x = Stream.on_base([1, 2, 3, 4], name='x')
       y = with_clock(shift_reg(when(c, x), stages=1), bv)
-      z = buffer(y, to=delay(1) >> bv)
+      z = auto(y, to=delay(1) >> bv)
       return z
 
     g_gdv = build_graph(grounded_delay_var_prog, optimize=False)
@@ -2033,17 +2037,17 @@ class ExtendedClockInferenceTest(absltest.TestCase):
     )
 
     #   (c) Reconvergent finite periodic clocks (`period_ones == 0`) infer
-    #       matching finite cluster words instead of collapsing to `f*`.
+    #       matching finite cluster words instead of collapsing to `(f)*`.
     def finite_reconv_prog():
       x = Stream.on_base([1, 2, 3, 4], name='x')
-      once_x = when(P('tf*'), x)
-      b1 = buffer(once_x)
-      b2 = buffer(once_x)
+      once_x = when(P('t(f)*'), x)
+      b1 = auto(once_x)
+      b2 = auto(once_x)
       return when(P('(tf)*'), b1) + b2
 
     g_fr = build_graph(finite_reconv_prog, optimize=False)
     clks_fr = check_clocks(g_fr)
-    self.assertEqual(str(clks_fr.stream_clock(g_fr.output)), 'tf*')
+    self.assertEqual(str(clks_fr.stream_clock(g_fr.output)), 't(f)*')
 
     #   (d) `_prove_exclusive` does not peel non-delay `PeriodicStep`s to
     #       unsoundly match unprefixed base-clock `assume_exclusive` facts.
@@ -2056,6 +2060,425 @@ class ExtendedClockInferenceTest(absltest.TestCase):
 
     with self.assertRaises(ClockError):
       check_clocks(build_graph(non_delay_peel_prog, optimize=False))
+
+    # 17. Reset-scoped `P2d` unification across `auto()` + `shift_reg(1)`
+    #     (systolic-style skew/deskew under dynamic `reset(rst)`).
+    def reset_systolic_skew_prog():
+      r = Stream.on_base([False, False, False, False, True, False], name='r')
+      r0 = Stream.on_base([1, 2, 3, 4, 5, 6], name='r0')
+      r1 = Stream.on_base([10, 20, 30, 40, 50, 60], name='r1')
+      c0 = Stream.on_base([1, 1, 1, 1, 1, 1], name='c0')
+      c1 = Stream.on_base([2, 2, 2, 2, 2, 2], name='c1')
+      with reset(r):
+        ri = auto((r0, r1), name='row_skew')
+        ci = auto((c0, c1), name='col_skew')
+        # 2x2 systolic grid with `shift_reg(1)` inter-PE hops.
+        p00_r, p00_c = shift_reg(ri[0], 1), shift_reg(ri[0] * ci[0], 1)
+        p01_c = shift_reg(p00_r * ci[1], 1)
+        p10_r, p10_c = shift_reg(ri[1], 1), p00_c + ri[1] * shift_reg(ci[0], 1)
+        p11_c = p01_c + p10_r * shift_reg(ci[1], 1)
+        out = auto((p10_c, p11_c), name='deskew')
+      return out[0] + out[1]
+
+    g_sys = build_graph(reset_systolic_skew_prog, optimize=False)
+    clks_sys = check_clocks(g_sys)
+    plans_sys = {
+        n.name: (clks_sys.buffer_plan(n).kind, clks_sys.buffer_plan(n).stages)
+        for n in g_sys.nodes
+        if n.is_auto()
+    }
+    self.assertEqual(
+        plans_sys,
+        {
+            'row_skew_0': ('wire', 0),
+            'row_skew_1': ('shift_reg', 1),
+            'col_skew_0': ('wire', 0),
+            'col_skew_1': ('shift_reg', 1),
+            'deskew_0': ('shift_reg', 1),
+            'deskew_1': ('wire', 0),
+        },
+    )
+    expected_sys = [Absent, Absent, 33, 66, Absent, Absent]
+    for timing in (Timing.SYNC, Timing.ASYNC):
+      for domain in (Domain.KAHN, Domain.SCOTT):
+        with self.subTest(case='reset_systolic_skew', t=timing, d=domain):
+          g_m = build_graph(
+              reset_systolic_skew_prog,
+              timing=timing,
+              domain=domain,
+              optimize=False,
+          )
+          c_m = check_clocks(g_m)
+          want = (
+              expected_sys
+              if timing is Timing.SYNC
+              else present_values(expected_sys)
+          )
+          self.assertEqual(
+              Scheduler.run_graph(g_m, horizon=6, clocks=c_m), want
+          )
+          low_m = lower_buffers(g_m, c_m)
+          self.assertFalse(any(n.is_auto() for n in low_m.nodes))
+          self.assertEqual(
+              Scheduler.run_graph(low_m, horizon=6, clocks=check_clocks(low_m)),
+              want,
+          )
+
+    # 18. Exported `@psyre_node` boolean streams are visible at caller scope
+    #     depth as `when()` selectors (including inside non-node `push_prefix`),
+    #     while partially-exported and unexported reset-scoped streams still
+    #     fail with `Scope extrusion`.
+    def exported_selector_prog():
+      @psyre_node('inner_pred')
+      def inner_pred(x):
+        return x > 0
+
+      @psyre_node('outer_pred')
+      def outer_pred(x):
+        return inner_pred(x)
+
+      x = Stream.on_base([1, -2, 3, -4], name='x')
+      pred = outer_pred(x)
+      return when(pred, auto(x, name='x_auto'))
+
+    g_exp = build_graph(exported_selector_prog, optimize=False)
+    clks_exp = check_clocks(g_exp)
+    self.assertEqual(
+        Scheduler.run_graph(g_exp, horizon=4, clocks=clks_exp),
+        [1, Absent, 3, Absent],
+    )
+
+    def prefixed_node_exported_selector():
+      b_top = ClockVar('b_top')
+
+      @psyre_node('inner_prefixed')
+      def inner_prefixed(x):
+        return x > 0
+
+      x = Stream.on_base([1, -2, 3, -4], name='x')
+      with push_prefix('blk'):
+        pred = inner_prefixed(x)
+      clock_eq(b_top, clock(pred))
+      return when(pred, x)
+
+    g_pfx = build_graph(prefixed_node_exported_selector, optimize=False)
+    self.assertEqual(
+        Scheduler.run_graph(g_pfx, horizon=4, clocks=check_clocks(g_pfx)),
+        [1, Absent, 3, Absent],
+    )
+
+    def partially_exported_bad():
+      b_top = ClockVar('b_top')
+      ext = with_clock(Stream(name='ext'), b_top)
+
+      @psyre_node('inner_part')
+      def inner_part(x):
+        return x > 0
+
+      @psyre_node('outer_part')
+      def outer_part(x):
+        c_local = inner_part(x)
+        clock_eq(b_top, clock(c_local))
+        return x + 1
+
+      return outer_part(Stream.on_base([1, -2, 3, -4], name='x')), ext
+
+    with self.assertRaisesRegex(ClockError, 'Scope extrusion: stream clock'):
+      check_clocks(build_graph(partially_exported_bad, optimize=False))
+
+    def partially_exported_outer_ok():
+      @psyre_node('inner_ok')
+      def inner_ok(x):
+        return x > 0
+
+      @psyre_node('outer_ok')
+      def outer_ok(x):
+        b_outer = ClockVar('b_outer')
+        c_local = inner_ok(x)
+        clock_eq(b_outer, clock(c_local))
+        return when(c_local, x)
+
+      return outer_ok(Stream.on_base([1, -2, 3, -4], name='x'))
+
+    check_clocks(build_graph(partially_exported_outer_ok, optimize=False))
+
+    def unexported_reset_sr_bad():
+      b_top = ClockVar('b_top')
+      ext = with_clock(Stream(name='ext'), b_top)
+
+      @psyre_node('rst_scope')
+      def rst_scope(x):
+        r_loc = x < 0
+        with reset(r_loc):
+          sr = shift_reg(x, stages=1)
+        clock_eq(b_top, clk(sr))
+        return x + 1
+
+      return rst_scope(Stream.on_base([1, -2, 3, -4], name='x')), ext
+
+    with self.assertRaisesRegex(
+        ClockError, 'Scope extrusion: reset-scoped periodic clock'
+    ):
+      check_clocks(build_graph(unexported_reset_sr_bad, optimize=False))
+
+    # 19. Reset-scoped P2b / P2c / P2d unification and drain-unifier guards.
+    # P2b same-var: matching reset succeeds; mismatched reset raises.
+    ctx_p2b_ok = ClockContext()
+    vb = VarRef(uid=910, name='vb', is_user=True)
+    ctx_p2b_ok.solve_equations([(
+        make_spine((PeriodicStep(P('(ttff)*'), reset_scope=(1,)), vb)),
+        make_spine((PeriodicStep(P('(tftf)*'), reset_scope=(1,)), vb)),
+        None,
+    )])
+    self.assertEqual(
+        ctx_p2b_ok.apply(DepSpine((vb,))).parts[0].reset_scope, (1,)
+    )
+    for r_rhs in ((2,), ()):
+      with self.subTest(case='p2b_reset_mismatch', r_rhs=r_rhs):
+        with self.assertRaises(ClockSolverError):
+          ClockContext().solve_equations([(
+              make_spine((PeriodicStep(P('(ttff)*'), reset_scope=(1,)), vb)),
+              make_spine((PeriodicStep(P('(tftf)*'), reset_scope=r_rhs), vb)),
+              None,
+          )])
+
+    # P2c single-var vs concrete: matching reset peels; mismatch raises.
+    vc = VarRef(uid=911, name='vc', is_user=True)
+    ctx_p2c_ok = ClockContext()
+    ctx_p2c_ok.solve_equations([(
+        make_spine((
+            PeriodicStep(delay(1), reset_scope=(1,)),
+            vc,
+            PeriodicStep(P('(tf)*'), reset_scope=(2,)),
+        )),
+        make_spine((
+            PeriodicStep(delay(2), reset_scope=(1,)),
+            PeriodicStep(P('(tf)*'), reset_scope=(2,)),
+        )),
+        None,
+    )])
+    self.assertEqual(
+        ctx_p2c_ok.apply(DepSpine((vc,))),
+        make_spine((PeriodicStep(delay(1), reset_scope=(1,)),)),
+    )
+    for lhs_r, rhs_r in (
+        ((1,), (2,)),  # left peel mismatch
+        ((1,), ()),
+    ):
+      with self.subTest(case='p2c_left_mismatch', lhs_r=lhs_r, rhs_r=rhs_r):
+        with self.assertRaises(ClockSolverError):
+          ClockContext().solve_equations([(
+              make_spine((PeriodicStep(delay(1), reset_scope=lhs_r), vc)),
+              make_spine((PeriodicStep(delay(2), reset_scope=rhs_r),)),
+              None,
+          )])
+      with self.subTest(case='p2c_right_mismatch', lhs_r=lhs_r, rhs_r=rhs_r):
+        with self.assertRaises(ClockSolverError):
+          ClockContext().solve_equations([(
+              make_spine((vc, PeriodicStep(P('(tf)*'), reset_scope=lhs_r))),
+              make_spine((PeriodicStep(P('(tfff)*'), reset_scope=rhs_r),)),
+              None,
+          )])
+
+    # P2d distinct-var: left/right reset mismatches raise; matching right reset
+    # succeeds; Subcase 3 drain unifier rejects reset-scoped clocks.
+    u1 = VarRef(uid=912, name='u1', is_user=True)
+    u2 = VarRef(uid=913, name='u2', is_user=True)
+    for r_rhs in ((2,), ()):
+      with self.subTest(case='p2d_left_mismatch', r_rhs=r_rhs):
+        with self.assertRaises(ClockSolverError):
+          ClockContext().solve_equations([(
+              make_spine((PeriodicStep(delay(1), reset_scope=(1,)), u1)),
+              make_spine((PeriodicStep(delay(2), reset_scope=r_rhs), u2)),
+              None,
+          )])
+      with self.subTest(case='p2d_right_mismatch', r_rhs=r_rhs):
+        with self.assertRaises(ClockSolverError):
+          ClockContext().solve_equations([(
+              make_spine((u1, PeriodicStep(P('(tf)*'), reset_scope=(1,)))),
+              make_spine((u2, PeriodicStep(P('(ft)*'), reset_scope=r_rhs))),
+              None,
+          )])
+    ctx_p2d_rst = ClockContext()
+    ctx_p2d_rst.solve_equations([(
+        make_spine((u1, PeriodicStep(P('(tff)*'), reset_scope=(2,)))),
+        make_spine((u2, PeriodicStep(P('(ft)*'), reset_scope=(2,)))),
+        None,
+    )])
+    self.assertEqual(
+        ctx_p2d_rst.apply(DepSpine((u1,))).parts[-1].reset_scope, (2,)
+    )
+    self.assertEqual(
+        ctx_p2d_rst.apply(DepSpine((u2,))).parts[-1].reset_scope, (2,)
+    )
+    for drain_eq in (
+        (
+            make_spine((u1, d_step)),
+            make_spine((u2, PeriodicStep(P('(tf)*'), reset_scope=(1,)))),
+            None,
+        ),
+        (
+            make_spine((u1, PeriodicStep(P('(tf)*'), reset_scope=(1,)))),
+            make_spine((u2, d_step)),
+            None,
+        ),
+    ):
+      with self.subTest(case='p2d_drain_reset_guard', eq=drain_eq[0]):
+        ctx_dr = ClockContext()
+        with self.assertRaises(ClockSolverError):
+          ctx_dr.solve_equations([drain_eq])
+        self.assertEmpty(ctx_dr.unifiers)
+
+  def test_pure_delay_shift_commutation(self):
+    # 1. Ungrounded feedback loop mixing `shift_reg(..., 1)` and
+    #    `when(delay(1), ...)` + `merge(delay(2), ...)` + `auto()`, plus
+    #    `lower_buffers` verification under `_ClockAnalyzer`.
+    def prog_base_commute():
+      s = fby(1, lambda: s + 1)
+      step1 = shift_reg(s, stages=1) + when(delay(1), s)
+      step2 = shift_reg(step1, stages=1) + when(delay(1), step1)
+      aligned = auto(s) + step2
+      lifted = merge(delay(2), aligned, Stream(0))
+      return s, step1, step2, lifted
+
+    g_base = build_graph(prog_base_commute, optimize=False)
+    clks_base = check_clocks(g_base)
+    self.assertEqual(
+        [str(clks_base.stream_clock(o)) for o in g_base.output],
+        ['base', 'f(t)*', 'f2(t)*', 'base'],
+    )
+    auto_nodes = [n for n in g_base.nodes if n.is_auto()]
+    self.assertLen(auto_nodes, 1)
+    self.assertEqual(clks_base.buffer_plan(auto_nodes[0]).kind, 'shift_reg')
+    self.assertEqual(clks_base.buffer_plan(auto_nodes[0]).stages, 2)
+    low_base = lower_buffers(g_base, clks_base)
+    low_clks = check_clocks(low_base)
+    self.assertEqual(
+        [str(low_clks.stream_clock(o)) for o in low_base.output],
+        ['base', 'f(t)*', 'f2(t)*', 'base'],
+    )
+
+    # 2. Same commutation pattern driven by a shifted `auto()` input shifts
+    #    automatically to `f2(t)*` / `f3(t)*`.
+    def prog_shifted_commute():
+      src = shift_reg(counter(1), stages=2)
+      s = auto(src)
+      step1 = shift_reg(s, stages=1) + when(delay(1), s)
+      return s, step1
+
+    g_sh = build_graph(prog_shifted_commute, optimize=False)
+    clks_sh = check_clocks(g_sh)
+    self.assertEqual(
+        [str(clks_sh.stream_clock(o)) for o in g_sh.output],
+        ['f2(t)*', 'f3(t)*'],
+    )
+
+    # 3. Matching reset scope succeeds; mismatched reset scopes reject.
+    def prog_reset_commute():
+      r = Stream.on_base([False, False, True, False], name='r')
+      with reset(r):
+        s = fby(1, lambda: s + 1)
+        step1 = shift_reg(s, stages=1) + when(delay(1), s)
+        return auto(s) + step1
+
+    g_rst = build_graph(prog_reset_commute, optimize=False)
+    clks_rst = check_clocks(g_rst)
+    self.assertEqual(str(clks_rst.stream_clock(g_rst.output)), 'f(t)*')
+
+    def prog_bad_reset_commute():
+      r1 = Stream.on_base([False, True, False, False], name='r1')
+      r2 = Stream.on_base([False, False, True, False], name='r2')
+      s = fby(1, lambda: s + 1)
+      with reset(r1):
+        a = shift_reg(s, stages=1)
+      with reset(r2):
+        b = when(delay(1), s)
+      return auto(s), a + b
+
+    with self.assertRaises(ClockError):
+      check_clocks(build_graph(prog_bad_reset_commute, optimize=False))
+
+    # 4. Soundness: constraining the commuting internal var to a non-delay
+    #    periodic clock (`(tf)*`) or dependent `clock(c)` rejects.
+    def prog_bad_periodic():
+      s = fby(1, lambda: s + 1)
+      step1 = shift_reg(s, stages=1) + when(delay(1), s)
+      return auto(s), step1, s + when(P('(tf)*'), counter(1))
+
+    with self.assertRaises(ClockError):
+      check_clocks(build_graph(prog_bad_periodic, optimize=False))
+
+    def prog_bad_dependent():
+      c = Stream.on_base([True, False, True, False], name='c')
+      s = fby(1, lambda: s + 1)
+      step1 = shift_reg(s, stages=1) + when(delay(1), s)
+      return auto(s), step1, s + when(c, counter(1))
+
+    with self.assertRaises(ClockError):
+      check_clocks(build_graph(prog_bad_dependent, optimize=False))
+
+    # 5. Soundness: polymorphic user `ClockVar` never commutes with `shift_reg`.
+    def prog_bad_user_var():
+      b = ClockVar('b')
+      x = Stream(name='x', clock=b)
+      return shift_reg(x, stages=1) + when(delay(1), x)
+
+    with self.assertRaises(ClockError):
+      check_clocks(build_graph(prog_bad_user_var, optimize=False))
+
+    # 6. Soundness: mismatched total delays reject in both solvers.
+    for use_auto in (False, True):
+      with self.subTest(case='delay_mismatch', use_auto=use_auto):
+        def prog_bad_total(with_auto=use_auto):
+          s = fby(1, lambda: s + 1)
+          bad = shift_reg(s, stages=1) + when(delay(2), s)
+          return (auto(s), bad) if with_auto else bad
+
+        with self.assertRaises(ClockError):
+          check_clocks(build_graph(prog_bad_total, optimize=False))
+
+    # 7. Direct `ClockContext`: P2d pure-delay cancellation equates distinct
+    #    internal vars without excess delay, and rejects user `ClockVar`s.
+    ctx_ok = ClockContext()
+    n0 = ctx_ok.fresh_var('n0')
+    n1 = ctx_ok.fresh_var('n1')
+    ctx_ok.solve_equations([
+        (
+            make_spine((PeriodicStep(delay(1)), n0.with_delay_offset(1))),
+            make_spine((n0, PeriodicStep(delay(1)))),
+            None,
+        ),
+        (
+            make_spine((
+                PeriodicStep(delay(3)),
+                n0.with_delay_offset(3),
+                PeriodicStep(delay(3)),
+            )),
+            make_spine((n1, PeriodicStep(delay(6)))),
+            None,
+        ),
+    ])
+    self.assertEqual(
+        ctx_ok.apply(DepSpine((n0,))), ctx_ok.apply(DepSpine((n1,)))
+    )
+    self.assertLen(ctx_ok.apply(DepSpine((n0,))).parts, 1)
+
+    ctx_bad_u = ClockContext()
+    v_int = ctx_bad_u.fresh_var('vi')
+    v_usr = VarRef(uid=920, name='bu', is_user=True)
+    with self.assertRaises(ClockSolverError):
+      ctx_bad_u.solve_equations([
+          (
+              make_spine((PeriodicStep(delay(1)), v_int.with_delay_offset(1))),
+              make_spine((v_int, PeriodicStep(delay(1)))),
+              None,
+          ),
+          (
+              make_spine((PeriodicStep(delay(1)), v_int.with_delay_offset(1))),
+              make_spine((v_usr, PeriodicStep(delay(1)))),
+              None,
+          ),
+      ])
 
 
 if __name__ == '__main__':

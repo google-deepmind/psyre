@@ -26,7 +26,7 @@ stream may be defined through `post` of itself.
 
 Top-level export tiers (see `__all__`):
 - **Core DSL & Streams:** `Stream`, `Absent`, `Bottom`, `Timing`, `Domain`,
-  `EMPTY_WORD`, `StaticWord`, `StaticSequence`, `repeat`, `word_concat`, 22
+  `EMPTY_WORD`, `StaticWord`, `StaticSequence`, `repeat`, `word_concat`, 23
   built-in primitives, and scalar/tuple math helpers (`axpy`, `exp`, `sumprod`,
   `tanh`, `random_stream`, `top2_softmax`, `grad_top2_softmax`).
 - **Control:** `match` / `automaton` submodules (kept as submodules so
@@ -124,6 +124,7 @@ from psyre.common import (
     Domain,
     LazyThunk,
     Timing,
+    auto,
     buffer,
     counter,
     current,
@@ -231,6 +232,7 @@ __all__ = (
     'StaticWord',
     'Stream',
     'Timing',
+    'auto',
     'axpy',
     'buffer',
     'counter',

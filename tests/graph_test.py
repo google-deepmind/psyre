@@ -2945,15 +2945,16 @@ class GraphTest(absltest.TestCase):
         (psyre.fby, ['init', 'x', 'n', 'name']),
         (psyre.when, ['c', 'i', 'values', 'negated', 'selector', 'name']),
         (
+            psyre.auto,
+            ['x', 'to', 'delay', 'max_size', 'ordering', 'name'],
+        ),
+        (
             psyre.buffer,
             [
                 'i_stream',
                 'i_p_stream',
                 'o_p_stream',
                 'size',
-                'to',
-                'delay',
-                'max_size',
                 'ordering',
                 'name',
             ],

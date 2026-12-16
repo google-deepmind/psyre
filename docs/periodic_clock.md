@@ -13,7 +13,7 @@ n-synchronous clocks** (inspired by n-Synchronous Kahn Networks and dependent
 periodic clock calculi):
 
 - **Periodic boolean words (`psyre.periodic_clock`)**: Run-length-encoded
-  eventually periodic boolean sequences `u(v)*` / `uv*` (`PeriodicWord`,
+  eventually periodic boolean sequences `u(v)*` (`PeriodicWord`,
   `P('...')`), supporting exact subsampling composition (`flatten`), inverse
   subsampling (`left_unify`, `right_unify`), exact asymptotic rate
   (`same_asymptotic_rate`), minimum causal delay (`min_causal_shift`), and
@@ -29,11 +29,11 @@ periodic clock calculi):
   unification (`P1`–`P4`) with automatic `RIGHT_DRAIN` / `LEFT_DRAIN` stream
   unifiers, a five-rule compositional exclusivity and partition prover, Tarjan
   SCC condensation with Bellman–Ford left-shift propagation, and automatic
-  sizing of explicit clock-adapting `buffer(...)` sites (`wire`, `shift_reg`, or
+  sizing of explicit clock-adapting `auto(...)` sites (`wire`, `shift_reg`, or
   `moore`/`mealy` FIFO).
 - **Stage-1 lowering & transparent Stage-2 execution (`psyre.clock_lowering`)**:
-  `build_graph` keeps abstract `buffer(...)` nodes intact and
-  [`Scheduler.run_graph`](scheduler.md) lowers unifiers and abstract buffers
+  `build_graph` keeps `auto(...)` nodes intact and
+  [`Scheduler.run_graph`](scheduler.md) lowers unifiers and `auto` sites
   automatically on an internal clone (leaving the caller's `Graph` unchanged),
   while `lower_buffers(graph, clocks)` provides the explicit Stage-1
   graph-to-graph pass for IR inspection, visualization, and downstream tools.
@@ -42,22 +42,22 @@ periodic clock calculi):
 
 ### Periodic Words and `P` Literals
 
-Periodic boolean words use Psyre's caret-free clock notation (`t`/`f` or
-`1`/`0`, optional `()` around single characters, finite repeats `k`, infinite
-period `*`, parenthesized repeated digits `(0)k`/`(1)k`, and `.` before
-concatenated digits such as `0.1` or `(0)4.1*`; `[]` brackets are reserved for
-static streams):
+Periodic boolean words use Psyre's caret-free parenthesized period notation
+(`u(v)*` with `t`/`f` or `1`/`0`, finite repeats `k`, infinite period `(v)*`
+with bare single-bit `v*` also accepted on input, parenthesized repeated digits
+`(0)k`/`(1)k`, and `.` before concatenated digits such as `0.1` or `(0)4.(1)*`;
+`[]` brackets are reserved for static streams):
 
 ```python
 from psyre import P, PeriodicWord, always, burst, delay, every, never
 
 w_even = P('(tf)*')         # 1, 0, 1, 0, ...  (rate 1/2); also P('(1.0)*')
 w_odd = P('(ft)*')          # 0, 1, 0, 1, ...  (rate 1/2); also P('(0.1)*')
-w_delay2 = P('f2t*')        # 0, 0, 1, 1, ...  == delay(2); also P('(0)2.1*')
+w_delay2 = P('f2(t)*')      # 0, 0, 1, 1, ...  == delay(2); also P('(0)2.(1)*')
 w_burst = burst(2, 4)       # P('(t2f2)*'), rate 1/2
 w_every = every(3, phase=1) # P('(ftf)*'), rate 1/3
-w_never = never()           # P('f*') (or P('(f)*'), P('0*')), rate 0
-w_always = always()         # P('t*') (or P('(t)*'), P('1*'), P('base')), rate 1
+w_never = never()           # P('(f)*') (or P('(0)*')), rate 0
+w_always = always()         # P('(t)*') (or P('(1)*'), P('base')), rate 1
 ```
 
 `PeriodicWord` stores canonicalized run-length-encoded `(prefix, period)` tuples
@@ -75,7 +75,7 @@ from psyre import (
     P,
     Stream,
     assume_exclusive,
-    buffer,
+    auto,
     build_graph,
     check_clock,
     check_exclusive,
@@ -90,8 +90,8 @@ from psyre import (
 
 # Concrete dependent + periodic refinement (`>>` chains outer-to-inner
 # left-to-right: `clock_on(c) >> P('(tf)*')`,
-# `P('ft*') >> clk(on_c) >> P('(ft)*')`). Note that a leading literal
-# `delay(k) >> E` / `P('fkt*') >> E` shifts `E` left in time by `k` cycles,
+# `P('f(t)*') >> clk(on_c) >> P('(ft)*')`). Note that a leading literal
+# `delay(k) >> E` / `P('fk(t)*') >> E` shifts `E` left in time by `k` cycles,
 # whereas general `p >> q` refines `p` by subclock `q`. (The `clock` submodule
 # stays unshadowed at top level; `from psyre.clock_expr import clock` is also
 # available directly.)
@@ -99,7 +99,7 @@ def prog():
   c = Stream([True, False, True, True], name='c')
   on_c = when(c, Stream([1, 2, 3, 4]))
   in_s = when(P('(tf)*'), on_c)
-  out_s = buffer(in_s, to=P('ft*') >> clk(on_c) >> P('(ft)*'))
+  out_s = auto(in_s, to=P('f(t)*') >> clk(on_c) >> P('(ft)*'))
 
   # Polymorphic variables and explicit unification / verification constraints:
   m, s = ClockVar('m'), ClockVar('s')
@@ -140,11 +140,14 @@ with psyre_equations() as prog:
     __output__ = x
 ```
 
-## Clock-Adapting `buffer(...)` & `shift_reg(...)`
+## Clock-Adapting `auto(...)` & `shift_reg(...)`
 
-Automatic delay and bounded FIFO sizing runs **only at explicit abstract
-`buffer(...)` sites** (`buffer(x, *, to=..., delay=..., max_size=None,
-ordering='auto')`), keeping all implicit stream equations strictly synchronous:
+Automatic delay and bounded FIFO sizing runs **only at explicit `auto(...)`
+sites** (`auto(x, *, to=..., delay=..., max_size=None, ordering='auto')`,
+mapping elementwise across PyTrees of `Stream`s such as tuples, lists, dicts,
+and `NamedTuple`s), keeping all implicit stream equations strictly synchronous
+and reserving `buffer(x, i_p, o_p, size=L, *, ordering='legacy')` strictly for
+concrete 3-argument FIFOs:
 
 | Buffer Form | Inferred `BufferPlan` | Semantics & Causality |
 |---|---|---|
@@ -155,7 +158,7 @@ ordering='auto')`), keeping all implicit stream equations strictly synchronous:
 Explicit **`shift_reg(i, stages=1)`** shifts any stream (including strictly
 subclocked streams) by `stages` ticks of its execution clock (`base` outside
 arm scopes, or the enclosing arm clock inside `match`/`automaton`), prepending
-`delay(stages)` (`f<stages>t*`) to the stream's clock and flushing in-flight
+`delay(stages)` (`f<stages>(t)*`) to the stream's clock and flushing in-flight
 slots to `Absent` on reset.
 
 ## Stream Unifiers (`RIGHT_DRAIN` / `LEFT_DRAIN`) & Lowering
@@ -182,7 +185,7 @@ base `?b` and two boolean control symbols `(usup, vsup)`:
 - **`BufferPlan`**: Frozen plan (`kind`, `size`, `stages`, `ordering`,
   `base_clock`, `in_clock`, `out_clock`, `in_word`, `out_word`,
   `in_left_shift`, `out_left_shift`, `reset_scope`, `is_cycle_breaking`)
-  attached per abstract `buffer` node on `ClockAnalysis.buffer_plan(node)`.
+  attached per `auto` node on `ClockAnalysis.buffer_plan(node)`.
 - **`StreamUnifier`**: Frozen specification of a synthesized `RIGHT_DRAIN` or
   `LEFT_DRAIN` supersampling controller (`lhs_sup`, `rhs_sup`, `dep_steps`,
   `periodic_word`, `base_var`, `parent_prefix`).
@@ -204,19 +207,19 @@ base `?b` and two boolean control symbols `(usup, vsup)`:
   symbol name to concrete boolean `Stream`) to bind user-defined abstract
   `ClockSym`s.
 - **`lower_buffers(graph, clocks, *, sym_streams=None) -> Graph`**: First
-  materializes any unifiers, then rewrites every abstract `buffer` node into a
-  wire alias, concrete `shift_reg`, or concrete 3-arg `buffer(x, i_p, o_p,
-  size=L, ordering=...)`. Returns `graph` unchanged when already concrete.
+  materializes any unifiers, then rewrites every `auto` node into a wire alias,
+  concrete `shift_reg`, or concrete 3-arg `buffer(x, i_p, o_p, size=L,
+  ordering=...)`. Returns `graph` unchanged when already concrete.
 
 ### Stage-2 Simulation
 
 `Scheduler.open`, `Scheduler.run`, and `Scheduler.run_graph` do **not** require
 calling `materialize_unifiers` or `lower_buffers` manually:
 `Scheduler._ensure_open()` invokes `materialize_unifiers`, `lower_buffers`, and
-`lower_resets` automatically on an internal clone when unifiers or abstract
-`buffer` nodes are present, keeping the caller's Stage-1 `Graph` intact while
-guaranteeing bit-for-bit identical traces across `Timing.SYNC` (`Domain.KAHN`
-and `Domain.SCOTT`) and `Timing.ASYNC`.
+`lower_resets` automatically on an internal clone when unifiers or `auto` nodes
+are present, keeping the caller's Stage-1 `Graph` intact while guaranteeing
+bit-for-bit identical traces across `Timing.SYNC` (`Domain.KAHN` and
+`Domain.SCOTT`) and `Timing.ASYNC`.
 
 ## See Also
 

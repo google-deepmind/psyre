@@ -45,6 +45,7 @@ from psyre.common import (
     Domain,
     Timing,
     WhenSelector,
+    auto,
     buffer,
     counter,
     current,
@@ -96,7 +97,7 @@ class ClockExecutionTest(absltest.TestCase):
       g_sync_low = lower_buffers(mat_sync, mat_clk)
     clk_sync_low = check_clocks(g_sync_low)
     self.assertEmpty(clk_sync_low.unifiers)
-    self.assertFalse(any(n.is_abstract_buffer() for n in g_sync_low.nodes))
+    self.assertFalse(any(n.is_auto() for n in g_sync_low.nodes))
     self.assertIs(lower_buffers(g_sync_low, clk_sync_low), g_sync_low)
     out_sync_low = Scheduler.run_graph(
         g_sync_low, horizon=horizon, clocks=clk_sync_low
@@ -138,7 +139,7 @@ class ClockExecutionTest(absltest.TestCase):
       g_kahn_low = lower_buffers(mat_kahn, mat_clk_k)
     clk_kahn_low = check_clocks(g_kahn_low)
     self.assertEmpty(clk_kahn_low.unifiers)
-    self.assertFalse(any(n.is_abstract_buffer() for n in g_kahn_low.nodes))
+    self.assertFalse(any(n.is_auto() for n in g_kahn_low.nodes))
     out_kahn_low = Scheduler.run_graph(
         g_kahn_low, horizon=horizon, clocks=clk_kahn_low
     )
@@ -160,14 +161,14 @@ class ClockExecutionTest(absltest.TestCase):
       x = when(P('(tftffttf)*'), data)
       # Rate 4/8 = 1/2 adapted to `(ft)*`: peak occupancy 1, Mealy bypass at
       # tick 5 where cumulative arrivals == departures == 3.
-      y = buffer(x, to=P('(ft)*'))
+      y = auto(x, to=P('(ft)*'))
       with reset(False):
         acc = fby(0, lambda: acc + y)
       return acc + y
 
     g = build_graph(prog, timing=Timing.SYNC)
     clocks = check_clocks(g)
-    buf_node = next(n for n in g.nodes if n.is_abstract_buffer())
+    buf_node = next(n for n in g.nodes if n.is_auto())
     plan = clocks.buffer_plan(buf_node)
     self.assertEqual(plan.kind, 'fifo')
     self.assertEqual(plan.size, 1)
@@ -194,13 +195,13 @@ class ClockExecutionTest(absltest.TestCase):
           on_v = when(v, src)
           with reset(False):
             burst = when(P('(t2f2)*'), on_v)
-            paced = buffer(burst, to=clk(on_v) >> P('(tf)*'))
+            paced = auto(burst, to=clk(on_v) >> P('(tf)*'))
             acc = fby(0, lambda: acc + paced)
           return acc + paced
 
         g = build_graph(prog, timing=Timing.SYNC)
         clocks = check_clocks(g)
-        buf_node = next(n for n in g.nodes if n.is_abstract_buffer())
+        buf_node = next(n for n in g.nodes if n.is_auto())
         plan = clocks.buffer_plan(buf_node)
         self.assertEqual(plan.kind, 'fifo')
         self.assertEqual(plan.size, 1)
@@ -236,11 +237,11 @@ class ClockExecutionTest(absltest.TestCase):
         def prog(iw=in_w, ow=out_w, ord_mode=ordering):
           data = Stream([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], period=[11])
           x = when(P(iw), data)
-          return buffer(x, to=P(ow), ordering=ord_mode)
+          return auto(x, to=P(ow), ordering=ord_mode)
 
         g = build_graph(prog, timing=Timing.SYNC)
         clocks = check_clocks(g)
-        buf_node = next(n for n in g.nodes if n.is_abstract_buffer())
+        buf_node = next(n for n in g.nodes if n.is_auto())
         plan = clocks.buffer_plan(buf_node)
         self.assertEqual(plan.kind, 'fifo')
         self.assertEqual(plan.size, expected_size)
@@ -273,7 +274,7 @@ class ClockExecutionTest(absltest.TestCase):
       stutter = shift_reg(rep, stages=1)
 
       # 1-stage shift register aligns right1 with stutter's +1 delay.
-      d_right1 = buffer(right1, delay=1)
+      d_right1 = auto(right1, delay=1)
       weight = current(Stream(True), d_right1, 0)
       return (stutter, d_right1, weight)
 
@@ -281,7 +282,7 @@ class ClockExecutionTest(absltest.TestCase):
     clk_sync = check_clocks(g_sync)
     self.assertLen(clk_sync.unifiers, 1)
     self.assertEqual(clk_sync.unifiers[0].kind, 'RIGHT_DRAIN')
-    buf_node = next(n for n in g_sync.nodes if n.is_abstract_buffer())
+    buf_node = next(n for n in g_sync.nodes if n.is_auto())
     self.assertEqual(clk_sync.buffer_plan(buf_node).kind, 'shift_reg')
     self.assertEqual(clk_sync.buffer_plan(buf_node).stages, 1)
 
@@ -419,7 +420,7 @@ class ClockExecutionTest(absltest.TestCase):
       return stream_unifier_controller(Stream(True), P('(tf)*'), kind='OTHER')
 
     def bad_word():
-      return stream_unifier_controller(Stream(True), P('f*'))
+      return stream_unifier_controller(Stream(True), P('(f)*'))
 
     with self.assertRaisesRegex(ValueError, 'RIGHT_DRAIN'):
       build_graph(bad_kind, timing=Timing.SYNC)
@@ -496,13 +497,13 @@ class ClockExecutionTest(absltest.TestCase):
       slow_in = whennot(fast, x)
       fast_y = shift_reg(fast_in * 10, stages=1)
       slow_y = shift_reg(slow_in * 100, stages=3)
-      fast_aligned = buffer(fast_y, delay=2)
+      fast_aligned = auto(fast_y, delay=2)
       fast_d3 = shift_reg(fast, stages=3)
       return merge(fast_d3, fast_aligned, slow_y)
 
     g = build_graph(prog, timing=Timing.SYNC)
     clocks = check_clocks(g)
-    buf_node = next(n for n in g.nodes if n.is_abstract_buffer())
+    buf_node = next(n for n in g.nodes if n.is_auto())
     plan = clocks.buffer_plan(buf_node)
     self.assertEqual(plan.kind, 'shift_reg')
     self.assertEqual(plan.stages, 2)
@@ -523,7 +524,7 @@ class ClockExecutionTest(absltest.TestCase):
       x = Stream([1, 2, 3, 4], period=[5], name='x')
       fast_y = shift_reg(when(fast, x) * 10, stages=1)
       slow_y = shift_reg(whennot(fast, x) * 100, stages=3)
-      fast_aligned = buffer(fast_y, delay=2)
+      fast_aligned = auto(fast_y, delay=2)
       return merge(shift_reg(fast, stages=3), fast_aligned, slow_y)
 
     g_dyn = build_graph(dyn_fast_prog, timing=Timing.SYNC)
@@ -540,8 +541,8 @@ class ClockExecutionTest(absltest.TestCase):
     # Only the 4 real graph consumers (`fby`, `when`, `whennot`, `shift_reg`),
     # with zero extra lowered clock reader from `fast_aligned`.
     self.assertEqual(observed_eviction, [4])
-    # Caller's Stage-1 graph stays intact with its abstract buffer node.
-    self.assertTrue(any(n.is_abstract_buffer() for n in g_dyn.nodes))
+    # Caller's Stage-1 graph stays intact with its `auto` node.
+    self.assertTrue(any(n.is_auto() for n in g_dyn.nodes))
 
   # 4. Cyclic Moore buffers (with `fby` and pure Moore cycle without `fby`)
 
@@ -551,7 +552,7 @@ class ClockExecutionTest(absltest.TestCase):
       with reset(False):
         fb = fby(1, lambda: out_base)
         val = when(P('(tf)*'), fb)
-        b_ft = buffer(val, to=P('(ft)*'), ordering='moore')
+        b_ft = auto(val, to=P('(ft)*'), ordering='moore')
         out_base = current(P('(ft)*'), b_ft + 10, 1)
       return b_ft
 
@@ -562,10 +563,10 @@ class ClockExecutionTest(absltest.TestCase):
     )
 
     def pure_moore_cycle():
-      sel_init = with_clock(Stream(P('tf*')), P('(tf)*'))
+      sel_init = with_clock(Stream(P('t(f)*')), P('(tf)*'))
       x = merge(sel_init, Stream(1), lambda: back)
-      b1 = buffer(x, to=P('(ft)*'), ordering='moore')
-      back = buffer(b1 + 10, to=P('f2(tf)*'), ordering='moore')
+      b1 = auto(x, to=P('(ft)*'), ordering='moore')
+      back = auto(b1 + 10, to=P('f2(tf)*'), ordering='moore')
       return b1
 
     g = build_graph(pure_moore_cycle, timing=Timing.SYNC)
@@ -594,7 +595,7 @@ class ClockExecutionTest(absltest.TestCase):
       on_sel = when(sel, Stream([1, 2, 3, 4], period=[5]))
       with reset(False):
         x = when(P('(tf)*'), on_sel)
-        b = buffer(x, to=clk(on_sel) >> P('(ft)*'), ordering='moore')
+        b = auto(x, to=clk(on_sel) >> P('(ft)*'), ordering='moore')
       return b
 
     g = build_graph(prog, timing=Timing.SYNC)
@@ -615,7 +616,7 @@ class ClockExecutionTest(absltest.TestCase):
       data = Stream([10, 20, 30, 40, 50, 60, 70], period=[80])
       with reset(r):
         x = when(P('(tf)*'), data)
-        return buffer(x, to=P('(ft)*'))
+        return auto(x, to=P('(ft)*'))
 
     self._assert_full_parity(
         prog,
@@ -634,11 +635,11 @@ class ClockExecutionTest(absltest.TestCase):
       )
       on_c = when(c, Stream([10, 20, 30, 40, 50, 60, 70, 80]))
       with reset(r):
-        return buffer(on_c, to=clk(on_c) >> P('ft*'))
+        return auto(on_c, to=clk(on_c) >> P('f(t)*'))
 
     g = build_graph(prog, timing=Timing.SYNC)
     clocks = check_clocks(g)
-    buf_node = next(n for n in g.nodes if n.is_abstract_buffer())
+    buf_node = next(n for n in g.nodes if n.is_auto())
     plan = clocks.buffer_plan(buf_node)
     self.assertEqual(plan.kind, 'shift_reg')
     self.assertEqual(plan.out_left_shift, 0)
@@ -665,7 +666,7 @@ class ClockExecutionTest(absltest.TestCase):
       on_c = when(c, Stream([1, 2, 3, 4, 5, 6, 7, 8]))
       with reset(r):
         in_s = when(P('(tf)*'), on_c)
-        return buffer(in_s, to=P('ft*') >> clk(on_c) >> P('(ft)*'))
+        return auto(in_s, to=P('f(t)*') >> clk(on_c) >> P('(ft)*'))
 
     # Tick 0: c=T, raw_w=T, raw_r=F -> in_s=1; do_write=T (enq 1), do_read=F
     # Tick 1: c=F -> do_write=F, do_read=F
@@ -697,7 +698,7 @@ class ClockExecutionTest(absltest.TestCase):
       with reset(Stream([False, False, False, True], period=[False])):
         on_p = when(P('(t2f)*'), data)
         in_s = when(P('(tf)*'), on_p)
-        return buffer(in_s, to=clk(on_p) >> P('(ft)*'))
+        return auto(in_s, to=clk(on_p) >> P('(ft)*'))
 
     self._assert_full_parity(prog, horizon=8)
 
@@ -841,11 +842,11 @@ class ClockExecutionTest(absltest.TestCase):
       on_c = when(c, Stream([1, 2, 3, 4, 5, 6, 7, 8]))
       with reset(False):
         in_s = when(P('(tf)*'), on_c)
-      return buffer(in_s, to=P('ft*') >> clk(on_c) >> P('(ft)*'))
+      return auto(in_s, to=P('f(t)*') >> clk(on_c) >> P('(ft)*'))
 
     g = build_graph(prog_k2_only, timing=Timing.SYNC)
     clocks = check_clocks(g)
-    buf_node = next(n for n in g.nodes if n.is_abstract_buffer())
+    buf_node = next(n for n in g.nodes if n.is_auto())
     plan = clocks.buffer_plan(buf_node)
     self.assertEqual(plan.kind, 'fifo')
     self.assertEqual(plan.out_left_shift, 1)
@@ -861,11 +862,11 @@ class ClockExecutionTest(absltest.TestCase):
       on_c = when(c, Stream([1, 2, 3, 4, 5, 6, 7, 8]))
       with reset(False):
         in_s = shift_reg(when(P('(tf)*'), on_c), stages=1)
-      return buffer(in_s, to=P('ft*') >> clk(on_c) >> P('(ft)*'))
+      return auto(in_s, to=P('f(t)*') >> clk(on_c) >> P('(ft)*'))
 
     g1 = build_graph(prog_k1_and_k2, timing=Timing.SYNC)
     clk1 = check_clocks(g1)
-    buf1 = next(n for n in g1.nodes if n.is_abstract_buffer())
+    buf1 = next(n for n in g1.nodes if n.is_auto())
     plan1 = clk1.buffer_plan(buf1)
     self.assertEqual(plan1.kind, 'fifo')
     self.assertEqual(plan1.in_left_shift, 1)
@@ -876,7 +877,7 @@ class ClockExecutionTest(absltest.TestCase):
         expected_sync=[Absent, Absent, Absent, 1, Absent, Absent, 4, Absent],
     )
 
-    # Deferred `VarRef` under leading `ft*`.
+    # Deferred `VarRef` under leading `f(t)*`.
     def prog_varref_shifted():
       v = ClockVar('v')
       c = Stream([True, False, True, True, False, True, True, False], name='c')
@@ -884,7 +885,7 @@ class ClockExecutionTest(absltest.TestCase):
       clock_eq(v, clk(on_c))
       with reset(False):
         in_s = shift_reg(when(P('(tf)*'), on_c), stages=1)
-      return buffer(in_s, to=P('ft*') >> v >> P('(ft)*'))
+      return auto(in_s, to=P('f(t)*') >> v >> P('(ft)*'))
 
     self._assert_full_parity(
         prog_varref_shifted,
@@ -900,7 +901,7 @@ class ClockExecutionTest(absltest.TestCase):
       on_c2 = when(when(c1, c2), on_c1)
       with reset(False):
         in_s = when(P('(tf)*'), on_c2)
-      return buffer(in_s, to=P('ft*') >> clk(on_c2) >> P('(ft)*'))
+      return auto(in_s, to=P('f(t)*') >> clk(on_c2) >> P('(ft)*'))
 
     self._assert_full_parity(prog_nested_shifted, horizon=8)
 
@@ -909,7 +910,7 @@ class ClockExecutionTest(absltest.TestCase):
     def prog_sr():
       c = Stream([True, False, True, False], name='c')
       x = shift_reg(when(c, Stream([10, 20, 30, 40, 50, 60])), stages=1)
-      return buffer(x, delay=1)
+      return auto(x, delay=1)
 
     self._assert_full_parity(
         prog_sr,
@@ -922,7 +923,7 @@ class ClockExecutionTest(absltest.TestCase):
       on_c = when(c, Stream([10, 20, 30, 40, 50, 60, 70, 80]))
       with reset(False):
         in_s = shift_reg(when(P('(tf)*'), on_c), stages=1)
-      return buffer(in_s, to=P('ft*') >> clk(on_c) >> P('(ft)*'))
+      return auto(in_s, to=P('f(t)*') >> clk(on_c) >> P('(ft)*'))
 
     self._assert_full_parity(prog_fifo_on_shifted_poly, horizon=8)
 
@@ -935,7 +936,7 @@ class ClockExecutionTest(absltest.TestCase):
       on_t = when(toggle, Stream([1, 2, 3, 4, 5, 6, 7, 8]))
       with reset(False):
         in_s = when(P('(tf)*'), on_t)
-      return buffer(in_s, to=P('ft*') >> clk(on_t) >> P('(ft)*'))
+      return auto(in_s, to=P('f(t)*') >> clk(on_t) >> P('(ft)*'))
 
     self._assert_full_parity(prog_fby_sel, horizon=8)
 
@@ -945,11 +946,11 @@ class ClockExecutionTest(absltest.TestCase):
       on_c = when(named_c, Stream([1, 2, 3, 4, 5, 6, 7, 8]))
       with reset(False):
         x = when(P('(tf2)*'), on_c)
-      return buffer(x, delay=2, max_size=1)
+      return auto(x, delay=2, max_size=1)
 
     g = build_graph(prog_named_static_tight, timing=Timing.SYNC)
     clocks = check_clocks(g)
-    buf_node = next(n for n in g.nodes if n.is_abstract_buffer())
+    buf_node = next(n for n in g.nodes if n.is_auto())
     plan = clocks.buffer_plan(buf_node)
     self.assertEqual(plan.kind, 'fifo')
     self.assertEqual(plan.size, 1)
@@ -1140,7 +1141,7 @@ class ClockExecutionTest(absltest.TestCase):
     def wire_prog():
       c = Stream([True, False, True, False], name='c')
       x = when(c, Stream([10, 20, 30, 40]))
-      return buffer(x, name='w')
+      return auto(x, name='w')
 
     self._assert_full_parity(
         wire_prog, horizon=4, expected_sync=[10, Absent, 30, Absent]
@@ -1203,7 +1204,7 @@ class ClockExecutionTest(absltest.TestCase):
       )
       s = Stream([10, 20, 30, 40], period=[50])
       with reset(r):
-        return buffer(s, to=clock(c))
+        return auto(s, to=clock(c))
 
     self._assert_full_parity(
         wire_poly_reset,
@@ -1215,7 +1216,7 @@ class ClockExecutionTest(absltest.TestCase):
     def wire_poly_shared():
       c = Stream([True, False, True, False], name='c')
       s = Stream([10, 20, 30, 40], period=[50])
-      w = with_clock(buffer(s), clock(c))
+      w = with_clock(auto(s), clock(c))
       on_c = when(c, s)
       return w + on_c
 
@@ -1225,11 +1226,11 @@ class ClockExecutionTest(absltest.TestCase):
         expected_sync=[20, Absent, 50, Absent],
     )
 
-  def test_kahn_clock_calculus_false_rejects_abstract_buffer(self):
-    """Unclocked KAHN rejects abstract `buffer` even after lowering."""
+  def test_kahn_clock_calculus_false_rejects_auto(self):
+    """Unclocked KAHN rejects `auto()` even after `lower_resets`."""
     def prog():
       x = when(P('(tf)*'), Stream([1, 2, 3, 4]))
-      return buffer(x, to=P('(ft)*'))
+      return auto(x, to=P('(ft)*'))
 
     with self.assertRaisesRegex(ClockError, 'requires clock analysis'):
       Scheduler.run(
@@ -1320,7 +1321,7 @@ class ClockExecutionTest(absltest.TestCase):
       x = Stream([1, 2, 3, 4, 5, 6, 7, 8], name='x')
       with reset(r):
         in_s = shift_reg(when(P('(tf)*'), x), stages=1)
-        return buffer(in_s, to=P('ft*') >> P('(ft)*'))
+        return auto(in_s, to=P('f(t)*') >> P('(ft)*'))
 
     self._assert_full_parity(prog_reset_base_shifted_fifo, horizon=8)
 
@@ -1332,7 +1333,7 @@ class ClockExecutionTest(absltest.TestCase):
       with reset(r_poly):
         on_c = when(c, x)
         in_s = when(P('(tf)*'), on_c)
-        return buffer(in_s, to=clk(on_c) >> P('(ft)*'))
+        return auto(in_s, to=clk(on_c) >> P('(ft)*'))
 
     self._assert_full_parity(prog_poly_reset_subclock, horizon=6)
 
@@ -1341,7 +1342,7 @@ class ClockExecutionTest(absltest.TestCase):
       c = Stream([True, False, True, True, True, False], name='c')
       p = Stream([True, False], period=[True, False], name='p')
       on_c = when(c, Stream([1, 2, 3, 4, 5, 6]))
-      return buffer(when(p, on_c), to=clk(on_c) >> ~clock(p))
+      return auto(when(p, on_c), to=clk(on_c) >> ~clock(p))
 
     self._assert_full_parity(prog_negated_named_static_subclock, horizon=6)
 
@@ -1353,7 +1354,7 @@ class ClockExecutionTest(absltest.TestCase):
       s = Stream(
           [10, 20, 30, 40], period=[50], name='s', clock=a >> P('(tf)*')
       )
-      return buffer(s, to=a >> P('(ft)*'))
+      return auto(s, to=a >> P('(ft)*'))
 
     self._assert_full_parity(
         prog_unbound_var,
@@ -1365,7 +1366,7 @@ class ClockExecutionTest(absltest.TestCase):
     # cleanly without false `Scheduler.deadlocked`.
     def prog_zero_token_kahn():
       x = when(P('(tf)*'), Stream([1, 2, 3, 4]))
-      return buffer(x, to=P('f4(tf)*')) + 1
+      return auto(x, to=P('f4(tf)*')) + 1
 
     g_zk = build_graph(prog_zero_token_kahn, timing=Timing.ASYNC)
     clk_zk = check_clocks(g_zk)
@@ -1386,7 +1387,7 @@ class ClockExecutionTest(absltest.TestCase):
           ),
           stages=1,
       )
-      b = buffer(in_s, to=lambda: P('ft*') >> clock(c) >> P('(ft)*'))  # pylint: disable=undefined-variable
+      b = auto(in_s, to=lambda: P('f(t)*') >> clock(c) >> P('(ft)*'))  # pylint: disable=undefined-variable
       cur = current(Stream(True), b, 0)
       c = cur == 0
       return cur
@@ -1399,8 +1400,8 @@ class ClockExecutionTest(absltest.TestCase):
     def prog_chained_wires():
       c = Stream([True, False, True, False], name='c')
       s = Stream([10, 20, 30, 40], period=[50])
-      w1 = with_clock(buffer(s), clock(c))
-      w2 = buffer(w1)
+      w1 = with_clock(auto(s), clock(c))
+      w2 = auto(w1)
       return w2 + when(c, s)
 
     self._assert_full_parity(
@@ -1411,11 +1412,11 @@ class ClockExecutionTest(absltest.TestCase):
     # polymorphic static under `optimize=True`.
     def prog_on_base_buf():
       x = Stream.on_base([1, 2, 3, 4])
-      return buffer(x, to=P('ft*'))
+      return auto(x, to=P('f(t)*'))
 
     g_opt = build_graph(prog_on_base_buf, optimize=True)
     clks_opt = check_clocks(g_opt)
-    bn = next(n for n in g_opt.nodes if n.is_abstract_buffer())
+    bn = next(n for n in g_opt.nodes if n.is_auto())
     self.assertEqual(clks_opt.buffer_plan(bn).kind, 'shift_reg')
     self.assertEqual(
         Scheduler.run_graph(g_opt, horizon=4, clocks=clks_opt),
@@ -1453,13 +1454,13 @@ class ClockExecutionTest(absltest.TestCase):
 
     check_clocks(build_graph(prog_assume_excl_opt, optimize=True))
 
-    # `optimize_graph` optimizes cyclic pure-Moore abstract buffer graphs.
+    # `optimize_graph` optimizes cyclic pure-Moore `auto()` graphs.
     def prog_cyclic_moore_opt():
-      sel_init = with_clock(Stream(P('tf*')), P('(tf)*'))
+      sel_init = with_clock(Stream(P('t(f)*')), P('(tf)*'))
       loop_in = merge(sel_init, Stream(1), lambda: back)
-      b1 = buffer(loop_in, to=P('(ft)*'), ordering='moore')
+      b1 = auto(loop_in, to=P('(ft)*'), ordering='moore')
       dead_add = (b1 + 0) + (b1 + 0)
-      back = buffer(b1 + 10, to=P('f2(tf)*'), ordering='moore')
+      back = auto(b1 + 10, to=P('f2(tf)*'), ordering='moore')
       return (b1, dead_add)
 
     g_cyc = build_graph(prog_cyclic_moore_opt, optimize=False)
@@ -1479,7 +1480,7 @@ class ClockExecutionTest(absltest.TestCase):
       c = Stream([True, True, False, True, True, True], name='c')
       p = Stream(period=[False, True])
       x = whennot(p, when(c, counter(1)))
-      return buffer(x, to=clock(c) >> P('(ft)*'))
+      return auto(x, to=clock(c) >> P('(ft)*'))
 
     self._assert_full_parity(
         prog_whennot_subclock,
@@ -1493,7 +1494,7 @@ class ClockExecutionTest(absltest.TestCase):
         p = Stream(period=[False, True])
         x = whennot(p, counter(1))
         y = shift_reg(x, stages=1)
-        return buffer(y, to=P('ft*') >> P('(ft)*'))
+        return auto(y, to=P('f(t)*') >> P('(ft)*'))
 
     self._assert_full_parity(prog_whennot_reset_shifted, horizon=6)
 
@@ -1505,7 +1506,7 @@ class ClockExecutionTest(absltest.TestCase):
       x = when(p, counter(10))
       with reset(r):
         y = shift_reg(x, stages=1)
-      return buffer(when(P('(tf)*'), y), to=clk(y) >> P('(ft)*'))
+      return auto(when(P('(tf)*'), y), to=clk(y) >> P('(ft)*'))
 
     self._assert_full_parity(
         prog_shifted_poly_reset,
@@ -1519,7 +1520,7 @@ class ClockExecutionTest(absltest.TestCase):
       c = Stream([True, True, False, True, True, True], name='c')
       with reset(r):
         y = shift_reg(when(c, counter(1)), stages=1)
-      return buffer(Stream([10, 20, 30, 40]), to=clk(y))
+      return auto(Stream([10, 20, 30, 40]), to=clk(y))
 
     self._assert_full_parity(
         prog_unreset_buf_on_reset_shifted,
@@ -1532,7 +1533,7 @@ class ClockExecutionTest(absltest.TestCase):
     def prog_poly_static_shift_reg():
       c = Stream([True, False, True, False], name='c')
       s = Stream([10, 20, 30, 40])
-      return buffer(s, to=P('ft*') >> clock(c))
+      return auto(s, to=P('f(t)*') >> clock(c))
 
     self._assert_full_parity(
         prog_poly_static_shift_reg,
@@ -1567,7 +1568,7 @@ class ClockExecutionTest(absltest.TestCase):
       with reset(r):
         p = Stream(period=[True, False], name='p')
         x = when(p, counter(1))
-        return buffer(x, to=P('(ft)*'))
+        return auto(x, to=P('(ft)*'))
 
     self._assert_full_parity(
         prog_named_static_reset,
@@ -1579,7 +1580,7 @@ class ClockExecutionTest(absltest.TestCase):
       c = Stream([True, True, False, True, True, True], name='c')
       p = Stream(period=[True, True, False], name='p')
       x = when(p, when(c, counter(1)))
-      return buffer(x, to=P('ft*') >> clock(c) >> P('(tft)*'))
+      return auto(x, to=P('f(t)*') >> clock(c) >> P('(tft)*'))
 
     g_ns = build_graph(prog_named_static_shifted, optimize=False)
     low_ns = lower_buffers(g_ns, check_clocks(g_ns))
@@ -1616,7 +1617,7 @@ class ClockExecutionTest(absltest.TestCase):
     def prog_pure_sym():
       c_sym = ClockSym('c_sym')
       x = Stream([1, 2, 3, 4], name='x', clock=c_sym >> P('(tf)*'))
-      return buffer(x, to=c_sym >> P('(ft)*'))
+      return auto(x, to=c_sym >> P('(ft)*'))
 
     g_sym = build_graph(prog_pure_sym, optimize=False)
     clks_sym = check_clocks(g_sym)
@@ -1657,7 +1658,7 @@ class ClockExecutionTest(absltest.TestCase):
       Scheduler.run_graph(g_usym_scott, horizon=4)
 
     # Chained `shift_reg` on a polymorphic `fby` clock checks cleanly under the
-    # basic `_ClockAnalyzer` (without any abstract buffer or annotations).
+    # basic `_ClockAnalyzer` (without any `auto()` or annotations).
     def prog_chained_poly_shift_reg():
       fast = fby(True, lambda: ~fast)
       x = Stream([1, 2, 3, 4], period=[5])
@@ -1728,16 +1729,16 @@ class ClockExecutionTest(absltest.TestCase):
 
     self._assert_full_parity(prog_unifier_poly_reset, horizon=6)
 
-  def test_scott_domain_periodic_post_and_abstract_buffer(self):
-    """Tests `Domain.SCOTT` with periodic `post`, `shift_reg`, and buffers."""
+  def test_scott_domain_periodic_post_and_auto(self):
+    """Tests `Domain.SCOTT` with periodic `post`, `shift_reg`, and `auto`."""
 
-    # 1. `post` on a periodic subclock (`P('(tf)*')`) + abstract buffer.
+    # 1. `post` on a periodic subclock (`P('(tf)*')`) + `auto()`.
     def prog_periodic_post():
       x = Stream([10, 20, 30, 40, 50, 60], period=[70], name='x')
       ev = when(P('(tf)*'), x)
       with reset(False):
         nxt = post(ev, 1)
-      return buffer(nxt, to=P('(ft)*'))
+      return auto(nxt, to=P('(ft)*'))
 
     out_kahn = Scheduler.run(prog_periodic_post, horizon=6, timing=Timing.SYNC)
     out_scott = Scheduler.run(

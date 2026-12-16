@@ -15,8 +15,8 @@ ticks carry `Absent` tokens:
 - **8 stateless `@psyre_comb` / PyTree-packing primitives**: `ifthenelse`,
   `is_`, `is_not`, `to_float`, `to_int`, `to_bool`, `pack_stream`, and
   `unpack_stream`.
-- **11 shared stateful / same-clock kernels + `RingBuffer` / `buffer_step`**:
-  `switch`, `fby`, `fby_step`, `fby_step_1`, `pre`, `morph`, `current`,
+- **12 shared stateful / same-clock kernels + `RingBuffer` / `buffer_step`**:
+  `auto`, `switch`, `fby`, `fby_step`, `fby_step_1`, `pre`, `morph`, `current`,
   `counter`, `prefix_sum`, `scan`, `post`, `RingBuffer`, and `buffer_step`.
 - **3 Stage-1 structural PyTree combinators**: `fby_pytree`, `mux_pytree`, and
   `tree_reduce`.
@@ -110,8 +110,8 @@ the shared stateful kernels is a never-taken pointer-identity check (`O(1)`):
   - `buffer_step(o_stream, i_stream, i_p_stream, o_p_stream, *, size=1, ordering='legacy', emit_absent=True)`
 - **Shared Stage-2 stateful & same-clock kernels** *(re-exported from
   `psyre.sync_primitives` and `psyre.async_primitives`)*:
-  - `switch`, `fby`, `fby_step`, `fby_step_1`, `pre`, `morph`, `current`,
-    `counter`, `prefix_sum`, `scan`, `post`
+  - `auto`, `switch`, `fby`, `fby_step`, `fby_step_1`, `pre`, `morph`,
+    `current`, `counter`, `prefix_sum`, `scan`, `post`
 - **Stage-1 structural PyTree combinators** *(re-exported from `psyre`)*:
   - `fby_pytree(init, next_val, *, enable=None, n=1, name='fby') -> Any`
   - `mux_pytree(cond, on_true, on_false, *, name='ifthenelse') -> Any`

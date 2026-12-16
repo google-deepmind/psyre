@@ -14,7 +14,7 @@
 """Synchronous (Lustre-style) length-preserving Psyre node primitives.
 
 Implements the 5 timing-specific `Absent`-propagating synchronous kernels
-(`when`, `whennot`, `merge`, `buffer`, `shift_reg`) and re-exports the 19
+(`when`, `whennot`, `merge`, `buffer`, `shift_reg`) and re-exports the 20
 timing-independent kernels from `psyre.common_primitives` (Halbwachs et al.,
 *Proc. IEEE* 1991; Caspi & Pouzet, *ICFP* 1996; Hamon & Pouzet, *PPDP* 2000;
 Potop-Butucaru, Cohen, Plotkin & Pompougnac, 2023, arXiv:2311.16977).
@@ -43,6 +43,7 @@ from psyre.common import (
 # Re-export timing-independent primitives so `register_primitives(Timing.SYNC,
 # ...)` exposes them alongside the 5 SYNC-specific kernels.
 from psyre.common_primitives import (  # pylint: disable=unused-import
+    auto,
     buffer_step,
     counter,
     current,
@@ -69,6 +70,7 @@ from psyre.stream import StreamPort
 # pylint: enable=g-importing-member,g-multiple-import
 
 __all__ = (
+    'auto',
     'buffer',
     'counter',
     'current',

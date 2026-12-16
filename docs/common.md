@@ -3,7 +3,7 @@
 Shared runtime infrastructure bridging Stage-1 graph elaboration and Stage-2
 execution: sentinels, `Timing` and `Domain` enums, tag/selector algebra, Stage-1
 scope stacks, node decorators, structural step equivalence, suspension helpers
-(`pull`, `pull_all`, `nth_active_tick`, `wait_horizon`), and the 22 core
+(`pull`, `pull_all`, `nth_active_tick`, `wait_horizon`), and the 23 core
 primitive dispatchers.
 
 ## Overview & Role
@@ -218,7 +218,8 @@ executed under `Domain.SCOTT` in [`psyre.scott`](scott.md).
   `__call__(tag) -> int` and `arm_selector(arm_index) -> WhenSelector`.
 - `prepare_*` argument normalizers: `prepare_when`, `prepare_whennot`,
   `prepare_merge`, `prepare_switch`, `prepare_fby`, `prepare_pre`,
-  `prepare_morph`, `prepare_post`, `prepare_buffer`, `prepare_shift_reg`,
+  `prepare_morph`, `prepare_post`, `prepare_buffer`, `prepare_auto`,
+  `prepare_shift_reg`,
   `prepare_current`, `prepare_counter`, `prepare_prefix_sum`, `prepare_scan`.
 
 ### Stage-1 Contexts, Scopes & Control Records
@@ -262,14 +263,15 @@ executed under `Domain.SCOTT` in [`psyre.scott`](scott.md).
 
 ### Primitive Dispatchers (Re-Exported from `psyre`)
 
-All 22 built-in stream combinators expose attached `inspect.Signature` objects
+All 23 built-in stream combinators expose attached `inspect.Signature` objects
 matching their Stage-1 keyword parameter names and dispatch dynamically to the
 active `GraphBuilder`'s registered `Timing` implementation (`sync_primitives`
 or `async_primitives`):
 
-`buffer`, `counter`, `current`, `fby`, `ifthenelse`, `is_`, `is_not`, `merge`,
-`morph`, `pack_stream`, `post`, `pre`, `prefix_sum`, `scan`, `shift_reg`,
-`switch`, `to_bool`, `to_float`, `to_int`, `unpack_stream`, `when`, `whennot`.
+`auto`, `buffer`, `counter`, `current`, `fby`, `ifthenelse`, `is_`, `is_not`,
+`merge`, `morph`, `pack_stream`, `post`, `pre`, `prefix_sum`, `scan`,
+`shift_reg`, `switch`, `to_bool`, `to_float`, `to_int`, `unpack_stream`, `when`,
+`whennot`.
 
 ## See Also
 

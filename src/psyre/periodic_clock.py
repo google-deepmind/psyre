@@ -218,11 +218,9 @@ def format_periodic_tokens(tokens: Sequence[tuple[str, int]]) -> str:
 
 
 def format_periodic_word_str(prefix_str: str, period_str: str) -> str:
-  """Formats `prefix_str` and `period_str` as `base`, `uv*`, or `u(v)*`."""
+  """Formats `prefix_str` and `period_str` as `base` or `u(v)*`."""
   if not prefix_str and period_str == 't':
     return 'base'
-  if len(period_str) == 1:
-    return f'{prefix_str}{period_str}*'
   return f'{prefix_str}({period_str})*'
 
 
@@ -284,11 +282,11 @@ class _GapCursor:
   """Streaming RLE cursor over inter-`'t'` `'f'`-gaps and `'t'`-runs.
 
   Each active item is either:
-    * `gap == 0, is_const_ones == True`  — infinite `t*` tail.
+    * `gap == 0, is_const_ones == True`  — infinite `(t)*` tail.
     * `gap == 0, ones >= 1`              — `ones` consecutive `'t'` ticks.
     * `gap >= 1, ones == 1`              — `gap` `'f'`s followed by one `'t'`.
   When a finite word (`period_ones == 0`) runs out of ticks, `exhausted` is
-  set to `True` instead of looping on `f*`.
+  set to `True` instead of looping on `(f)*`.
   """
 
   __slots__ = ('_rc', 'gap', 'ones', 'is_const_ones', 'exhausted')
@@ -302,7 +300,7 @@ class _GapCursor:
     self._refill()
 
   def _refill(self) -> None:
-    """Advances to the next `'t'` run (or marks `exhausted` on `f*` tail)."""
+    """Advances to the next `'t'` run (or marks `exhausted` on `(f)*` tail)."""
     pending_f = 0
     rc = self._rc
     while not rc.bit:
@@ -391,12 +389,12 @@ class PeriodicWord:
 
   @property
   def is_all_true(self) -> bool:
-    """True when this word is the base clock `t*` (`base`)."""
+    """True when this word is the base clock `(t)*` (`base`)."""
     return not self.prefix and self.period == ((True, 1),)
 
   @property
   def is_all_false(self) -> bool:
-    """True when this word is the empty clock `f*`."""
+    """True when this word is the empty clock `(f)*`."""
     return not self.prefix and self.period == ((False, 1),)
 
   @property
@@ -406,7 +404,7 @@ class PeriodicWord:
 
   @property
   def pure_left_shift(self) -> int | None:
-    """Returns `k >= 0` iff this word is `fkt*`, else `None`."""
+    """Returns `k >= 0` iff this word is `fk(t)*`, else `None`."""
     if self.period != ((True, 1),):
       return None
     if not self.prefix:
@@ -470,7 +468,7 @@ class PeriodicWord:
     )
 
   def prepend_false(self, count: int) -> PeriodicWord:
-    """Returns `fcountt* >> self` in `O(runs)` time."""
+    """Returns `f<count>(t)* >> self` in `O(runs)` time."""
     validate_non_negative_int(count, 'delay')
     if count == 0 or self.is_all_false:
       return self
@@ -693,7 +691,7 @@ def flatten(
     return PeriodicWord(out_pfx, ((False, 1),))
 
   # Phase 1: advance until both cursors exit their prefixes (or `c2` hits an
-  # absorbing `f*` tail).
+  # absorbing `(f)*` tail).
   while c1.in_prefix or c2.in_prefix:
     if c2.is_const_tail and not c2.bit:
       return PeriodicWord(out_pfx, ((False, 1),))
@@ -1330,7 +1328,7 @@ def universal_buffer_cap(
 ) -> int:
   """Returns closed-form polymorphic FIFO capacity over all infinite `?b`.
 
-  For `C1(?b) = fk1t* >> ?b >> w1` and `C2(?b) = fk2t* >> ?b >> w2`:
+  For `C1(?b) = fk1(t)* >> ?b >> w1` and `C2(?b) = fk2(t)* >> ?b >> w2`:
     * Causal for all infinite `?b` iff `min_causal_shift(w1, w2) == 0` and
       `min_causal_shift(fk1 + w1, fk2 + w2) == 0`.
     * Exact peak capacity across all `?b` equals
@@ -1371,7 +1369,7 @@ def is_strict_moore(
     *,
     max_runs: int = MAX_PERIODIC_RUNS,
 ) -> bool:
-  """True iff `ft* >> C1(?b) <= C2(?b)` holds for every infinite `?b`.
+  """True iff `f(t)* >> C1(?b) <= C2(?b)` holds for every infinite `?b`.
 
   When True, every token arrives at least 1 base cycle before consumption
   regardless of `?b`, so the buffer is strictly Moore (cycle-breaking, zero
@@ -1404,7 +1402,7 @@ def is_strict_moore(
 
 
 def delay(k: int) -> PeriodicWord:
-  """Returns the pure base-cycle shift word `fkt*` (`base` when `k == 0`)."""
+  """Returns the pure base-cycle shift word `fk(t)*` (`base` when `k == 0`)."""
   validate_non_negative_int(k, 'delay')
   if k == 0:
     return ALWAYS_TRUE
@@ -1436,23 +1434,24 @@ def every(period: int, phase: int = 0) -> PeriodicWord:
 
 
 def always() -> PeriodicWord:
-  """Returns the base periodic clock `t*` (`base`)."""
+  """Returns the base periodic clock `(t)*` (`base`)."""
   return ALWAYS_TRUE
 
 
 def never() -> PeriodicWord:
-  """Returns the empty periodic clock `f*`."""
+  """Returns the empty periodic clock `(f)*`."""
   return ALWAYS_FALSE
 
 
 class _WordParser:
-  """Recursive-descent parser for periodic word literals `u(v)*` / `uv*`.
+  """Recursive-descent parser for periodic word literals `u(v)*`.
 
-  Supports `t`/`T` or `1` (True) and `f`/`F` or `0` (False), `(...)` grouping
-  (optional for single characters; required for repeated numeric bits `(0)k` /
-  `(1)k`), caret-free finite repeat counts `k` and trailing `*`, and explicit
-  `.` concatenation (required before any concatenated bare numeric bit, e.g.
-  `0.1`, `(0)4.1*`, `(1.0)*`).
+  Supports `t`/`T` or `1` (True) and `f`/`F` or `0` (False), parenthesized
+  periods `(v)*` (bare single-bit `v*` shorthand is also accepted on input;
+  parentheses are required for repeated numeric bits `(0)k` / `(1)k`),
+  caret-free finite repeat counts `k` and trailing `*`, and explicit `.`
+  concatenation (required before any concatenated bare numeric bit, e.g.
+  `0.1`, `(0)4.(1)*`, `(1.0)*`).
   """
 
   __slots__ = ('_text', '_n', '_pos', '_max_runs')
@@ -1614,7 +1613,7 @@ class _WordParser:
 def parse_periodic(
     text: str, *, max_runs: int = MAX_PERIODIC_RUNS
 ) -> PeriodicWord:
-  """Parses a periodic word (`base`, `(tf)*`, `f5(f4t)3f*`, `(0)4.1*`)."""
+  """Parses a periodic word (`base`, `(tf)*`, `f5(f4t)3(f)*`, `(0)4.(1)*`)."""
   if not isinstance(text, str):
     raise TypeError(
         f'Periodic word literal must be str, got {type(text).__name__}.'

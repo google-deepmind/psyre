@@ -51,8 +51,11 @@ from psyre.payload import (
     BUILTIN_SCALAR_TYPES,
     CALL_PLAN_KWARG,
     PlanNode,
+    compile_pytree_spec,
+    decompose_container,
     is_array_object,
     is_callable_target,
+    is_dynamic_leaf,
     is_int_ge,
     is_lazy_thunk_obj,
     is_mutable_container,
@@ -718,88 +721,74 @@ def prepare_post(
   return (i,), {'n': prepare_iterated_n(n, 'post')}
 
 
-_VALID_BUFFER_ORDERINGS = frozenset({'auto', 'legacy', 'moore', 'mealy'})
+_VALID_BUFFER_ORDERINGS = frozenset({'legacy', 'moore', 'mealy'})
+_VALID_AUTO_ORDERINGS = frozenset({'auto', 'moore', 'mealy'})
 
 
 def prepare_buffer(
     i_stream: Any,
-    i_p_stream: Any = UNSET,
-    o_p_stream: Any = UNSET,
-    size: Any = UNSET,
+    i_p_stream: Any,
+    o_p_stream: Any,
+    size: int = 1,
     *,
-    to: Any = UNSET,
-    delay: Any = UNSET,
-    max_size: int | None = None,
-    ordering: str = 'auto',
+    ordering: str = 'legacy',
 ) -> tuple[tuple[Any, ...], dict[str, Any]]:
-  """Validates concrete 3-arg or explicit clock-adapting `buffer` arguments.
-
-  Supports two modes:
-    * Concrete 3-arg: `buffer(i_stream, i_p_stream, o_p_stream, size=1, *,
-      ordering='auto')` (with `'auto'` normalizing to `'legacy'`).
-    * Explicit clock-adapting: `buffer(i_stream, *, to=..., delay=...,
-      max_size=None, ordering='auto')` emitting an abstract `buffer` node whose
-      exact capacity and Moore/Mealy mode are inferred by `check_clocks`.
+  """Validates concrete 3-arg FIFO `buffer` arguments.
 
   Args:
     i_stream: Input data stream.
-    i_p_stream: Optional concrete write/enqueue predicate stream.
-    o_p_stream: Optional concrete read/dequeue predicate stream.
-    size: Fixed ring-buffer capacity for concrete 3-arg buffers (`>= 1`).
-    to: Target `ClockExpr`, `PeriodicWord`, or Stage-1 thunk for abstract
-      clock-adapting buffers.
-    delay: Non-negative base-cycle shift (`delay(d) >> clk(i_stream)`) for
-      abstract clock-adapting buffers.
-    max_size: Optional upper bound (`>= 0`) on inferred abstract buffer size.
-    ordering: `'auto'`, `'legacy'`, `'moore'`, or `'mealy'`.
+    i_p_stream: Concrete write/enqueue predicate stream.
+    o_p_stream: Concrete read/dequeue predicate stream.
+    size: Fixed ring-buffer capacity (`>= 1`).
+    ordering: `'legacy'`, `'moore'`, or `'mealy'`.
 
   Returns:
     `(input_streams, kwargs)` for `GraphBuilder.add_loop_node`.
   """
   if not isinstance(ordering, str) or ordering not in _VALID_BUFFER_ORDERINGS:
     raise ValueError(
-        'buffer ordering must be one of "auto", "legacy", "moore", or '
-        f'"mealy", got {ordering!r}.'
+        'buffer ordering must be one of "legacy", "moore", or "mealy", '
+        f'got {ordering!r}.'
     )
-  has_ip = i_p_stream is not UNSET
-  has_op = o_p_stream is not UNSET
-  if has_ip or has_op:
-    if not (has_ip and has_op):
-      raise TypeError(
-          'Concrete buffer() requires both i_p_stream and o_p_stream.'
-      )
-    if to is not UNSET or delay is not UNSET or max_size is not None:
-      raise ValueError(
-          'Concrete 3-arg buffer() cannot specify to=, delay=, or max_size=.'
-      )
-    resolved_size = 1 if size is UNSET else size
-    if not is_int_ge(resolved_size, 1):
-      raise ValueError(f'buffer size must be >= 1, got {resolved_size!r}.')
-    eff_ordering = 'legacy' if ordering == 'auto' else ordering
-    kwargs: dict[str, Any] = {'size': resolved_size}
-    if eff_ordering != 'legacy':
-      kwargs['ordering'] = eff_ordering
-    return (i_stream, i_p_stream, o_p_stream), kwargs
+  if not is_int_ge(size, 1):
+    raise ValueError(f'buffer size must be >= 1, got {size!r}.')
+  kwargs: dict[str, Any] = {'size': size}
+  if ordering != 'legacy':
+    kwargs['ordering'] = ordering
+  return (i_stream, i_p_stream, o_p_stream), kwargs
 
-  if size is not UNSET:
+
+def prepare_auto(
+    i_stream: Any,
+    *,
+    to: Any = UNSET,
+    delay: Any = UNSET,
+    max_size: int | None = None,
+    ordering: str = 'auto',
+) -> tuple[tuple[Any, ...], dict[str, Any]]:
+  """Validates explicit clock-adapting `auto` primitive arguments.
+
+  Args:
+    i_stream: Input data stream.
+    to: Optional target `ClockExpr`, `PeriodicWord`, `Clock`, or Stage-1 thunk.
+    delay: Optional non-negative base-cycle shift (`delay(d) >> clk(i_stream)`).
+    max_size: Optional upper bound (`>= 0`) on inferred stages/capacity.
+    ordering: `'auto'`, `'moore'`, or `'mealy'`.
+
+  Returns:
+    `(input_streams, kwargs)` for `GraphBuilder.add_loop_node`.
+  """
+  if not isinstance(ordering, str) or ordering not in _VALID_AUTO_ORDERINGS:
     raise ValueError(
-        'Abstract clock-adapting buffer() does not accept size=; use '
-        'max_size= to bound the inferred capacity.'
-    )
-  if ordering == 'legacy':
-    raise ValueError(
-        'Abstract clock-adapting buffer() does not accept ordering="legacy"; '
-        'use "auto", "moore", or "mealy".'
+        'auto ordering must be one of "auto", "moore", or "mealy", '
+        f'got {ordering!r}.'
     )
   if to is not UNSET and delay is not UNSET:
-    raise ValueError(
-        'Abstract clock-adapting buffer() accepts either to= or delay=, not '
-        'both.'
-    )
+    raise ValueError('auto() accepts either to= or delay=, not both.')
   if delay is not UNSET:
-    validate_non_negative_int(delay, 'buffer delay')
+    validate_non_negative_int(delay, 'auto delay')
   if max_size is not None:
-    validate_non_negative_int(max_size, 'buffer max_size')
+    validate_non_negative_int(max_size, 'auto max_size')
   if to is not UNSET and not (
       is_thunk(to)
       or (
@@ -812,10 +801,10 @@ def prepare_buffer(
       )
   ):
     raise TypeError(
-        'buffer to= must be a ClockExpr, PeriodicWord, Clock, or Stage-1 '
+        'auto to= must be a ClockExpr, PeriodicWord, Clock, or Stage-1 '
         f'thunk, got {type(to).__name__}.'
     )
-  kwargs = {'abstract': True}
+  kwargs: dict[str, Any] = {}
   if to is not UNSET:
     kwargs['to'] = to
   if delay is not UNSET:
@@ -1951,17 +1940,106 @@ def make_primitive(
   return dispatch
 
 
+_auto_prim = make_primitive('auto')
+
+
+def _auto_kwarg_leaves(
+    spec: Any, val: Any, count: int, label: str
+) -> list[Any]:
+  """Broadcasts scalar kwarg `val` or flattens a matching PyTree kwarg."""
+  if val is UNSET or val is None or decompose_container(
+      val, include_slice=False
+  ) is None:
+    return [val] * count
+  try:
+    return spec.flatten_up_to(val, exact=True)
+  except (TypeError, ValueError) as err:
+    raise ValueError(
+        f'auto() {label}= PyTree structure does not match input: {err}'
+    ) from err
+
+
+def auto(
+    x: Any,
+    *,
+    to: Any = UNSET,
+    delay: Any = UNSET,
+    max_size: Any = None,
+    ordering: Any = 'auto',
+    name: str = '',
+) -> Any:
+  """Locally authorizes automatic clock-adapting buffer inference on `x`.
+
+  Bridges mismatching periodic or shifted clocks (`clk_in <= clk_out`, equal
+  asymptotic rate, shared dependent base spine, matching reset scope) by
+  inferring the minimal causal `BufferPlan` (`wire`, `shift_reg`, or `fifo`) in
+  `check_clocks()` and lowering it in `lower_buffers()`. When `x` is a PyTree
+  (tuple, list, dict, NamedTuple, or registered type) containing `Stream` or
+  thunk leaves, maps elementwise across all leaves and reconstructs the
+  container.
+
+  Args:
+    x: Input `Stream`, zero-arg thunk, constant payload, or PyTree of leaves.
+    to: Optional target `ClockExpr`, `PeriodicWord`, `Clock`, or Stage-1 thunk
+      (or PyTree matching `x`); inferred from consumer context when omitted.
+    delay: Optional non-negative integer delay (or PyTree matching `x`),
+      mutually exclusive with `to`.
+    max_size: Optional upper bound on inferred buffer depth (or PyTree matching
+      `x`).
+    ordering: Ordering constraint (`'auto'`, `'mealy'`, `'moore'`, or PyTree
+      matching `x`).
+    name: Optional node-name prefix (suffixed `_{idx}` for multi-leaf PyTrees).
+
+  Returns:
+    A `Stream` or reconstructed PyTree of `Stream`s on the adapted output clock.
+  """
+  require_builder()
+
+  def _emit(leaf: Any, t: Any, d: Any, m: Any, o: Any, leaf_name: str) -> Any:
+    kw: dict[str, Any] = {'to': t, 'delay': d, 'max_size': m, 'ordering': o}
+    if leaf_name:
+      kw['name'] = leaf_name
+    return _auto_prim(leaf, **kw)
+
+  if not is_dynamic_leaf(x) and decompose_container(
+      x, include_slice=False
+  ) is not None:
+    spec = compile_pytree_spec(x, include_slice=False)
+    leaves = spec.flatten_up_to(x)
+    if any(is_dynamic_leaf(leaf) for leaf in leaves):
+      count = len(leaves)
+      to_leaves = _auto_kwarg_leaves(spec, to, count, 'to')
+      delay_leaves = _auto_kwarg_leaves(spec, delay, count, 'delay')
+      max_leaves = _auto_kwarg_leaves(spec, max_size, count, 'max_size')
+      ord_leaves = _auto_kwarg_leaves(spec, ordering, count, 'ordering')
+      multi = count > 1
+      return spec.unflatten([
+          _emit(leaf, t, d, m, o, f'{name}_{idx}' if name and multi else name)
+          for idx, (leaf, t, d, m, o) in enumerate(
+              zip(
+                  leaves,
+                  to_leaves,
+                  delay_leaves,
+                  max_leaves,
+                  ord_leaves,
+                  strict=True,
+              )
+          )
+      ])
+  return _emit(x, to, delay, max_size, ordering, name)
+
+
+setattr(auto, '_psyre_primitive_name', 'auto')
+
 buffer = make_primitive(
     'buffer',
     doc=(
-        'Bounded lossless FIFO or abstract clock-adapting buffer. Concrete '
-        'form `buffer(i_stream, i_p_stream, o_p_stream, size=1, '
-        "ordering='legacy')` enqueues when `i_p_stream` is truthy and dequeues "
-        'when `o_p_stream` is truthy (`legacy` enqueues first; `moore` '
-        'dequeues first; `mealy` bypasses when empty and dequeues first '
-        'otherwise). Abstract form `buffer(i_stream, to=..., delay=..., '
-        "max_size=..., ordering='auto')` infers a minimal causal clock adapter "
-        'in `check_clocks()`.'
+        'Concrete bounded lossless FIFO `buffer(i_stream, i_p_stream, '
+        "o_p_stream, size=1, *, ordering='legacy')` enqueuing when "
+        '`i_p_stream` is truthy and dequeuing when `o_p_stream` is truthy '
+        '(`legacy` enqueues first; `moore` dequeues first; `mealy` bypasses '
+        'when empty and dequeues first otherwise). For automatic clock-'
+        'adapting buffer inference, use `auto()`.'
     ),
     signature=_sig_from(prepare_buffer),
 )

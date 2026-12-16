@@ -27,9 +27,9 @@ alone defaults to `Domain.KAHN`):
 - **Cycle-breaking (delayed) edges**: `pre(x)` (`inputs[0]`), the recursive
   tail of `fby(init, x)` (`inputs[1:]`), positive-stage `shift_reg(x, stages)`
   (`stages >= 1`), concrete Moore `buffer(x, i_p, o_p, *, ordering='moore')`
-  data port `0`, and abstract `buffer(x, ...)` data port `0` whenever its
-  inferred [`BufferPlan`](periodic_clock.md#clock-adapting-buffer--shift_reg)
-  is cycle-breaking (`kind='shift_reg'` or `'moore'` FIFO; its `base_clock`
+  data port `0`, and `auto(x, ...)` data port `0` whenever its inferred
+  [`BufferPlan`](periodic_clock.md#clock-adapting-auto--shift_reg) is
+  cycle-breaking (`kind='shift_reg'` or `'moore'` FIFO; its `base_clock`
   selectors/resets remain instantaneous) in both domains; under `Domain.SCOTT`,
   also the data input of `post(x)` (`inputs[0]`).
 - **Instantaneous edges (do *not* break cycles)**: `fby`'s initial value
@@ -37,9 +37,9 @@ alone defaults to `Domain.KAHN`):
   input of `post` under `Domain.KAHN`, `when`, `whennot`, `merge`, `switch`,
   `current`, `morph`, `ifthenelse`, `shift_reg(..., stages=0)`, concrete
   `'legacy'` / `'mealy'` `buffer` (and predicate ports `1`/`2` of concrete
-  `'moore'` `buffer`), non-cycle-breaking abstract `buffer` (`'wire'` or
-  `'mealy'` FIFO), and all combinational/sequential user nodes (in both domains,
-  including step functions marked `@psyre_loop(any_order=True)`).
+  `'moore'` `buffer`), non-cycle-breaking `auto` (`'wire'` or `'mealy'` FIFO),
+  and all combinational/sequential user nodes (in both domains, including step
+  functions marked `@psyre_loop(any_order=True)`).
 - **Signed delays around cycles through `post` (`Domain.KAHN` only)**: Under
   `Domain.KAHN`, when the graph has no instantaneous cycle but contains a
   `post`, `find_instantaneous_cycle` (hence `check_causality`) and
@@ -109,7 +109,7 @@ def find_instantaneous_cycle(
 
 Returns a deterministic elementary instantaneous cycle `tuple[Node, ...]`, or
 `None` if the graph is statically causal (using `clocks` when provided to
-recognize cycle-breaking abstract `buffer` plans). Used by
+recognize cycle-breaking `auto` buffer plans). Used by
 [`psyre.optimization`](optimization.md) and [`psyre.visualize`](visualize.md) to
 inspect cycles without raising.
 

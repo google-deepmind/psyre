@@ -22,7 +22,7 @@ Psyre `Graph`s analyzed by `psyre.clock.check_clocks`:
   `v_next = merge(vsup, v_tail, whennot(vsup, usup))`) plus domain-crossing
   `merge`/`when` bridges, yielding standard well-clocked Psyre IR with zero
   remaining abstract unifiers.
-* `lower_buffers(graph, clocks)`: lowers explicit clock-adapting `buffer(...)`
+* `lower_buffers(graph, clocks)`: lowers explicit clock-adapting `auto(...)`
   nodes into plain wires, `shift_reg(..., stages=k)`, or concrete 3-arg
   `buffer(..., i_p, o_p, size=L, ordering=...)` nodes according to
   `ClockAnalysis.buffer_plan(node)`.
@@ -1105,7 +1105,7 @@ def materialize_unifiers(
       materialize_ready_statics(None)
 
       # Step 3: Rewire original nodes (static replacements + cross-domain
-      # bridges + remapped arm selectors and abstract buffer `to=` targets).
+      # bridges + remapped arm selectors and `auto` `to=` targets).
       def _resolve_actual_step(
           base_mat: Clock,
           prod: Node,
@@ -1206,7 +1206,6 @@ def materialize_unifiers(
         if (
             prod is not None
             and prod.is_primitive('buffer')
-            and not prod.is_abstract_buffer()
             and len(prod.inputs) >= 3
         ):
           o_p = prod.inputs[2]
@@ -1314,7 +1313,7 @@ def materialize_unifiers(
         changed = False
         plan = (
             clocks.buffer_plan(orig_node)
-            if orig_node.is_abstract_buffer()
+            if orig_node.is_auto()
             else None
         )
         for idx, orig_in in enumerate(orig_node.inputs):
@@ -1393,7 +1392,7 @@ def materialize_unifiers(
               if target_r is not None:
                 new_resets[r_idx] = bridge_stream(cur_r, r_mat, target_r)
                 changed = True
-        elif orig_node.is_stateful and not orig_node.is_abstract_buffer():
+        elif orig_node.is_stateful and not orig_node.is_auto():
           n_mat = materialize_clock(clocks.node_clock(orig_node))
           if n_mat != BASE_CLOCK and not n_mat.is_never:
             new_resets = [helper.activation_false(n_mat)]
@@ -1428,7 +1427,7 @@ def materialize_unifiers(
                 else arm
             )
           cloned_node.arms = tuple(updated_arms)
-        if orig_node.is_abstract_buffer() and 'to' in cloned_node.kwargs:
+        if orig_node.is_auto() and 'to' in cloned_node.kwargs:
           out_mat = materialize_clock(clocks.stream_clock(orig_node.output))
           cloned_node.kwargs['to'] = as_clock_expr(out_mat)
 
@@ -1559,14 +1558,14 @@ def lower_buffers(
     *,
     sym_streams: Mapping[str | ClockSym, Stream] | None = None,
 ) -> Graph:
-  """Lowers abstract clock-adapting `buffer(...)` nodes into concrete Psyre IR.
+  """Lowers explicit clock-adapting `auto(...)` nodes into concrete Psyre IR.
 
   If `clocks.unifiers` is non-empty (or `sym_streams` grounds user `ClockSym`s),
   first runs `materialize_unifiers()` and re-checks clocks so all concrete
-  buffer plans are grounded on concrete streams. Then replaces every abstract
-  `buffer` node according to `clocks.buffer_plan(node)`:
+  buffer plans are grounded on concrete streams. Then replaces every `auto`
+  node according to `clocks.buffer_plan(node)`:
 
-  * `'wire'` -> removes the buffer node and aliases its output to its input
+  * `'wire'` -> removes the `auto` node and aliases its output to its input
     (or emits a `static_stream` when adapting a polymorphic static stream onto
     a strict subclock).
   * `'shift_reg'` -> rewrites into a concrete `shift_reg(in_s, stages=k)` node.
@@ -1574,8 +1573,8 @@ def lower_buffers(
     `buffer(in_s, i_p, o_p, size=L, ordering=...)` node with synthesized
     periodic/shifted predicate streams `i_p` and `o_p`.
 
-  Leaves `graph` unmodified, returning it directly when no abstract `buffer`
-  nodes, unifiers, or user `ClockSym`s need lowering.
+  Leaves `graph` unmodified, returning it directly when no `auto` nodes,
+  unifiers, or user `ClockSym`s need lowering.
 
   Args:
     graph: Finalized Psyre `Graph` to lower.
@@ -1584,8 +1583,8 @@ def lower_buffers(
       `materialize_unifiers()` is invoked.
 
   Returns:
-    Finalized `Graph` containing zero abstract `buffer` nodes and zero
-    unmaterialized stream unifiers.
+    Finalized `Graph` containing zero `auto` nodes and zero unmaterialized
+    stream unifiers.
 
   Raises:
     TypeError: If `clocks` is not a `ClockAnalysis`, or `sym_streams` has
@@ -1602,8 +1601,8 @@ def lower_buffers(
     graph = materialize_unifiers(graph, clocks, sym_streams=sym_streams)
     clocks = check_clocks(graph)
 
-  abstract_ids = {n.id for n in graph.nodes if n.is_abstract_buffer()}
-  if not abstract_ids:
+  auto_ids = {n.id for n in graph.nodes if n.is_auto()}
+  if not auto_ids:
     return graph
 
   timing = graph.timing or Timing.SYNC
@@ -1717,7 +1716,7 @@ def lower_buffers(
   try:
     with CapturedEnv().restore():
       for orig_node, cloned_node in zip(graph.nodes, orig_cloned):
-        if orig_node.id not in abstract_ids:
+        if orig_node.id not in auto_ids:
           continue
         plan = clocks.buffer_plan(orig_node)
         assert plan is not None

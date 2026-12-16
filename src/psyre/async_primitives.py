@@ -38,7 +38,8 @@ from psyre.common import (
     pull_unready,
     register_primitives,
 )
-from psyre.common_primitives import (
+from psyre.common_primitives import (  # pylint: disable=unused-import
+    auto,
     buffer_step,
     counter,
     current,
@@ -64,6 +65,7 @@ from psyre.common_primitives import (
 # pylint: enable=g-importing-member,g-multiple-import
 
 __all__ = (
+    'auto',
     'buffer',
     'counter',
     'current',

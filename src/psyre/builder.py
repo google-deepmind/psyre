@@ -668,7 +668,7 @@ class GraphBuilder:
                 self._resolved_thunks[id(raw_s)] = (raw_s, res_s)
               resolved_in.append(res_s)
             inputs = _dedup_mux_arms(node, tuple(resolved_in))
-            if node.is_abstract_buffer() and 'to' in node.kwargs:
+            if node.is_auto() and 'to' in node.kwargs:
               node.kwargs['to'] = resolve_clock_expr(
                   node.kwargs['to'],
                   lambda raw: self._resolve_clock_stream(raw, resolve_fn),
@@ -874,8 +874,10 @@ def _needs_static_input_lowering(
 ) -> bool:
   """Returns True when polymorphic static port `(node, idx)` needs lowering."""
   return (
-      (idx == 0 and node.is_primitive('merge', 'when', 'whennot', 'post'))
-      or (idx == 0 and node.is_abstract_buffer())
+      (
+          idx == 0
+          and node.is_primitive('merge', 'when', 'whennot', 'post', 'auto')
+      )
       or (idx in (1, 2) and node.is_primitive('buffer'))
       or (timing is Timing.SYNC and not src.is_one_periodic)
   )
@@ -1090,7 +1092,7 @@ def _ground_lowered_clock_metadata(
 ) -> None:
   """Grounds `ClockVar` metadata on `lowered` consistently with lowering."""
   has_buf_to_var = any(
-      n.is_abstract_buffer()
+      n.is_auto()
       and 'to' in n.kwargs
       and _expr_has_clock_var(n.kwargs['to'])
       for n in graph.nodes
@@ -1104,7 +1106,7 @@ def _ground_lowered_clock_metadata(
   if has_buf_to_var:
     for nd in lowered.nodes:
       if (
-          nd.is_abstract_buffer()
+          nd.is_auto()
           and 'to' in nd.kwargs
           and _expr_has_clock_var(nd.kwargs['to'])
       ):

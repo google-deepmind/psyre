@@ -152,7 +152,7 @@ def _collect_clock_metadata_ids(graph: Graph) -> frozenset[int]:
     for ref in _iter_constraint_streams(con):
       ids.add(graph.resolve_stream(ref).id)
   for node in graph.nodes:
-    if node.is_abstract_buffer() and 'to' in node.kwargs:
+    if node.is_auto() and 'to' in node.kwargs:
       for ref in clock_expr.iter_clock_expr_streams(node.kwargs['to']):
         ids.add(graph.resolve_stream(ref).id)
   return frozenset(ids)
@@ -224,7 +224,7 @@ def find_live_nodes(
     for scope in prod.arms:
       if isinstance(scope.cond, Stream):
         enqueue(scope.cond)
-    if prod.is_abstract_buffer() and 'to' in prod.kwargs:
+    if prod.is_auto() and 'to' in prod.kwargs:
       for ref in clock_expr.iter_clock_expr_streams(prod.kwargs['to']):
         enqueue(ref)
 
@@ -286,7 +286,7 @@ def _clock_compatible(
   Unpinned static streams are clock-polymorphic (`∀ 'a. 'a`) and have no
   `Absent` ticks or finite-horizon `ASYNC` token-count cap of their own, so they
   may replace a `Node` only when `node.output` executes on `BASE_CLOCK` (`.`)
-  and is neither referenced by clock metadata nor feeding an abstract `buffer`
+  and is neither referenced by clock metadata nor feeding an `auto` node
   or concrete `buffer` with a polymorphic input predicate. Dynamic streams and
   base-clock-pinned anchors must match `node.output`'s exact inferred clock.
 
@@ -307,7 +307,7 @@ def _clock_compatible(
       return False
     for cons in clocks.graph.consumers(node.output):
       if (
-          cons.is_abstract_buffer()
+          cons.is_auto()
           and cons.inputs
           and cons.inputs[0] is node.output
       ):
@@ -1157,7 +1157,7 @@ def _simplify_static_stream(
     return None
   node_clk = clocks.node_clock(node)
   for cons in graph.consumers(out_s):
-    if cons.is_abstract_buffer() and cons.inputs and cons.inputs[0] is out_s:
+    if cons.is_auto() and cons.inputs and cons.inputs[0] is out_s:
       return None
     if (
         cons.is_primitive('buffer')
@@ -1865,7 +1865,7 @@ def optimize_graph(
   # under `Domain.SCOTT`, a graph with a cycle through `post` is also returned
   # here, before any simplification.
   cached_clocks: clock.ClockAnalysis | None = None
-  if any(n.is_abstract_buffer() for n in graph.nodes):
+  if any(n.is_auto() for n in graph.nodes):
     try:
       cached_clocks = clock.check_clocks(graph)
     except clock.ClockError:

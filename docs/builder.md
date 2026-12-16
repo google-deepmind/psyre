@@ -61,9 +61,9 @@ and applies four composable lowerings:
 
 1. **Polymorphic static input lowering**:
    - Under both `SYNC` and `ASYNC`: lowers port `0` of subclocked `merge`,
-     `when`, `whennot`, and `post`, predicate ports `1` and `2` of subclocked
-     `buffer`, and port `0` of any subclocked stateless node whose inputs are
-     all polymorphic static.
+     `when`, `whennot`, `post`, and `auto`, predicate ports `1` and `2` of
+     subclocked `buffer`, and port `0` of any subclocked stateless node whose
+     inputs are all polymorphic static.
    - Under `SYNC` additionally: lowers any non-1-periodic polymorphic static
      input on `input_clock != BASE_CLOCK`.
    - Each `(src.id, target_clk)` pair is memoized into a stateful
@@ -109,10 +109,10 @@ resolved, and the cloned `Graph` is finalized and marked lowered.
 
 When running under `Timing.ASYNC` with `clock_calculus=False` (or
 `clocks=None`), `Scheduler` calls `requires_clock_analysis(graph)` to detect
-whether subclocked `current()` inputs, subclocked `buffer()` predicates,
-subclocked static ports, all-static subclocked nodes, or subclocked stateful
-resets require `check_clocks` +
-`lower_resets()`. If so, execution raises `ClockError` rather than silently
+whether `auto()` nodes, subclocked `current()` inputs, subclocked `buffer()`
+predicates, subclocked static ports, all-static subclocked nodes, or subclocked
+stateful resets require `check_clocks` + `lower_resets()` (and `lower_buffers()`
+for `auto()`). If so, execution raises `ClockError` rather than silently
 producing wrong token counts.
 
 ## Public API Reference

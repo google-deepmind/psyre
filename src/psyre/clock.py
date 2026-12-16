@@ -326,10 +326,10 @@ class Clock:
 
   A `Clock` is either:
   * Concrete (`var is None`): rooted at `BASE_CLOCK` (`base`), optionally
-    shifted left (`fkt* >> ...`) and refined by zero or more sampling steps
+    shifted left (`fk(t)* >> ...`) and refined by zero or more sampling steps
     (`ClockStep`, `ClockSymStep`, or reset-scoped `PeriodicStep`).
   * Polymorphic (`var is not None`, e.g. `?a`, `?b`): rooted at a universally
-    quantified clock variable, optionally left-shifted (`fkt* >> ?b` or
+    quantified clock variable, optionally left-shifted (`fk(t)* >> ?b` or
     `x(y)* >> ?b`) or left-prefixed (`left_steps >> ?b`) and right-refined
     (`?b >> ...`).
   """
@@ -494,7 +494,7 @@ class Clock:
 
   @property
   def is_never(self) -> bool:
-    """True when this clock is the never-active empty clock `f*`."""
+    """True when this clock is the never-active empty clock `(f)*`."""
     return (
         len(self.steps) == 1
         and isinstance(self.steps[0], PeriodicStep)
@@ -507,7 +507,7 @@ class Clock:
     return self.var is not None
 
   def shift_left(self, k: int) -> 'Clock':
-    """Returns `fkt* >> self` (pure base-clock pipeline delay)."""
+    """Returns `fk(t)* >> self` (pure base-clock pipeline delay)."""
     if k == 0 or self.is_never:
       return self
     return Clock(
@@ -720,9 +720,9 @@ def _collect_bool_word_tokens(
 def _format_bool_static_sequence(
     seq: StaticSequence, *, negated: bool = False
 ) -> str:
-  """Formats a boolean `StaticSequence` as `base`, `f*`, or `u(v)*` / `uv*`."""
+  """Formats a boolean `StaticSequence` as `base`, `(f)*`, or `u(v)*`."""
   if seq.is_one_periodic:
-    return 'base' if (bool(seq.const_value) != negated) else 'f*'
+    return 'base' if (bool(seq.const_value) != negated) else '(f)*'
   u_ok, u_val = seq.period.uniform_value()
   if u_ok:
     per_str = 't' if (bool(u_val) != negated) else 'f'
@@ -766,7 +766,7 @@ def format_clock_step_expr(
     * Negated boolean stream `c`: `'clock(~c)'`
     * Tagged selector `s == Mode.WS`: `'clock(s == Mode.WS)'`
     * Value-erased symbol `load`: `'clock(load)'` / `'clock(~load)'`
-    * Periodic boolean word: `'f5(f4t)3f*'`, `'(tf)*'`, `'f*'`, `'base'`
+    * Periodic boolean word: `'f5(f4t)3(f)*'`, `'(tf)*'`, `'(f)*'`, `'base'`
 
   Args:
     step: `ClockStep`, `ClockSymStep`, or `PeriodicStep` refinement to format.
@@ -793,12 +793,12 @@ def format_clock_step_expr(
         )
     return step.word.format_expr()
   if not step.is_boolean and not step.values:
-    return 'base' if step.negated else 'f*'
+    return 'base' if step.negated else '(f)*'
   if step.is_boolean and not step.negated and len(step.values) == 1:
     ((_, truth),) = tuple(step.values)
     raw_lbl = step.selector_label
     if raw_lbl.startswith(('False (S_', 'True (S_')):
-      return 'f*'
+      return '(f)*'
     if graph is not None:
       resolved = graph.resolve_stream(step.selector)
       static_src = graph.static_source(resolved)
@@ -837,14 +837,14 @@ def _format_clock_spine(
 ) -> str:
   """Formats `clk` by joining leading periodic, left, var, and right steps."""
   if clk.is_never:
-    return 'f*'
+    return '(f)*'
   parts: list[str] = []
   if (lp := clk.leading_periodic) is not None:
     parts.append(lp.format_expr())
   for step in clk.left_steps:
     step_str = step_fn(step)
-    if step_str == 'f*':
-      return 'f*'
+    if step_str == '(f)*':
+      return '(f)*'
     if step_str != 'base':
       parts.append(step_str)
   if clk.var is not None:
@@ -855,8 +855,8 @@ def _format_clock_spine(
         if isinstance(step, VarRef)
         else step_fn(step)
     )
-    if step_str == 'f*':
-      return 'f*'
+    if step_str == '(f)*':
+      return '(f)*'
     if step_str != 'base':
       parts.append(step_str)
   return ' >> '.join(parts) if parts else 'base'
@@ -872,11 +872,11 @@ def format_clock_expr(
 
   Follows the associative right-chaining spine notation:
     * Base clock `BASE_CLOCK` -> `'base'`
-    * Empty / never-active clock -> `'f*'`
+    * Empty / never-active clock -> `'(f)*'`
     * Polymorphic clock variable `?a` -> `'?a'` (locally renumbered via
       `var_map` when provided)
     * Chained refinements -> `'clock(c1)'`, `'clock(~c1)'`,
-      `'clock(s == Mode.WS) >> clock(c1)'`, `'f5(f4t)3f*'`,
+      `'clock(s == Mode.WS) >> clock(c1)'`, `'f5(f4t)3(f)*'`,
       `'?a >> clock(c1)'`
 
   Args:
@@ -1101,11 +1101,11 @@ class ClockAnalysis:
 
   @property
   def buffer_plans(self) -> Mapping[int, BufferPlan]:
-    """Read-only map of `node.id -> BufferPlan` for abstract `buffer` nodes."""
+    """Read-only map of `node.id -> BufferPlan` for `auto` nodes."""
     return types.MappingProxyType(self._buffer_plans)
 
   def buffer_plan(self, node: Node) -> BufferPlan | None:
-    """Returns inferred `BufferPlan` for an abstract `buffer` node, or None."""
+    """Returns inferred `BufferPlan` for an `auto` node, or None."""
     self._graph.validate_node(node)
     return self._buffer_plans.get(node.id)
 
@@ -1369,11 +1369,11 @@ class ClockAnalysis:
   def _node_detail(self, node: Node) -> str:
     """Returns concise op-specific metadata for subgraph node listings."""
     parts: list[str] = []
-    if node.is_primitive('buffer'):
+    if node.is_auto():
       if (plan := self._buffer_plans.get(node.id)) is not None:
         parts.append(plan.format_detail())
-      elif 'size' in node.kwargs:
-        parts.append(f"size={node.kwargs['size']}")
+    elif node.is_primitive('buffer') and 'size' in node.kwargs:
+      parts.append(f"size={node.kwargs['size']}")
     if node.is_primitive('shift_reg'):
       stages = node.kwargs.get('stages', 1)
       parts.append(f'stages={stages}')
@@ -2066,7 +2066,7 @@ class _OnTerm:
 
 
 class _LeftShiftTerm:
-  """Lazy base-clock pipeline delay `fstagest* >> inner`."""
+  """Lazy base-clock pipeline delay `f<stages>(t)* >> inner`."""
 
   __slots__ = ('stages', 'inner', 'reset_scope')
 
@@ -2160,7 +2160,7 @@ def _extract_static_bool_word(
 def _unwrap_shift_reg_selector(
     graph: Graph, sel_stream: Stream, base_steps: Sequence[Any]
 ) -> tuple[Stream, int, Stream | None]:
-  """Unwraps chained `shift_reg(c, k)` selectors against leading `fkt*`."""
+  """Unwraps chained `shift_reg(c, k)` selectors against leading `fk(t)*`."""
   lead_delays: list[tuple[int, tuple[int, ...]]] = []
   for st in base_steps:
     if not isinstance(st, PeriodicStep):
@@ -2391,7 +2391,7 @@ def _validate_node_resets(
     reset_clocks[(node.id, r_idx)] = r_clk
   if (
       node.is_stateful
-      and not node.is_abstract_buffer()
+      and not node.is_auto()
       and node_clk != BASE_CLOCK
       and not (allow_poly_stateful and node_clk.is_polymorphic)
       and not node.resets
@@ -2616,6 +2616,9 @@ class _ClockAnalyzer:
     self._reset_clocks: dict[tuple[int, int], Clock] = {}
     self._arm_prefix_clocks: dict[int, tuple[Clock, ...]] = {}
     self._arm_clocks: dict[int, Clock] = {}
+    self._deferred_left_shifts: list[
+        tuple[_ClockTerm, _ClockTerm, Node, tuple[str, Stream] | None, bool]
+    ] = []
     self._selector_labels: dict[int, str] = _compute_selector_labels(graph)
 
   def _fresh_var(self) -> _ClockVar:
@@ -2912,6 +2915,7 @@ class _ClockAnalyzer:
       node: Node,
       mismatch: tuple[str, Stream] | None,
       is_output: bool,
+      allow_defer: bool = True,
   ) -> bool:
     """Attempts to peel `ls_term` against `(other_root, other_steps)`."""
     if (
@@ -2943,6 +2947,7 @@ class _ClockAnalyzer:
           node=node,
           mismatch=mismatch,
           is_output=is_output,
+          allow_defer=allow_defer,
       )
       return True
     if (
@@ -2981,9 +2986,73 @@ class _ClockAnalyzer:
               node=node,
               mismatch=mismatch,
               is_output=is_output,
+              allow_defer=allow_defer,
           )
           return True
     return False
+
+  def _unwrap_pure_delay(
+      self, root: _RootTerm, steps: tuple[ClockStepLike, ...]
+  ) -> tuple[_ClockTerm, int, set[tuple[int, ...]]] | None:
+    """Extracts `(inner_root, total_delay, reset_scopes)` for pure delays."""
+    total = 0
+    rsts: set[tuple[int, ...]] = set()
+    cur: _ClockTerm = root
+    while isinstance(cur, _LeftShiftTerm):
+      total += cur.stages
+      rsts.add(cur.reset_scope)
+      cur = self._find(cur.inner)
+    for step in steps:
+      if not isinstance(step, PeriodicStep):
+        return None
+      k = step.word.pure_left_shift
+      if k is None:
+        return None
+      if k > 0:
+        total += k
+        rsts.add(step.reset_scope)
+    return cur, total, rsts
+
+  def _can_defer_pure_delay_shift(
+      self,
+      r1: _RootTerm,
+      s1: tuple[ClockStepLike, ...],
+      r2: _RootTerm,
+      s2: tuple[ClockStepLike, ...],
+  ) -> bool:
+    """True if `(r1, s1) == (r2, s2)` is a deferrable var pure-delay shift."""
+    if not (isinstance(r1, _LeftShiftTerm) or isinstance(r2, _LeftShiftTerm)):
+      return False
+    u1 = self._unwrap_pure_delay(r1, s1)
+    u2 = self._unwrap_pure_delay(r2, s2)
+    if u1 is None or u2 is None:
+      return False
+    inner1, d1, rsts1 = u1
+    inner2, d2, rsts2 = u2
+    if not (isinstance(inner1, _ClockVar) or isinstance(inner2, _ClockVar)):
+      return False
+    if len(rsts1 | rsts2) > 1:
+      return False
+    if inner1 is inner2 and d1 != d2:
+      return False
+    return True
+
+  def _drain_deferred_left_shifts(self, *, final: bool) -> None:
+    """Re-unifies deferred pure-delay left-shift equations."""
+    while self._deferred_left_shifts:
+      pending = self._deferred_left_shifts
+      self._deferred_left_shifts = []
+      for t1, t2, node, mismatch, is_output in pending:
+        self._unify(
+            t1,
+            t2,
+            node=node,
+            mismatch=mismatch,
+            is_output=is_output,
+            allow_defer=not final,
+        )
+      if final or len(self._deferred_left_shifts) >= len(pending):
+        break
 
   def _unify(
       self,
@@ -2993,6 +3062,7 @@ class _ClockAnalyzer:
       node: Node,
       mismatch: tuple[str, Stream] | None = None,
       is_output: bool = False,
+      allow_defer: bool = True,
   ) -> None:
     """Unifies two `_ClockTerm`s with lazy step reduction and occurs check."""
     t1 = self._find(t1)
@@ -3038,6 +3108,7 @@ class _ClockAnalyzer:
                 node=node,
                 mismatch=mismatch,
                 is_output=is_output,
+                allow_defer=allow_defer,
             )
             return
         if isinstance(r1, _LeftShiftTerm) and self._unify_left_shift_root(
@@ -3048,6 +3119,7 @@ class _ClockAnalyzer:
             node=node,
             mismatch=mismatch,
             is_output=is_output,
+            allow_defer=allow_defer,
         ):
           return
         if isinstance(r2, _LeftShiftTerm) and self._unify_left_shift_root(
@@ -3058,7 +3130,15 @@ class _ClockAnalyzer:
             node=node,
             mismatch=mismatch,
             is_output=is_output,
+            allow_defer=allow_defer,
         ):
+          return
+        if allow_defer and self._can_defer_pure_delay_shift(
+            r1, s1[:m], r2, s2[:n]
+        ):
+          self._deferred_left_shifts.append(
+              (t1, t2, node, mismatch, is_output)
+          )
           return
         self._raise_mismatch(s1, s2, node, mismatch, r1=r1, r2=r2)
       m -= 1
@@ -3068,7 +3148,13 @@ class _ClockAnalyzer:
         return
       if isinstance(r1, _LeftShiftTerm) and isinstance(r2, _LeftShiftTerm):
         if self._unify_left_shift_root(
-            r1, r2, (), node=node, mismatch=mismatch, is_output=is_output
+            r1,
+            r2,
+            (),
+            node=node,
+            mismatch=mismatch,
+            is_output=is_output,
+            allow_defer=allow_defer,
         ):
           return
         self._raise_mismatch(s1, s2, node, mismatch, r1=r1, r2=r2)
@@ -3103,6 +3189,7 @@ class _ClockAnalyzer:
           node=node,
           mismatch=mismatch,
           is_output=is_output,
+          allow_defer=allow_defer,
       ):
         return
     if _same_root(r1, r2) or (
@@ -3119,6 +3206,11 @@ class _ClockAnalyzer:
       self._raise_mismatch(s1, s2, node, mismatch, r1=r1, r2=r2)
     if isinstance(root, _ClockVar):
       root.link = target
+      return
+    if allow_defer and self._can_defer_pure_delay_shift(
+        r1, s1[:m], r2, s2[:n]
+    ):
+      self._deferred_left_shifts.append((t1, t2, node, mismatch, is_output))
       return
     self._raise_mismatch(s1, s2, node, mismatch, r1=r1, r2=r2)
 
@@ -3312,13 +3404,12 @@ class _ClockAnalyzer:
               is_output=True,
           )
         continue
+      if node.is_auto():
+        raise ClockError(
+            'auto() clock adapter requires extended clock inference.',
+            node=node,
+        )
       if node.is_primitive('buffer'):
-        if node.is_abstract_buffer():
-          raise ClockError(
-              'Abstract clock-adapting buffer requires extended clock '
-              'inference.',
-              node=node,
-          )
         buffer_nodes.append(node)
         self._buffer_pred_term(node, 1)
         op_term = self._buffer_pred_term(node, 2)
@@ -3476,6 +3567,7 @@ class _ClockAnalyzer:
         pred_var = self._buffer_pred_terms.get((node.id, poly_idx))
         if pred_var is not None and isinstance(self._find(pred_var), _ClockVar):
           self._unify(pred_var, default_term, node=node)
+    self._drain_deferred_left_shifts(final=False)
     deferred_buf_vars = {id(self._node_terms[n.id]) for n in buffer_nodes}
     for var in self._all_vars:
       if id(var) in deferred_buf_vars:
@@ -3483,6 +3575,7 @@ class _ClockAnalyzer:
       root = self._find(var)
       if isinstance(root, _ClockVar) and id(root) not in deferred_buf_vars:
         root.link = _BASE_TERM
+    self._drain_deferred_left_shifts(final=True)
     for node in buffer_nodes:
       _, s1, p1 = self._decompose(self._buffer_pred_term(node, 1))
       _, s2, _ = self._decompose(self._buffer_pred_term(node, 2))
@@ -3650,7 +3743,7 @@ def _validate_concrete_buffer_preds(
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class _BufEdge:
-  """Metadata for an explicit clock-adapting `buffer` node during solving."""
+  """Metadata for an explicit clock-adapting `auto` node during solving."""
 
   node: Node
   in_stream: Stream
@@ -3780,6 +3873,18 @@ class _ExtendedClockSolver:
     self._arm_prefix_clocks: dict[int, tuple[Clock, ...]] = {}
     self._arm_clocks: dict[int, Clock] = {}
     self._var_display: dict[int, str] = {}
+    self._exported_stream_depth: dict[int, int] = {}
+    scope_depth: dict[int, int] = {}
+    for scope in graph.node_scopes:
+      caller_depth = (
+          0 if scope.parent_id is None else scope_depth.get(scope.parent_id, 0)
+      )
+      scope_depth[scope.id] = caller_depth + 1
+      for _, out_s in scope.outputs:
+        sid = graph.resolve_stream(out_s).id
+        prev = self._exported_stream_depth.get(sid)
+        if prev is None or caller_depth < prev:
+          self._exported_stream_depth[sid] = caller_depth
 
   def _label(self, stream: Stream) -> str:
     """Returns the disambiguated human-readable label for `stream`."""
@@ -3789,9 +3894,12 @@ class _ExtendedClockSolver:
     """Returns the lexical `@psyre_node` scope depth of `stream`."""
     s = self._graph.resolve_stream(stream)
     prod = self._graph.producer(s)
-    if prod is not None:
-      return len(prod.node_scopes)
-    return len(self._graph._stream_node_scopes.get(s.id, ()))  # pylint: disable=protected-access
+    depth = (
+        len(prod.node_scopes)
+        if prod is not None
+        else len(self._graph._stream_node_scopes.get(s.id, ()))  # pylint: disable=protected-access
+    )
+    return min(depth, self._exported_stream_depth.get(s.id, depth))
 
   def _solve(self, eqs: Sequence[tuple[DepSpine, DepSpine, Any]]) -> None:
     """Runs `ClockContext.solve_equations`, wrapping errors as `ClockError`."""
@@ -4205,7 +4313,7 @@ class _ExtendedClockSolver:
         return (0, (), ALWAYS_TRUE, (), None)
       sp = self._ctx.apply(self._stream_spines[in_s.id])
       k, b_parts, w, rst = split_spine(sp)
-      # Unshift concrete `delay_offset`s under peeled leading `fkt*` so
+      # Unshift concrete `delay_offset`s under peeled leading `fk(t)*` so
       # `cluster_base` stays at its unshifted origin without double-shifting.
       lead_rst = (
           sp.parts[0].reset_scope
@@ -4445,7 +4553,7 @@ class _ExtendedClockSolver:
             c_expr, con.scope_depth, self._user_vars, self._ctx
         )
     for node in order:
-      if node.is_abstract_buffer() and 'to' in node.kwargs:
+      if node.is_auto() and 'to' in node.kwargs:
         _collect_expr_vars_and_syms(
             node.kwargs['to'], len(node.node_scopes), self._user_vars, self._ctx
         )
@@ -4467,7 +4575,7 @@ class _ExtendedClockSolver:
       n_depth = len(node.node_scopes)
       nv = self._ctx.fresh_var(f'n{node.id}', scope_depth=n_depth)
       self._node_spines[node.id] = DepSpine((nv,))
-      if node.is_primitive('when', 'whennot', 'buffer', 'shift_reg'):
+      if node.is_primitive('when', 'whennot', 'auto', 'buffer', 'shift_reg'):
         ov = self._ctx.fresh_var(f'o{node.id}', scope_depth=n_depth)
         self._stream_spines[node.output.id] = DepSpine((ov,))
       else:
@@ -4491,9 +4599,9 @@ class _ExtendedClockSolver:
       deferred_eqs: Sequence[tuple[DepSpine, DepSpine, Any]],
       scoped_defaults: Sequence[Node],
   ) -> None:
-    """Resolves `when`, `shift_reg`, `buffer(delay=)`, `merge`, and `eq`s."""
+    """Resolves `when`, `shift_reg`, `auto(delay=)`, `merge`, and `eq`s."""
     # Pass 1: resolve `when`/`whennot`, already-determined `scoped_defaults`,
-    # base-clock `shift_reg`, and `buffer(..., delay=k)` in topological order.
+    # base-clock `shift_reg`, and `auto(..., delay=k)` in topological order.
     deferred_ids = {n.id for n in deferred_when_sr}
     scoped_ids = {n.id for n in scoped_defaults}
     remaining_scoped: list[Node] = []
@@ -4521,11 +4629,11 @@ class _ExtendedClockSolver:
         )
         self._solve([(self._stream_spines[node.output.id], out_exp, node)])
       elif node.is_primitive('shift_reg') or (
-          node.is_abstract_buffer() and 'delay' in node.kwargs
+          node.is_auto() and 'delay' in node.kwargs
       ):
         stages = int(
             node.kwargs['delay']
-            if node.is_abstract_buffer()
+            if node.is_auto()
             else node.kwargs.get('stages', 1)
         )
         if node.is_primitive('shift_reg') and len(node.inputs) >= 2:
@@ -4721,7 +4829,7 @@ class _ExtendedClockSolver:
       )
 
   def _size_buffers(self, buf_edges: Sequence[_BufEdge]) -> None:
-    """Sizes every abstract `buffer` edge via `analyze_dep_edge`."""
+    """Sizes every `auto` edge via `analyze_dep_edge`."""
     static_word_cb = functools.partial(_static_step_word_info, self._graph)
     for edge in buf_edges:
       out_sp = self._ctx.apply(self._stream_spines[edge.out_stream.id])
@@ -4835,7 +4943,7 @@ class _ExtendedClockSolver:
     ] = []
     for node in order:
       n_sp = self._node_spines[node.id]
-      if node.is_abstract_buffer():
+      if node.is_auto():
         has_to = 'to' in node.kwargs
         req_delay = node.kwargs.get('delay')
         buf_edges.append(
@@ -4991,7 +5099,7 @@ class _ExtendedClockSolver:
         pinned_uids.add(v.uid)
     self._run_phase2_shifts(buf_edges, scc_rank, pinned_uids)
 
-    # Ground free internal variables & size every abstract buffer edge.
+    # Ground free internal variables & size every `auto` edge.
     self._ground_free_vars(order, concrete_buffers, buf_edges)
     self._size_buffers(buf_edges)
     self._verify_assertions(check_anns, check_exclusives, check_partitions)
@@ -5040,7 +5148,7 @@ class _ExtendedClockSolver:
           for p in pfx_sps
       )
     node_clk = self._node_clocks[node.id]
-    if node.is_abstract_buffer():
+    if node.is_auto():
       plan = self._buffer_plans[node.id]
       if plan.in_clock != node_clk:
         self._port_clocks[(node.id, 0)] = plan.in_clock
@@ -5115,11 +5223,11 @@ class _ExtendedClockSolver:
 
 
 def needs_extended_solver(graph: Graph) -> bool:
-  """True when `graph` uses abstract `buffer`s, annotations, or constraints."""
+  """True when `graph` uses `auto()` sites, annotations, or constraints."""
   return bool(
       graph.clock_annotations
       or graph.clock_constraints
-      or any(n.is_abstract_buffer() for n in graph.nodes)
+      or any(n.is_auto() for n in graph.nodes)
   )
 
 
@@ -5130,7 +5238,7 @@ def check_clocks(graph: Graph) -> ClockAnalysis:
   polymorphic clocks (`?a`, `?b`, ...), regardless of whether they are
   1-periodic constants or multi-element periodic sequences. Each consumer port
   instantiates them at the port's own inferred clock (`input_clock` /
-  `reset_clock`). When the graph uses explicit clock-adapting `buffer(...)`
+  `reset_clock`). When the graph uses explicit clock-adapting `auto(...)`
   nodes, clock annotations (`with_clock`/`check_clock`), or clock constraints
   (`clock_eq`/`assume_exclusive`/`check_exclusive`/`check_partition`), runs the
   extended dependent & polymorphic periodic solver (`ClockContext`, Tarjan SCC

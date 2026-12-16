@@ -923,7 +923,7 @@ def _flatten_spec_value(
         or not all(k in value for k in tmpl.aux)
     ):
       raise ValueError(
-          f'unpack_stream expected mapping with keys {tmpl.aux!r}, '
+          f'Expected mapping with keys {tmpl.aux!r}, '
           f'got {type(value).__name__}.'
       )
     children: tuple[Any, ...] = tuple(value[k] for k in tmpl.aux)
@@ -936,7 +936,7 @@ def _flatten_spec_value(
         or len(parts[2]) != len(tmpl.children)
     ):
       raise ValueError(
-          f'unpack_stream structure mismatch for {type(value).__name__}.'
+          f'PyTree structure mismatch for {type(value).__name__}.'
       )
     children = parts[2]
   for child_tmpl, child_val in zip(tmpl.children, children, strict=True):

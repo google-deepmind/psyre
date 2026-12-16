@@ -440,8 +440,8 @@ def _format_act_clock(
       parts.append(tok)
     else:
       step_str = clock.format_clock_step_expr(tok, graph=graph)
-      if step_str == 'f*':
-        return 'f*'
+      if step_str == '(f)*':
+        return '(f)*'
       if step_str != 'base':
         parts.append(step_str)
   return ' >> '.join(parts) if parts else 'base'
@@ -980,7 +980,7 @@ def _is_selector_input_port(node: graph_lib.Node, port_idx: int) -> bool:
 def _format_fifo_label(
     disp_name: str, buf_plan: clock.BufferPlan | None
 ) -> str:
-  """Formats the schematic label rendered above a `buffer` FIFO glyph."""
+  """Formats the schematic label rendered above an `auto`/`buffer` FIFO glyph."""
   if buf_plan is None:
     return disp_name
   if buf_plan.kind == 'wire':
@@ -1121,7 +1121,7 @@ def _make_op_node_attrs(
     min_w_in = (left_col_in + 0.44) if has_pin_labels else 0.54
     min_h_in = max(0.48 if has_pin_labels else 0.42, min_left_h)
     set_wh = has_pin_labels
-  elif node.is_primitive('buffer'):
+  elif node.is_primitive('buffer', 'auto'):
     kind, display_label = 'fifo', ''
     attrs['fixedsize'] = 'true'
     min_w_in, min_h_in = (
@@ -1738,7 +1738,7 @@ class _GraphVizContext:
     return res
 
   def is_cycle_breaking_buf(self, node: graph_lib.Node) -> bool:
-    """Returns True when `node` is an abstract buffer breaking cycles."""
+    """Returns True when `node` is an `auto` adapter breaking cycles."""
     plan = self.clocks.buffer_plan(node)
     return plan is not None and plan.is_cycle_breaking
 
@@ -2793,7 +2793,11 @@ class _DotBuilder:
               [_setitem_port_label(setitem_info, p) for p in non_sel]
               + ['rst'] * len(vis_rst)
           )
-        elif node.is_stateful and not node.is_primitive('buffer') and vis_rst:
+        elif (
+            node.is_stateful
+            and not node.is_primitive('buffer', 'auto')
+            and vis_rst
+        ):
           port_labels = tuple([''] * len(non_sel) + ['rst'] * len(vis_rst))
       full_sig, body_sig = ctx.node_sig_strs(node)
       buf_plan = ctx.clocks.buffer_plan(node)

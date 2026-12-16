@@ -14,9 +14,9 @@
 """Timing-independent Psyre stream primitives shared by SYNC and ASYNC.
 
 Defines all stateless `@psyre_comb` / PyTree-packing primitives, `RingBuffer`,
-`buffer_step`, the stateful / same-clock kernels (`switch`, `fby`, `pre`,
-`morph`, `current`, `counter`, `prefix_sum`, `scan`, `post`) shared verbatim
-across `Timing.SYNC` (`psyre.sync_primitives`) and `Timing.ASYNC`
+`buffer_step`, the stateful / same-clock kernels (`auto`, `switch`, `fby`,
+`pre`, `morph`, `current`, `counter`, `prefix_sum`, `scan`, `post`) shared
+verbatim across `Timing.SYNC` (`psyre.sync_primitives`) and `Timing.ASYNC`
 (`psyre.async_primitives`), and Stage-1 PyTree/structural combinators
 (`fby_pytree`, `mux_pytree`, `tree_reduce`). Under `Timing.ASYNC`, streams
 never emit `Absent`, so every `is Absent` check in the shared stateful kernels
@@ -39,6 +39,7 @@ from psyre.common import (
     is_thunk,
     make_comb_step_func,
     mark_builtin_scalar_op,
+    prepare_auto,
     prepare_counter,
     prepare_current,
     prepare_fby,
@@ -73,6 +74,7 @@ from psyre.stream import StreamPort, resolve_stream, wrap_const_literals
 
 __all__ = (
     'RingBuffer',
+    'auto',
     'buffer_step',
     'counter',
     'current',
@@ -94,6 +96,16 @@ __all__ = (
     'to_int',
     'unpack_stream',
 )
+
+
+@psyre_loop(prepare=prepare_auto, stateful=True)
+def auto(o_stream, i_stream, **kwargs):
+  """Stage-1 clock-adapting buffer authorization site (lowered before Stage 2)."""
+  del o_stream, i_stream, kwargs
+  raise RuntimeError(
+      'auto() nodes must be lowered via lower_buffers() before Stage-2 '
+      'execution.'
+  )
 
 
 @psyre_comb(prepare=wrap_const_literals, static_literals=False)

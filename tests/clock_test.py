@@ -2940,20 +2940,20 @@ class ClockTest(absltest.TestCase):
         'clock(tag not in {1, 2})',
     )
     self.assertEqual(
-        clks.format_clock(clks.stream_clock(out['empty'])), 'f*'
+        clks.format_clock(clks.stream_clock(out['empty'])), '(f)*'
     )
     self.assertEqual(
         clks.format_clock(clks.stream_clock(out['alt'])), '(tf)*'
     )
     self.assertEqual(
-        clks.format_clock(clks.stream_clock(out['once4'])), 'f4tf*'
+        clks.format_clock(clks.stream_clock(out['once4'])), 'f4t(f)*'
     )
     self.assertEqual(
         clks.format_clock(clks.stream_clock(out['huge'])),
-        'f1000000000tf*',
+        'f1000000000t(f)*',
     )
     self.assertEqual(
-        clks.format_clock(clks.stream_clock(out['emit'])), 'f5(f4t)3f*'
+        clks.format_clock(clks.stream_clock(out['emit'])), 'f5(f4t)3(f)*'
     )
     # Single-step formatting matches directly.
     step = clks.stream_clock(out['pos']).steps[0]

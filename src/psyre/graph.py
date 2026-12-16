@@ -88,6 +88,7 @@ _SCALAR_STREAM_OPS = (
 # (`is_bool_stream`, `_is_builtin_scalar_stream`, and optimization tag-domain
 # propagation share this table).
 _VALUE_FORWARD_PORTS: dict[str, tuple[slice, int]] = {
+    'auto': (slice(0, 1), 1),
     'buffer': (slice(0, 1), 1),
     'shift_reg': (slice(0, 1), 1),
     'when': (slice(1, 2), 2),
@@ -360,7 +361,7 @@ class Node:
     if self.is_primitive('merge'):
       return self.inputs[:1]
     if self.is_primitive('buffer'):
-      return self.inputs if self.is_abstract_buffer() else self.inputs[1:3]
+      return self.inputs[1:3]
     if self.is_primitive('current') and len(self.inputs) >= 3:
       return (self.inputs[0], self.inputs[2])
     return self.inputs
@@ -381,7 +382,6 @@ class Node:
     """True for a concrete 3-arg `buffer(..., ordering='moore')` node."""
     return (
         self.is_primitive('buffer')
-        and not self.is_abstract_buffer()
         and self.kwargs.get('ordering') == 'moore'
     )
 
@@ -469,9 +469,9 @@ class Node:
       return (seq[0],) if meta is None or meta.is_boolean else ()
     return ()
 
-  def is_abstract_buffer(self) -> bool:
-    """Returns True when this node is an explicit clock-adapting `buffer`."""
-    return self.is_primitive('buffer') and bool(self.kwargs.get('abstract'))
+  def is_auto(self) -> bool:
+    """Returns True when this node is an explicit clock-adapting `auto` site."""
+    return self.is_primitive('auto')
 
   def is_positive_shift_reg(self) -> bool:
     """Returns True for a stateful `shift_reg(..., stages >= 1)` node."""
@@ -1690,7 +1690,7 @@ class Graph:
         else None
     )
     node_kwargs = dict(node.kwargs if kwargs is None else kwargs)
-    if node.is_abstract_buffer() and 'to' in node_kwargs:
+    if node.is_auto() and 'to' in node_kwargs:
       node_kwargs['to'] = resolve_clock_expr(
           node_kwargs['to'], lambda s: stream_map.get(s.id, s)
       )
@@ -2218,7 +2218,7 @@ class Graph:
           is not None
       ]
     for node in self._nodes:
-      if node.is_abstract_buffer() and 'to' in node.kwargs:
+      if node.is_auto() and 'to' in node.kwargs:
         node.kwargs['to'] = resolve_clock_expr(
             node.kwargs['to'], self.resolve_stream
         )

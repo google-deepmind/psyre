@@ -82,21 +82,21 @@ class PeriodicClockTest(absltest.TestCase):
         ('base_literal', 'base', 'base'),
         ('t_star_paren', '(t)*', 'base'),
         ('t_star_bare', 't*', 'base'),
-        ('f_star_paren', '(f)*', 'f*'),
-        ('f_star_bare', 'f*', 'f*'),
-        ('single_char_paren_repeat', '(f)4(t)(f)*', 'f4tf*'),
+        ('f_star_paren', '(f)*', '(f)*'),
+        ('f_star_bare', 'f*', '(f)*'),
+        ('single_char_paren_repeat', '(f)4(t)(f)*', 'f4t(f)*'),
         ('numeric_one_star', '1*', 'base'),
         ('numeric_one_paren_star', '(1)*', 'base'),
-        ('numeric_zero_star', '0*', 'f*'),
-        ('numeric_zero_paren_star', '(0)*', 'f*'),
+        ('numeric_zero_star', '0*', '(f)*'),
+        ('numeric_zero_paren_star', '(0)*', '(f)*'),
         ('numeric_dot_pair', '(1.0)*', '(tf)*'),
-        ('numeric_dot_delay', '0.1*', 'ft*'),
-        ('numeric_repeat_dot_num', '(0)4.1*', 'f4t*'),
-        ('numeric_repeat_dot_chain', '(0)4.1.0*', 'f4tf*'),
-        ('numeric_repeat_group_concat', '(0)4(1)*', 'f4t*'),
+        ('numeric_dot_delay', '0.(1)*', 'f(t)*'),
+        ('numeric_repeat_dot_num', '(0)4.(1)*', 'f4(t)*'),
+        ('numeric_repeat_dot_chain', '(0)4.1.(0)*', 'f4t(f)*'),
+        ('numeric_repeat_group_concat', '(0)4(1)*', 'f4(t)*'),
         ('numeric_nested_group', '((0)3.1)*', '(f3t)*'),
         ('numeric_prefix_and_group', '0.(0.1)*', 'f(ft)*'),
-        ('letter_dot_compat', 'f2.t.f*', 'f2tf*'),
+        ('letter_dot_compat', 'f2.t.(f)*', 'f2t(f)*'),
         ('shrink_period', '(tftf)*', '(tf)*'),
         ('right_rotate_one', 'f(tf)*', '(ft)*'),
         ('no_left_rotate_pitfall', 't(tf)*', 't(tf)*'),
@@ -104,12 +104,13 @@ class PeriodicClockTest(absltest.TestCase):
         ('right_rotate_odd_runs', '(tffttfft)*', '(tf2t)*'),
         ('right_rotate_odd_with_prefix', 't(ftft)*', '(tf)*'),
         ('nested_group_repeat', '(t(ft)3f2)*', '(tftftftf2)*'),
-        ('all_false_prefix_collapses', 'f3f*', 'f*'),
-        ('delay_suffix_trims', 'f2t5t*', 'f2t*'),
+        ('all_false_prefix_collapses', 'f3(f)*', '(f)*'),
+        ('delay_suffix_trims', 'f2t5(t)*', 'f2(t)*'),
         ('bare_star_compat', 'f3(tf)*', 'f2(ft)*'),
         ('zero_exponent_prefix', 'f0(tf)0(tf)*', '(tf)*'),
         ('whitespace_tolerant', ' f2 ( t f )* ', 'f(ft)*'),
-        ('emit_complex', 'f5(f4t)3f*', 'f9tf4tf4tf*'),
+        ('emit_complex', 'f5(f4t)3(f)*', 'f9tf4tf4t(f)*'),
+        ('bare_single_bit_delay', 'f2t*', 'f2(t)*'),
     )
     for label, raw, expected in cases:
       with self.subTest(case=label):
@@ -127,9 +128,9 @@ class PeriodicClockTest(absltest.TestCase):
         '(f0)*',
         'f3((tf)*)*',
         '(tf)*t',
-        'f^2t*',
+        'f^2(t)*',
         '(tf)^*',
-        '[f]2t*',
+        '[f]2(t)*',
         '04(1)*',
         '01*',
         '0 1*',
@@ -141,9 +142,9 @@ class PeriodicClockTest(absltest.TestCase):
         '0..1*',
         '(.1)*',
         '(1.)*',
-        'f-1t*',
-        'f٣t*',
-        'f²t*',
+        'f-1(t)*',
+        'f٣(t)*',
+        'f²(t)*',
         '(' * 70 + 't' + ')' * 70 + '*',
     ):
       with self.subTest(bad=bad):
@@ -164,7 +165,7 @@ class PeriodicClockTest(absltest.TestCase):
     big = 10**9
     d = delay(big)
     self.assertEqual(d.pure_left_shift, big)
-    self.assertEqual(str(d), f'f{big}t*')
+    self.assertEqual(str(d), f'f{big}(t)*')
     self.assertFalse(d.value_at(0))
     self.assertFalse(d.value_at(big - 1))
     self.assertTrue(d.value_at(big))
@@ -194,7 +195,7 @@ class PeriodicClockTest(absltest.TestCase):
     big = 10**9
     once_seq = StaticSequence.once(big)
     pw = PeriodicWord.from_static_sequence(once_seq)
-    self.assertEqual(str(pw), f'f{big}tf*')
+    self.assertEqual(str(pw), f'f{big}t(f)*')
     self.assertEqual(pw.to_static_sequence(), once_seq)
 
     emit_seq = StaticSequence.from_parts(
@@ -248,17 +249,17 @@ class PeriodicClockTest(absltest.TestCase):
     self.assertEqual(
         (ftf >> P('(tf)*')).trace(30), _brute_flatten(ftf, P('(tf)*'), 30)
     )
-    self.assertEqual(P('f3tf*') >> delay(1), ALWAYS_FALSE)
-    self.assertEqual(P('f2t2f*') >> delay(1), P('f3tf*'))
-    self.assertEqual(P('(tf)*') >> P('ftf*'), P('f2tf*'))
+    self.assertEqual(P('f3t(f)*') >> delay(1), ALWAYS_FALSE)
+    self.assertEqual(P('f2t2(f)*') >> delay(1), P('f3t(f)*'))
+    self.assertEqual(P('(tf)*') >> P('ft(f)*'), P('f2t(f)*'))
 
     # Large 10^9 runs stay O(runs) without hitting max_runs or hanging.
     big = 10**9
     self.assertEqual(delay(big) >> P('(tf)*'), P(f'f{big}(tf)*'))
     self.assertEqual(P('(tf)*') >> delay(big), P(f'f{2 * big}(tf)*'))
-    self.assertEqual(P(f't{big}f*') >> P('tf*'), P('tf*'))
+    self.assertEqual(P(f't{big}(f)*') >> P('t(f)*'), P('t(f)*'))
     self.assertEqual(
-        P(f't{big}f*') >> delay(1), P(f'ft{big - 1}f*')
+        P(f't{big}(f)*') >> delay(1), P(f'ft{big - 1}(f)*')
     )
     self.assertEqual(
         P('(tf)*') >> every(big + 1, big),
@@ -280,8 +281,8 @@ class PeriodicClockTest(absltest.TestCase):
 
     # Disjoint or finite masks have no infinite common clock.
     self.assertIsNone(left_unify(P('(tf)*'), P('(ft)*')))
-    self.assertIsNone(left_unify(P('f3tf*'), ALWAYS_TRUE))
-    self.assertIsNone(left_unify(P('f3tf*'), P('f3tf*')))
+    self.assertIsNone(left_unify(P('f3t(f)*'), ALWAYS_TRUE))
+    self.assertIsNone(left_unify(P('f3t(f)*'), P('f3t(f)*')))
 
     # Large-run fast paths (O(runs), no 10^9 loop).
     big = 10**9
@@ -293,7 +294,7 @@ class PeriodicClockTest(absltest.TestCase):
         intersect(delay(5), every(big, 0)), P(f'f{big}(tf{big - 1})*')
     )
     self.assertEqual(
-        union(delay(5), every(big, 0)), P('tf4t*')
+        union(delay(5), every(big, 0)), P('tf4(t)*')
     )
     lu_big = left_unify(delay(5), every(big, 0))
     self.assertIsNotNone(lu_big)
@@ -325,8 +326,8 @@ class PeriodicClockTest(absltest.TestCase):
         right_unify(ALWAYS_FALSE, ALWAYS_FALSE),
         (ALWAYS_TRUE, ALWAYS_TRUE, ALWAYS_FALSE),
     )
-    self.assertIsNone(right_unify(P('ftf*'), P('ftf*')))
-    self.assertIsNone(right_unify(P('ftf*'), ALWAYS_TRUE))
+    self.assertIsNone(right_unify(P('ft(f)*'), P('ft(f)*')))
+    self.assertIsNone(right_unify(P('ft(f)*'), ALWAYS_TRUE))
 
     # Huge RLE gaps and `10^9`-run constant tails stay O(runs).
     big = 10**8
@@ -336,10 +337,10 @@ class PeriodicClockTest(absltest.TestCase):
     self.assertEqual(bu1 >> every(big, 0), bcom)
     self.assertEqual(bu2 >> every(big + 5, 0), bcom)
 
-    r_const = right_unify(P(f'ft{big}ft*'), delay(5))
+    r_const = right_unify(P(f'ft{big}f(t)*'), delay(5))
     self.assertIsNotNone(r_const)
     cu1, cu2, ccom = r_const
-    self.assertEqual(cu1 >> P(f'ft{big}ft*'), ccom)
+    self.assertEqual(cu1 >> P(f'ft{big}f(t)*'), ccom)
     self.assertEqual(cu2 >> delay(5), ccom)
 
   def test_causality_shift_delay_and_universal_buffer_cap(self):
@@ -350,15 +351,15 @@ class PeriodicClockTest(absltest.TestCase):
     self.assertEqual(max_clock_delay(P('(t2f)*'), P('(ft2)*')), 1)
 
     # Finite-tick words (`period_ones == 0`) terminate cleanly.
-    self.assertEqual(min_causal_shift(P('f2tf*'), P('f4tf*')), 0)
-    self.assertEqual(min_causal_shift(P('f4tf*'), P('f2tf*')), 2)
-    self.assertTrue(is_strict_moore(0, P('tf*'), 0, P('ftf*')))
-    self.assertFalse(is_strict_moore(0, P('ftf*'), 0, P('tf*')))
+    self.assertEqual(min_causal_shift(P('f2t(f)*'), P('f4t(f)*')), 0)
+    self.assertEqual(min_causal_shift(P('f4t(f)*'), P('f2t(f)*')), 2)
+    self.assertTrue(is_strict_moore(0, P('t(f)*'), 0, P('ft(f)*')))
+    self.assertFalse(is_strict_moore(0, P('ft(f)*'), 0, P('t(f)*')))
     self.assertEqual(
-        max_clock_delay(P('tf*'), P(f'f{10**9}tf*')), 1
+        max_clock_delay(P('t(f)*'), P(f'f{10**9}t(f)*')), 1
     )
     with self.assertRaisesRegex(ValueError, 'Incompatible finite tick counts'):
-      min_causal_shift(P('tf*'), P('t2f*'))
+      min_causal_shift(P('t(f)*'), P('t2(f)*'))
 
     # Non-causal edge and mismatched rates raise ValueError.
     with self.assertRaisesRegex(ValueError, 'Non-causal'):
@@ -367,21 +368,21 @@ class PeriodicClockTest(absltest.TestCase):
       min_causal_shift(P('(tf)*'), P('(tf2)*'))
 
     # Polymorphic 1-stage shift with 1/4-rate phase advance:
-    # `ft* >> ?b >> (tf3)* -> ?b >> (ftf2)*`.
+    # `f(t)* >> ?b >> (tf3)* -> ?b >> (ftf2)*`.
     w_prod = P('(tf3)*')
     w_cons = P('(ftf2)*')
     self.assertEqual(universal_buffer_cap(1, w_prod, 0, w_cons), 1)
     # Simultaneous arrival at dense `?b = base` requires Mealy 0-cycle bypass.
     self.assertFalse(is_strict_moore(1, w_prod, 0, w_cons))
 
-    # Strict Moore examples: `(tf)* -> (ft)*` and `?b -> f3t* >> ?b`.
+    # Strict Moore examples: `(tf)* -> (ft)*` and `?b -> f3(t)* >> ?b`.
     self.assertEqual(universal_buffer_cap(0, P('(tf)*'), 0, P('(ft)*')), 1)
     self.assertTrue(is_strict_moore(0, P('(tf)*'), 0, P('(ft)*')))
     self.assertEqual(universal_buffer_cap(0, ALWAYS_TRUE, 3, ALWAYS_TRUE), 3)
     self.assertTrue(is_strict_moore(0, ALWAYS_TRUE, 3, ALWAYS_TRUE))
 
     # Combined left + right chaining (`host_verify` pattern):
-    # `?b >> (tf3)* -> f6t* >> ?b >> (f3t)*` proves exact capacity 3.
+    # `?b >> (tf3)* -> f6(t)* >> ?b >> (f3t)*` proves exact capacity 3.
     self.assertEqual(
         universal_buffer_cap(0, P('(tf3)*'), 6, P('(f3t)*')), 3
     )
@@ -397,10 +398,10 @@ class PeriodicClockTest(absltest.TestCase):
         universal_buffer_cap(0, P('(tf)*'), big, P('(tf)*')), big // 2
     )
     self.assertEqual(
-        max_clock_delay(ALWAYS_TRUE, P(f'tf{big}t*')), big
+        max_clock_delay(ALWAYS_TRUE, P(f'tf{big}(t)*')), big
     )
     self.assertEqual(
-        min_causal_shift(P(f'ft{big}ft*'), delay(5)), 0
+        min_causal_shift(P(f'ft{big}f(t)*'), delay(5)), 0
     )
     # O(1) full-cycle skip inside `min_causal_shift` for huge periodic runs.
     huge_burst = P('(t100000 f100000)*')

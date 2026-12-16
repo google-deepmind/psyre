@@ -43,6 +43,7 @@ from psyre.common import (
     Bottom,
     Domain,
     Timing,
+    auto,
     buffer,
     counter,
     current,
@@ -422,17 +423,17 @@ class AsyncScottTest(absltest.TestCase):
         truncated=True,
     )
 
-    # Abstract periodic `buffer` and `current` lower and run cleanly.
-    def prog_abstract_buf_and_current() -> dict[str, Stream]:
+    # Periodic `auto` and `current` lower and run cleanly.
+    def prog_auto_and_current() -> dict[str, Stream]:
       c = Stream([_T, _F, _T, _F, _T, _F])
-      buf = buffer(when(P('(tf)*'), Stream([1, 2, 3, 4, 5, 6])), to=P('(ft)*'))
+      buf = auto(when(P('(tf)*'), Stream([1, 2, 3, 4, 5, 6])), to=P('(ft)*'))
       return {
           'buf': buf,
           'cur': current(c, when(c, Stream([1, 2, 3, 4, 5, 6])), 0),
       }
 
     self._assert_async(
-        prog_abstract_buf_and_current,
+        prog_auto_and_current,
         6,
         {'buf': [1, 3, 5], 'cur': [1, 1, 3, 3, 5, 5]},
     )

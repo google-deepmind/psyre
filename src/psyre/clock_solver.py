@@ -179,7 +179,7 @@ class DepSpine:
   def format_spine(self) -> str:
     """Formats this spine in Psyre `>>` clock syntax."""
     if self.is_never:
-      return 'f*'
+      return '(f)*'
     if not self.parts:
       return 'base'
     return ' >> '.join(str(p) for p in self.parts)
@@ -401,7 +401,7 @@ def shift_spine_steps(parts: Sequence[Any], delta: int) -> tuple[Any, ...]:
 def unshift_base_steps(
     b_parts: tuple[Any, ...], ref_k: int, rst_scope: tuple[int, ...]
 ) -> tuple[tuple[Any, ...], int]:
-  """Unshifts concrete `delay_offset`s under leading `f{ref_k}t*`."""
+  """Unshifts concrete `delay_offset`s under leading `f{ref_k}(t)*`."""
   if ref_k <= 0 or not b_parts:
     return b_parts, 0
   offs = [
@@ -450,7 +450,7 @@ def split_spine(
 
   Returns:
     Tuple `(left_shift, base_parts, right_word, reset_scope)` separating any
-    leading `fkt*` shift, shared dependent base spine, trailing periodic
+    leading `fk(t)*` shift, shared dependent base spine, trailing periodic
     sampling word, and reset scope.
   """
   if spine.is_never:
@@ -500,7 +500,7 @@ def _try_unshift_rule1(
 
 
 def _leading_left_shift(spine: DepSpine) -> tuple[int, DepSpine]:
-  """Peels a leading unreset `fkt*` shift when followed by more steps."""
+  """Peels a leading unreset `fk(t)*` shift when followed by more steps."""
   if spine.is_never or len(spine.parts) < 2:
     return 0, spine
   lead_k = leading_pure_shift(spine.parts)
@@ -950,7 +950,7 @@ def analyze_dep_edge(
       )
 
   # Pure base-clock left shift (`w1 == w2`, `k2 > k1`, or reset-scoped
-  # `base -> fkt*`) -> zero-control `shift_reg(stages=...)` unless
+  # `base -> fk(t)*`) -> zero-control `shift_reg(stages=...)` unless
   # `max_size` demands a smaller FIFO.
   sr_stages = 0
   if w1 == w2 and k2 > k1:
@@ -969,7 +969,7 @@ def analyze_dep_edge(
 
   # On concrete `base` (`b1 == ()`) with matching reset scopes, fold left
   # shifts directly into `w1`/`w2` before causality & sizing so shifted
-  # concrete named-static clocks (e.g. `(ft)*` vs `ft* >> (tf)*`) do not
+  # concrete named-static clocks (e.g. `(ft)*` vs `f(t)* >> (tf)*`) do not
   # incur a spurious sparse-regime penalty.
   if (
       not b1
@@ -1084,17 +1084,41 @@ def _single_var_split(
   return (spine.parts[:idx], spine.parts[idx], spine.parts[idx + 1 :])
 
 
-def _as_unreset_periodic(parts: tuple[Any, ...]) -> PeriodicWord | None:
-  """Returns the single unreset `PeriodicWord` of `parts`, or `None`."""
+def _as_periodic_with_reset(
+    parts: tuple[Any, ...],
+) -> tuple[PeriodicWord, tuple[int, ...]] | None:
+  """Returns `(word, reset_scope)` if `parts` is empty or one `PeriodicStep`."""
   if not parts:
-    return ALWAYS_TRUE
-  if (
-      len(parts) == 1
-      and isinstance(parts[0], PeriodicStep)
-      and not parts[0].reset_scope
-  ):
-    return parts[0].word
+    return ALWAYS_TRUE, ()
+  if len(parts) == 1 and isinstance(parts[0], PeriodicStep):
+    return parts[0].word, parts[0].reset_scope
   return None
+
+
+def _as_pure_delay(
+    parts: tuple[Any, ...],
+) -> tuple[int, tuple[int, ...]] | None:
+  """Returns `(k, reset_scope)` if `parts` is empty or `PeriodicStep(fk(t)*)`."""
+  info = _as_periodic_with_reset(parts)
+  if info is None:
+    return None
+  w, rst = info
+  k = w.pure_left_shift
+  return None if k is None else (k, rst if k > 0 else ())
+
+
+def _shared_periodic_reset(
+    w1: PeriodicWord,
+    rst1: tuple[int, ...],
+    w2: PeriodicWord,
+    rst2: tuple[int, ...],
+) -> tuple[int, ...] | None:
+  """Returns shared `reset_scope` for two periodic modifiers, or `None`."""
+  if w1.is_all_true:
+    return rst2
+  if w2.is_all_true:
+    return rst1
+  return rst1 if rst1 == rst2 else None
 
 
 def _is_dependent_suffix(parts: tuple[Any, ...]) -> bool:
@@ -1158,6 +1182,7 @@ class ClockContext:
       'exclusive_facts',
       'unifier_eqs',
       'unifiers',
+      'pure_delay_vars',
   )
 
   def __init__(self) -> None:
@@ -1168,6 +1193,7 @@ class ClockContext:
     self.exclusive_facts: list[tuple[DepSpine, DepSpine]] = []
     self.unifier_eqs: list[tuple[DepSpine, DepSpine]] = []
     self.unifiers: list[StreamUnifier] = []
+    self.pure_delay_vars: dict[int, set[tuple[int, ...]]] = {}
 
   def clone(self) -> ClockContext:
     """Returns a shallow structural copy for speculative `check_clock` tests."""
@@ -1179,6 +1205,7 @@ class ClockContext:
     dup.exclusive_facts = list(self.exclusive_facts)
     dup.unifier_eqs = list(self.unifier_eqs)
     dup.unifiers = list(self.unifiers)
+    dup.pure_delay_vars = {k: set(v) for k, v in self.pure_delay_vars.items()}
     return dup
 
   def fresh_var(
@@ -1366,7 +1393,42 @@ class ClockContext:
         result = ret_res
         break
       _finish_child(frames[-1], ret_res, fr.hit_cycle)
-    return result
+    return self._normalize_pure_delay(result)
+
+  def _normalize_pure_delay(self, spine: DepSpine) -> DepSpine:
+    """Canonicalizes `fa(t)* >> ?v >> fb(t)*` to `f(a+b)(t)* >> ?v` when safe."""
+    if not self.pure_delay_vars or spine.is_never or len(spine.parts) < 2:
+      return spine
+    parts = spine.parts
+    if isinstance(parts[0], VarRef):
+      lead_k, lead_rst, v_idx = 0, None, 0
+    elif (
+        isinstance(parts[0], PeriodicStep)
+        and (lk := parts[0].word.pure_left_shift) is not None
+        and isinstance(parts[1], VarRef)
+    ):
+      lead_k, lead_rst, v_idx = lk, parts[0].reset_scope, 1
+    else:
+      return spine
+    if v_idx + 1 >= len(parts):
+      return spine
+    v = parts[v_idx]
+    nxt = parts[v_idx + 1]
+    if not isinstance(nxt, PeriodicStep):
+      return spine
+    rk = nxt.word.pure_left_shift
+    if rk is None or rk == 0:
+      return spine
+    rst = nxt.reset_scope
+    if rst not in self.pure_delay_vars.get(v.uid, ()):
+      return spine
+    if lead_k > 0 and lead_rst != rst:
+      return spine
+    return make_spine((
+        PeriodicStep(delay(lead_k + rk), reset_scope=rst),
+        v.with_delay_offset(v.delay_offset + rk),
+        *parts[v_idx + 2 :],
+    ))
 
   def _elem_scope_depth(self, elem: Any) -> int:
     """Returns lexical scope depth of a spine element (`0` for top-level)."""
@@ -1456,6 +1518,36 @@ class ClockContext:
       )
     v_scope = self.var_scopes.get(var.uid, var.scope_depth)
     self._check_elements_in_scope(res_target.parts, v_scope, var, node=node)
+    req_scopes = self.pure_delay_vars.get(var.uid)
+    if req_scopes is not None and not res_target.is_never and res_target.parts:
+      t_vars = res_target.var_refs()
+      if not t_vars:
+        info = _as_pure_delay(res_target.parts)
+        if info is None or (info[0] > 0 and req_scopes != {info[1]}):
+          raise ClockSolverError(
+              f'incompatible input clocks {var} vs {res_target}.', node=node
+          )
+      elif len(t_vars) == 1:
+        split = _single_var_split(res_target)
+        assert split is not None
+        pre_t, tv, post_t = split
+        pre_d = _as_pure_delay(pre_t)
+        post_d = _as_pure_delay(post_t)
+        if tv.is_user or pre_d is None or post_d is None:
+          raise ClockSolverError(
+              f'incompatible input clocks {var} vs {res_target}.', node=node
+          )
+        for dk, drst in (pre_d, post_d):
+          if dk > 0 and req_scopes != {drst}:
+            raise ClockSolverError(
+                f'incompatible input clocks {var} vs {res_target}.', node=node
+            )
+        self.pure_delay_vars.setdefault(tv.uid, set()).update(req_scopes)
+        res_target = self._normalize_pure_delay(res_target)
+      else:
+        raise ClockSolverError(
+            f'incompatible input clocks {var} vs {res_target}.', node=node
+        )
     for elem in res_target.parts:
       if isinstance(elem, VarRef):
         self.register_var(elem)
@@ -1516,12 +1608,14 @@ class ClockContext:
     if conc_side.is_never:
       self.bind_var(var, NEVER_SPINE, node=node)
       return True
-    pre_w = _as_unreset_periodic(pre)
-    post_w = _as_unreset_periodic(post)
-    if pre_w is None or post_w is None:
+    pre_info = _as_periodic_with_reset(pre)
+    post_info = _as_periodic_with_reset(post)
+    if pre_info is None or post_info is None:
       raise ClockSolverError(
           f'incompatible input clocks {orig_lhs} vs {orig_rhs}.', node=node
       )
+    pre_w, pre_rst = pre_info
+    post_w, post_rst = post_info
 
     # Peel left periodic modifier `pre_w` from `conc_side`.
     rem_parts = conc_side.parts
@@ -1531,7 +1625,7 @@ class ClockContext:
             f'incompatible input clocks {orig_lhs} vs {orig_rhs}.', node=node
         )
       c0 = rem_parts[0]
-      if isinstance(c0, PeriodicStep) and not c0.reset_scope:
+      if isinstance(c0, PeriodicStep) and c0.reset_scope == pre_rst:
         q = periodic_subclock_quotient(pre_w, c0.word)
         if q is None:
           raise ClockSolverError(
@@ -1539,7 +1633,8 @@ class ClockContext:
           )
         tail_rem = rem_parts[1:]
         rem_parts = (
-            (() if q.is_all_true else (PeriodicStep(q),)) + tail_rem
+            (() if q.is_all_true else (PeriodicStep(q, reset_scope=pre_rst),))
+            + tail_rem
         )
       else:
         raise ClockSolverError(
@@ -1552,7 +1647,7 @@ class ClockContext:
           post_w.period_ones == 0
           or not rem_parts
           or not isinstance(rem_parts[-1], PeriodicStep)
-          or rem_parts[-1].reset_scope
+          or rem_parts[-1].reset_scope != post_rst
       ):
         raise ClockSolverError(
             f'incompatible input clocks {orig_lhs} vs {orig_rhs}.', node=node
@@ -1569,7 +1664,11 @@ class ClockContext:
         )
       rem_parts = (
           rem_parts[:-1]
-          + (() if u1_p.is_all_true else (PeriodicStep(u1_p),))
+          + (
+              ()
+              if u1_p.is_all_true
+              else (PeriodicStep(u1_p, reset_scope=post_rst),)
+          )
       )
 
     if var.delay_offset > 0:
@@ -1664,6 +1763,42 @@ class ClockContext:
     )
     return True
 
+  def _cancel_pure_delay_pair(
+      self,
+      pre_a: tuple[Any, ...],
+      v_a: VarRef,
+      post_a: tuple[Any, ...],
+      post_b: tuple[Any, ...],
+  ) -> tuple[tuple[Any, ...], VarRef, tuple[Any, ...]] | None:
+    """Cancels shared stages across `fa(t)* >> ?v_a` and `... >> fb(t)*`."""
+    if post_a:
+      return None
+    p_pre = _as_pure_delay(pre_a)
+    p_post = _as_pure_delay(post_b)
+    if p_pre is None or p_post is None:
+      return None
+    a, rst_a = p_pre
+    b, rst_b = p_post
+    cancel = min(a, b)
+    if (
+        cancel == 0
+        or rst_a != rst_b
+        or rst_a not in self.pure_delay_vars.get(v_a.uid, ())
+        or v_a.delay_offset < cancel
+    ):
+      return None
+    new_pre = (
+        ()
+        if a == cancel
+        else (PeriodicStep(delay(a - cancel), reset_scope=rst_a),)
+    )
+    new_post = (
+        ()
+        if b == cancel
+        else (PeriodicStep(delay(b - cancel), reset_scope=rst_a),)
+    )
+    return new_pre, v_a.with_delay_offset(v_a.delay_offset - cancel), new_post
+
   def _try_p2_unify(
       self,
       lhs: DepSpine,
@@ -1710,19 +1845,57 @@ class ClockContext:
           and not r_sp[2]
           and l_sp[1].delay_offset == r_sp[1].delay_offset
       ):
-        w1 = _as_unreset_periodic(l_sp[0])
-        w2 = _as_unreset_periodic(r_sp[0])
-        if w1 is not None and w2 is not None:
-          lu_same = left_unify(w1, w2)
-          if lu_same is not None and lu_same[0] == lu_same[1]:
-            v = l_vars[0]
-            v_scope = self.var_scopes.get(v.uid, v.scope_depth)
-            fresh_b = self.fresh_var(
-                'b', scope_depth=v_scope, is_user=v.is_user
-            )
-            self.bind_var(
-                v, make_spine((PeriodicStep(lu_same[0]), fresh_b)), node=node
-            )
+        info1 = _as_periodic_with_reset(l_sp[0])
+        info2 = _as_periodic_with_reset(r_sp[0])
+        if info1 is not None and info2 is not None:
+          w1, rst1 = info1
+          w2, rst2 = info2
+          same_rst = _shared_periodic_reset(w1, rst1, w2, rst2)
+          if same_rst is not None:
+            lu_same = left_unify(w1, w2)
+            if lu_same is not None and lu_same[0] == lu_same[1]:
+              v = l_vars[0]
+              v_scope = self.var_scopes.get(v.uid, v.scope_depth)
+              fresh_b = self.fresh_var(
+                  'b', scope_depth=v_scope, is_user=v.is_user
+              )
+              self.bind_var(
+                  v,
+                  make_spine(
+                      (PeriodicStep(lu_same[0], reset_scope=same_rst), fresh_b)
+                  ),
+                  node=node,
+              )
+              return True
+      # Pure-delay commutation: `fa(t)* >> ?v >> fb(t)* == fc(t)* >> ?v >>
+      # fd(t)*` with `a + b == c + d` (`a != c`, matching reset scope and shift
+      # offsets) holds iff `?v` is a pure base-clock delay `fm(t)*` (or `(f)*`).
+      if l_sp is not None and r_sp is not None and not l_sp[1].is_user:
+        pre_l_d = _as_pure_delay(l_sp[0])
+        post_l_d = _as_pure_delay(l_sp[2])
+        pre_r_d = _as_pure_delay(r_sp[0])
+        post_r_d = _as_pure_delay(r_sp[2])
+        if (
+            pre_l_d is not None
+            and post_l_d is not None
+            and pre_r_d is not None
+            and post_r_d is not None
+        ):
+          a, _ = pre_l_d
+          b, _ = post_l_d
+          c, _ = pre_r_d
+          d, _ = post_r_d
+          rsts = {
+              r for k, r in (pre_l_d, post_l_d, pre_r_d, post_r_d) if k > 0
+          }
+          if (
+              a + b == c + d
+              and a != c
+              and len(rsts) == 1
+              and l_sp[1].delay_offset - a == r_sp[1].delay_offset - c
+          ):
+            (shared_rst,) = tuple(rsts)
+            self.pure_delay_vars.setdefault(l_sp[1].uid, set()).add(shared_rst)
             return True
       raise ClockSolverError(
           f'cyclic clock dependency did not converge '
@@ -1743,9 +1916,25 @@ class ClockContext:
     assert l_split is not None and r_split is not None
     pre_l, v1, post_l = l_split
     pre_r, v2, post_r = r_split
-    w_pre_l = _as_unreset_periodic(pre_l)
-    w_pre_r = _as_unreset_periodic(pre_r)
-    if w_pre_l is None or w_pre_r is None:
+    if self.pure_delay_vars:
+      if (
+          res := self._cancel_pure_delay_pair(pre_l, v1, post_l, post_r)
+      ) is not None:
+        pre_l, v1, post_r = res
+      elif (
+          res := self._cancel_pure_delay_pair(pre_r, v2, post_r, post_l)
+      ) is not None:
+        pre_r, v2, post_l = res
+    pre_l_info = _as_periodic_with_reset(pre_l)
+    pre_r_info = _as_periodic_with_reset(pre_r)
+    if pre_l_info is None or pre_r_info is None:
+      raise ClockSolverError(
+          f'incompatible input clocks {orig_lhs} vs {orig_rhs}.', node=node
+      )
+    w_pre_l, rst_pre_l = pre_l_info
+    w_pre_r, rst_pre_r = pre_r_info
+    pre_rst = _shared_periodic_reset(w_pre_l, rst_pre_l, w_pre_r, rst_pre_r)
+    if pre_rst is None:
       raise ClockSolverError(
           f'incompatible input clocks {orig_lhs} vs {orig_rhs}.', node=node
       )
@@ -1771,10 +1960,20 @@ class ClockContext:
     d1, d2 = v1.delay_offset, v2.delay_offset
     max_d = max(d1, d2)
 
-    # Subcase 1: both right suffixes are unreset periodic words -> RightUnify.
-    w_post_l = _as_unreset_periodic(post_l)
-    w_post_r = _as_unreset_periodic(post_r)
-    if w_post_l is not None and w_post_r is not None:
+    # Subcase 1: both right suffixes are periodic words with matching reset ->
+    # RightUnify.
+    post_l_info = _as_periodic_with_reset(post_l)
+    post_r_info = _as_periodic_with_reset(post_r)
+    if post_l_info is not None and post_r_info is not None:
+      w_post_l, rst_post_l = post_l_info
+      w_post_r, rst_post_r = post_r_info
+      post_rst = _shared_periodic_reset(
+          w_post_l, rst_post_l, w_post_r, rst_post_r
+      )
+      if post_rst is None:
+        raise ClockSolverError(
+            f'incompatible input clocks {orig_lhs} vs {orig_rhs}.', node=node
+        )
       if w_post_l.is_all_true and w_post_r.is_all_true:
         u1_p, u2_p = ALWAYS_TRUE, ALWAYS_TRUE
       else:
@@ -1791,18 +1990,18 @@ class ClockContext:
       self.bind_var(
           v1,
           make_spine((
-              PeriodicStep(x1_p),
+              PeriodicStep(x1_p, reset_scope=pre_rst),
               fresh_b.with_delay_offset(max_d - d1),
-              PeriodicStep(u1_p),
+              PeriodicStep(u1_p, reset_scope=post_rst),
           )),
           node=node,
       )
       self.bind_var(
           v2,
           make_spine((
-              PeriodicStep(x2_p),
+              PeriodicStep(x2_p, reset_scope=pre_rst),
               fresh_b.with_delay_offset(max_d - d2),
-              PeriodicStep(u2_p),
+              PeriodicStep(u2_p, reset_scope=post_rst),
           )),
           node=node,
       )
@@ -1837,15 +2036,16 @@ class ClockContext:
         )
         self.bind_var(
             src_v,
-            make_spine(
-                (PeriodicStep(src_x), fresh_b.with_delay_offset(max_d - src_d))
-            ),
+            make_spine((
+                PeriodicStep(src_x, reset_scope=pre_rst),
+                fresh_b.with_delay_offset(max_d - src_d),
+            )),
             node=node,
         )
         self.bind_var(
             dst_v,
             make_spine((
-                PeriodicStep(dst_x),
+                PeriodicStep(dst_x, reset_scope=pre_rst),
                 fresh_b.with_delay_offset(max_d - dst_d),
                 *adj_post,
             )),
@@ -1853,26 +2053,29 @@ class ClockContext:
         )
         return True
 
-    # Subcase 3: dependent vs infinitely-active periodic -> priority-draining
-    # stream unifier (`RIGHT_DRAIN` or symmetric `LEFT_DRAIN`), requiring
-    # identical left modifiers and offsets so `usup` and `vsup` share one base.
+    # Subcase 3: dependent vs infinitely-active unreset periodic ->
+    # priority-draining stream unifier (`RIGHT_DRAIN` or symmetric
+    # `LEFT_DRAIN`), requiring identical unreset left modifiers and offsets so
+    # `usup` and `vsup` share one base.
     l_dep = _is_dependent_suffix(post_l)
     r_dep = _is_dependent_suffix(post_r)
-    same_left = w_pre_l == w_pre_r and d1 == d2
+    same_left = not pre_rst and w_pre_l == w_pre_r and d1 == d2
     is_right_drain = (
         same_left
         and l_dep
-        and w_post_r is not None
-        and w_post_r.period_ones > 0
-        and not w_post_r.is_all_true
+        and post_r_info is not None
+        and not post_r_info[1]
+        and post_r_info[0].period_ones > 0
+        and not post_r_info[0].is_all_true
     )
     is_left_drain = (
         same_left
         and not is_right_drain
         and r_dep
-        and w_post_l is not None
-        and w_post_l.period_ones > 0
-        and not w_post_l.is_all_true
+        and post_l_info is not None
+        and not post_l_info[1]
+        and post_l_info[0].period_ones > 0
+        and not post_l_info[0].is_all_true
     )
     if is_right_drain or is_left_drain:
       if self._synthesize_drain_unifier(
@@ -1883,8 +2086,8 @@ class ClockContext:
           x2_p=x2_p,
           post_l=post_l,
           post_r=post_r,
-          w_post_l=w_post_l,
-          w_post_r=w_post_r,
+          w_post_l=post_l_info[0] if post_l_info is not None else None,
+          w_post_r=post_r_info[0] if post_r_info is not None else None,
           shared_scope=shared_scope,
           shared_user=shared_user,
           node=node,
@@ -2273,8 +2476,8 @@ class ClockContext:
         return True
 
     # Rules 3 & 4: complementary symbol/tag split or periodic disjointness on
-    # longest common prefix `P` (checked before Rule 1 so `ft* >> X` vs
-    # `tf*` proves disjoint immediately).
+    # longest common prefix `P` (checked before Rule 1 so `f(t)* >> X` vs
+    # `t(f)*` proves disjoint immediately).
     lcp = lcp_len(a.parts, b.parts)
     if lcp < len(a.parts) and lcp < len(b.parts):
       if _steps_are_disjoint(a.parts[lcp], b.parts[lcp]):

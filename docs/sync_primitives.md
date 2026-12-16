@@ -2,12 +2,12 @@
 
 Synchronous (`Timing.SYNC`) Stage-2 primitive kernels implementing the 5
 `Absent`-propagating rate-changing operators (`when`, `whennot`, `merge`,
-`buffer`, `shift_reg`) and re-exporting all 19 timing-independent kernels from
+`buffer`, `shift_reg`) and re-exporting all 20 timing-independent kernels from
 [`psyre.common_primitives`](common_primitives.md).
 
 ## Overview & Role
 
-`psyre.sync_primitives` exposes all 22 core reactive primitives under
+`psyre.sync_primitives` exposes all 23 core reactive primitives under
 `Timing.SYNC` and registers itself into `psyre.common.primitives_registry` at
 import time via `register_primitives(Timing.SYNC, sys.modules[__name__])`. User
 code normally invokes primitives through top-level `psyre` (which dispatches
@@ -50,9 +50,9 @@ branches.
   [`common_primitives.buffer_step(..., emit_absent=True)`](common_primitives.md#strict-lossless-ringbuffer)
   backed by [`RingBuffer(size)`](common_primitives.md#strict-lossless-ringbuffer)
   with `'legacy'`, `'moore'`, and `'mealy'` ordering modes (raises `BufferError`
-  on overflow or underflow). Abstract 1-arg clock-adapting `buffer(i_stream, *,
-  to=..., delay=...)` calls are sized during
-  [`check_clocks`](periodic_clock.md) and lowered via `lower_buffers()`.
+  on overflow or underflow). Explicit clock-adapting `auto(x, *, to=...,
+  delay=...)` sites are sized during [`check_clocks`](periodic_clock.md) and
+  lowered via `lower_buffers()`.
 - **`shift_reg(i_stream, stages=1, *, name='')`**: Cycle-breaking
   (`stages >= 1`) `stages`-slot shift register initialized to `Absent`, shifting
   raw `(value | Absent)` slots each active tick and flushing back to `Absent` on
@@ -60,7 +60,7 @@ branches.
 
 ## Public API Reference
 
-All 24 symbols in `psyre.sync_primitives.__all__`:
+All 25 symbols in `psyre.sync_primitives.__all__`:
 
 - **Synchronous-specific implementations**:
   - `when(o_stream, c_stream, i_stream, *, selector=None)`
@@ -69,7 +69,7 @@ All 24 symbols in `psyre.sync_primitives.__all__`:
   - `buffer(o_stream, i_stream, i_p_stream, o_p_stream, *, size=1, ordering='legacy')`
   - `shift_reg(o_stream, i_stream, *, stages=1)`
 - **Re-exported from [`psyre.common_primitives`](common_primitives.md)**:
-  - `ifthenelse`, `is_`, `is_not`, `pack_stream`, `to_bool`, `to_float`,
+  - `auto`, `ifthenelse`, `is_`, `is_not`, `pack_stream`, `to_bool`, `to_float`,
     `to_int`, `unpack_stream`, `switch`, `fby`, `fby_step`, `fby_step_1`, `pre`,
     `morph`, `current`, `counter`, `prefix_sum`, `scan`, `post`.
 

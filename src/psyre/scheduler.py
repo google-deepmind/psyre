@@ -545,7 +545,7 @@ class Scheduler:
         extra_roots=stream_names,
         **kwargs,
     )
-    if clock_calculus and any(n.is_abstract_buffer() for n in graph.nodes):
+    if clock_calculus and any(n.is_auto() for n in graph.nodes):
       clocks = check_clocks(graph)
       if causality_analysis:
         check_causality(graph, clocks=clocks)
@@ -728,7 +728,7 @@ class Scheduler:
       if requires_clock_analysis(self._graph):
         raise ClockError(
             'ASYNC execution with subclocked resets, static streams, '
-            'current() inputs, buffer() predicates, abstract buffers, '
+            'current() inputs, buffer() predicates, auto() adapters, '
             'shift_reg(), or clock constraints requires '
             'clock analysis (pass clock_calculus=True to Scheduler.run() or '
             'clocks=... to Scheduler.run_graph()).'
