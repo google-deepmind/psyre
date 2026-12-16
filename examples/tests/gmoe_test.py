@@ -25,8 +25,10 @@ from absl.testing import absltest
 from psyre.analysis import check_causality
 from psyre.builder import build_graph
 from psyre.clock import check_clocks
+from psyre.clock_lowering import lower_buffers
 from psyre.common import (
     Absent,
+    Domain,
     Timing,
     counter,
     logger,
@@ -550,6 +552,32 @@ class GmoeTest(absltest.TestCase):
     self.assertFalse(Scheduler.deadlocked)
     assert Scheduler.graph is not None
     _assert_no_post_nodes(self, Scheduler.graph)
+    train_clks = check_clocks(Scheduler.graph)
+    train_plans = {
+        n.name: (
+            train_clks.buffer_plan(n).kind,
+            train_clks.buffer_plan(n).stages,
+            train_clks.buffer_plan(n).is_cycle_breaking,
+        )
+        for n in Scheduler.graph.nodes
+        if n.is_auto()
+    }
+    self.assertEqual(train_plans, {'prev_params': ('shift_reg', dim, True)})
+    low_train = lower_buffers(Scheduler.graph, train_clks)
+    self.assertEmpty([n for n in low_train.nodes if n.is_auto()])
+    self.assertEqual(
+        [
+            (n.name, n.kwargs.get('stages'))
+            for n in low_train.nodes
+            if n.op == 'shift_reg'
+        ],
+        [('prev_params', dim)],
+    )
+    low_train_out = Scheduler.run_graph(
+        low_train, horizon=horizon, clocks=check_clocks(low_train)
+    )
+    self.assertEqual(low_train_out.loss, out.loss)
+    self.assertEqual(low_train_out.params, out.params)
 
     # Losses emit at pass-end of every pass from pass 1 onward.
     train_losses = [float(v) for v in present_values(out.loss)]
@@ -592,22 +620,35 @@ class GmoeTest(absltest.TestCase):
         trained,
     )
 
-    # Verify ASYNC matches SYNC under Absent elision.
-    k_out = Scheduler.run(
-        gmoe_mod.train_chained_gmoe,
-        dataset,
-        initial,
-        lr=0.02,
-        horizon=horizon,
-        timing=Timing.ASYNC,
-    )
-    self.assertFalse(Scheduler.deadlocked)
-    test_utils.assert_absent_bottom_elision(self, out.loss, k_out.loss)
-    for k in range(3):
-      test_utils.assert_absent_bottom_elision(
-          self, out.expert_outputs[k], k_out.expert_outputs[k]
-      )
-    test_utils.assert_absent_bottom_elision(self, out.params, k_out.params)
+    # Verify ASYNC and SCOTT modes match SYNC under Absent elision.
+    for timing, domain in (
+        (Timing.ASYNC, Domain.KAHN),
+        (Timing.SYNC, Domain.SCOTT),
+        (Timing.ASYNC, Domain.SCOTT),
+    ):
+      with self.subTest(case='train_parity', timing=timing, domain=domain):
+        m_out = Scheduler.run(
+            gmoe_mod.train_chained_gmoe,
+            dataset,
+            initial,
+            lr=0.02,
+            horizon=horizon,
+            timing=timing,
+            domain=domain,
+        )
+        self.assertFalse(Scheduler.deadlocked)
+        if timing is Timing.SYNC:
+          self.assertEqual(m_out.loss, out.loss)
+          self.assertEqual(m_out.params, out.params)
+        else:
+          test_utils.assert_absent_bottom_elision(self, out.loss, m_out.loss)
+          for k in range(3):
+            test_utils.assert_absent_bottom_elision(
+                self, out.expert_outputs[k], m_out.expert_outputs[k]
+            )
+          test_utils.assert_absent_bottom_elision(
+              self, out.params, m_out.params
+          )
 
     # Evaluate trained model with `eval_chained_gmoe` (requires `(N + 1) * D`).
     eval_horizon = (len(dataset) + 1) * dim
@@ -617,6 +658,22 @@ class GmoeTest(absltest.TestCase):
         trained,
         horizon=eval_horizon,
     )
+    assert Scheduler.graph is not None
+    self.assertEmpty(
+        [
+            n
+            for n in Scheduler.graph.nodes
+            if n.is_auto() or n.op in ('shift_reg', 'buffer')
+        ]
+    )
+    self.assertLen(
+        [
+            n
+            for n in Scheduler.graph.nodes
+            if n.op == 'fby' and n.kwargs.get('n') == dim
+        ],
+        1,
+    )
     eval_losses = [float(v) for v in present_values(eval_trace)]
     self.assertLen(eval_losses, len(dataset))
     ref_trained_losses = [
@@ -625,6 +682,17 @@ class GmoeTest(absltest.TestCase):
     ]
     for actual, expected in zip(eval_losses, ref_trained_losses, strict=True):
       self.assertAlmostEqual(actual, expected, places=9)
+    for domain in (Domain.KAHN, Domain.SCOTT):
+      with self.subTest(case='eval_async', domain=domain):
+        eval_async = Scheduler.run(
+            gmoe_mod.eval_chained_gmoe,
+            dataset,
+            trained,
+            horizon=eval_horizon,
+            timing=Timing.ASYNC,
+            domain=domain,
+        )
+        test_utils.assert_absent_bottom_elision(self, eval_trace, eval_async)
 
     ref_init_losses = [
         _ref_chained_gmoe_loss(x_seq, y_target, initial)[1]
@@ -1022,17 +1090,64 @@ class GmoeTest(absltest.TestCase):
         gate=gmoe_mod.GateParams(w=(0.4, -0.2, 0.1), b=(0.1, 0.0, -0.1)),
         experts=(uniform_expert, uniform_expert, uniform_expert),
     )
+    ds_1d = [([1.0], 0.5), ([2.0], 1.0)]
+    norm_1d = gmoe_mod.normalize_chained_params(uniform_params, dimension=1)
+    ref_1d = [_ref_chained_gmoe_loss(xs, yt, norm_1d)[1] for xs, yt in ds_1d]
     for sem in (Timing.SYNC, Timing.ASYNC):
       eval_1d = Scheduler.run(
           lambda: gmoe_mod.eval_chained_gmoe(
-              [([1.0], 0.5), ([2.0], 1.0)],
+              ds_1d,
               uniform_params,
               dimension=1,
           ),
           horizon=3,
           timing=sem,
       )
-      self.assertLen(present_values(eval_1d), 2)
+      got_1d = [float(v) for v in present_values(eval_1d)]
+      self.assertLen(got_1d, 2)
+      for act, exp in zip(got_1d, ref_1d, strict=True):
+        self.assertAlmostEqual(act, exp, places=9)
+
+    g_tr1 = build_graph(
+        lambda: gmoe_mod.train_chained_gmoe(
+            ds_1d, uniform_params, lr=0.02, dimension=1
+        )
+    )
+    c_tr1 = check_clocks(g_tr1)
+    self.assertEqual(
+        {
+            n.name: (
+                c_tr1.buffer_plan(n).kind,
+                c_tr1.buffer_plan(n).stages,
+                c_tr1.buffer_plan(n).is_cycle_breaking,
+            )
+            for n in g_tr1.nodes
+            if n.is_auto()
+        },
+        {'prev_params': ('shift_reg', 1, True)},
+    )
+    low_tr1 = lower_buffers(g_tr1, c_tr1)
+    self.assertEqual(
+        [
+            (n.name, n.kwargs.get('stages'))
+            for n in low_tr1.nodes
+            if n.op == 'shift_reg'
+        ],
+        [('prev_params', 1)],
+    )
+    tr1_sync = Scheduler.run_graph(g_tr1, horizon=6, clocks=c_tr1)
+    tr1_low = Scheduler.run_graph(
+        low_tr1, horizon=6, clocks=check_clocks(low_tr1)
+    )
+    self.assertEqual(tr1_low.loss, tr1_sync.loss)
+    tr1_async = Scheduler.run(
+        lambda: gmoe_mod.train_chained_gmoe(
+            ds_1d, uniform_params, lr=0.02, dimension=1
+        ),
+        horizon=6,
+        timing=Timing.ASYNC,
+    )
+    test_utils.assert_absent_bottom_elision(self, tr1_sync.loss, tr1_async.loss)
 
     dim = gmoe_mod.DIMENSION
     samples = _build_hierarchical_dataset()

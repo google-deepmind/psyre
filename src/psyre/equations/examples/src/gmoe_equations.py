@@ -36,13 +36,15 @@ from psyre.automaton import (
     until,
 )
 from psyre.common import (
+    auto,
     fby,
     ifthenelse,
-    morph,
+    merge,
     psyre_node,
     when,
 )
 from psyre.equations import psyre_equations
+from psyre.periodic_clock import delay, every
 from psyre.static_stream import repeat
 from psyre.stream import Stream
 
@@ -99,7 +101,6 @@ try:
       pass_end_word,
       pass_final,
       pass_gating_network,
-      pass_reset_word,
       per_layer,
       periodic_chained_param_stream,
       periodic_param_stream,
@@ -185,7 +186,6 @@ __all__ = (
     'pass_end_word',
     'pass_final',
     'pass_gating_network',
-    'pass_reset_word',
     'per_layer',
     'periodic_chained_param_stream',
     'periodic_param_stream',
@@ -346,31 +346,27 @@ def train_chained_gmoe(
     class _:
       """Chained GMoE-RNN multi-pass training loop equations."""
 
-      prev = morph(
+      pass_delay = delay(dimension)
+      prev = merge(
+          pass_delay,
+          # pylint: disable-next=undefined-variable,used-before-assignment
+          auto(next_params, name='prev_params'),  # pyrefly: ignore[unknown-name]
           init_stream,
-          fby(
-              zero_chained_params(),
-              # pylint: disable-next=undefined-variable,used-before-assignment
-              next_params,  # pyrefly: ignore[unknown-name]
-              n=dimension,
-          ),
-          n=dimension,
       )
-      pass_reset = Stream.periodic([], pass_reset_word(dimension))
-      pass_end = Stream.periodic([], pass_end_word(dimension))
-      valid_fwd = Stream.periodic(repeat(False, dimension), [True])
       grad_out = grad_chained_gmoe(
           Stream.periodic([], x_word),
           Stream.periodic([], y_word),
           prev,
           dimension=dimension,
-          pass_reset=pass_reset,
-          pass_end=pass_end,
       )
       next_params = apply_chained_gmoe_grads(prev, grad_out.grads, lr)
       __output__ = GmoeTrainingOutput(
           params=next_params,
-          loss=when(valid_fwd & pass_end, grad_out.loss, name='train_loss'),
+          loss=when(
+              pass_delay & every(dimension, phase=dimension - 1),
+              grad_out.loss,
+              name='train_loss',
+          ),
           gates=grad_out.gates,
           conds=grad_out.conds,
           expert_outputs=grad_out.expert_outputs,
@@ -420,13 +416,9 @@ def _training_streams(
         )
         with state(init_state.name):
           until(pass_final(dimension), TrainingState.GRAD_DESCENT.name)
-          if init_state == TrainingState.INIT_RANDOM:
-            train.params = random_chained_param_stream()
-          else:
-            assert params is not None
-            train.params = periodic_chained_param_stream(
-                params, dimension=dimension
-            )
+          train.params = _gmoe._init_train_params(  # pylint: disable=protected-access
+              init_state, params, dimension
+          )
           train.loss = 0.0
           train.emit_loss = False
         with state(TrainingState.GRAD_DESCENT.name):
@@ -438,17 +430,13 @@ def _training_streams(
               Stream.periodic([], y_word),
               prev,
               dimension=dimension,
-              pass_reset=Stream.periodic([], pass_reset_word(dimension)),
-              pass_end=Stream.periodic([], pass_end_word(dimension)),
           )
           train.loss = grad_out.loss
           updated = apply_chained_gmoe_grads(
               prev, grad_out.grads, hyperparams.lr
           )
-          train.emit_loss = Stream.periodic(
-              repeat(False, dimension)
-              + repeat(pass_end_word(dimension), hyperparams.max_steps),
-              [False],
+          train.emit_loss = _gmoe._emit_schedule(  # pylint: disable=protected-access
+              dimension, hyperparams.max_steps
           )
           train.params = ifthenelse(active_step, updated, prev)
       __output__ = (train.params, train.loss, train.emit_loss)

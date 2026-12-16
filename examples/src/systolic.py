@@ -11,81 +11,35 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Decoupled HW/SW 4x4 systolic array in Psyre with WS and OS execution modes.
+"""Decoupled HW/SW systolic array in Psyre with WS and OS execution modes.
 
-Models a 4x4 systolic array (Kung & Leiserson, 1979; Kung, 1982) as two
-decoupled layers written entirely in Psyre and synchronized solely through
-static synchronous clocks:
+Models an `ARRAY_SIZE`x`ARRAY_SIZE` systolic array (Kung & Leiserson, 1979;
+Kung, 1982) as decoupled hardware, software, and host layers synchronized
+solely through static synchronous clocks:
 
-- **Hardware (`systolic_pe`, `systolic_array`)**: operates strictly on scalar
-  wires on the fast hardware base clock (`base`). Each PE holds 4 `fby`
-  registers
-  (`row_reg`, `col_reg`, merged stationary weight/accumulator `acc_reg`, and
-  countdown `phase_reg` where `0` = idle, `1` = WS active, and `3 -> 2 -> 1` =
-  remaining OS accumulation steps). The array accepts pre-skewed West/North
-  data and a scalar corner `valid_inputs` wavefront (propagated South along
-  column 0 via `wave_north` and East across every row via `wave_west`) and
-  emits skewed South `col_outputs` plus `col_valid` / `output_valid`.
-- **Software (`delay_padded`, `skew`, `deskew`, `software_controller`,
-  `software_feed`, `software_drain`)**: controls the systolic array on slow
-  subclocks (`software_controller`), serializes and diagonally skews rows and
-  OS-only columns via `fby(..., n=k)` (`software_feed`), deskews South outputs
-  onto `clock(output_valid)` and collects 4 consecutive rows into a 4x4 matrix
-  (`actual_matrix`) with `matrix_ready` (`software_drain`), automatically
-  reuses loaded WS weights when consecutive WS jobs share `rhs`, and
-  drains/reloads otherwise (including whenever returning from OS mode, which
-  shares `acc_reg`).
-- **Host boilerplate (`host_job_source`, `host_verify`)** and top-level
-  **`systolic_system`**: keeps workload construction and golden-reference
-  checking outside the systolic array's own software control:
-  - `clock(fetch_job)`: `host_job_source` emits the next `MatmulJob | None` (at
-    startup and on the final feed cycle of each active job, enabling
-    zero-bubble pipelining).
-  - `clock(job_launch)`: `host_job_source` emits the host-precomputed
-    `reference_matmul(lhs, rhs)` once per launched job.
-  - `clock(output_valid)`: `software_drain` collects 4 consecutive deskewed
-    hardware output rows into a 4x4 matrix via a 3-register shift line and
-    raises `matrix_ready`.
-  - `clock(matrix_ready)`: `host_verify` pops the matching expected matrix from
-    a bounded `buffer` FIFO and checks exact equality inside Psyre.
-
-Stage-1 `@psyre_node` clock signatures (via
-`check_clocks(g).format_node_signatures()` on `systolic_system(...)`):
-
-```text
-@psyre_node host_job_source(fetch_job: base) -> (
-  fetched_job: clock(software_controller/fetch_job),
-  job_launch: base,
-  expected_matrix: clock(host_job_source/job_launch),
-)
-@psyre_node software_feed(
-  fetched_job: clock(software_controller/fetch_job),
-  fetch_job: base, mode: base, load_weights: base, input_valid: base,
-) -> (
-  row_inputs[0..3]: base, col_inputs[0..3]: base,
-  fetched_mode: base, same_rhs: base,
-)
-@psyre_node software_controller(fetched_mode: base, same_rhs: base) -> (
-  control.mode: base, control.load_weights: base,
-  input_valid: base, fetch_job: base,
-)
-@psyre_node systolic_array(
-  row_inputs[0..3]: base, col_inputs[0..3]: base,
-  mode: base, load_weights: base, valid_inputs: base,
-) -> (col_valid[0..3]: base, output_valid: base, col_outputs[0..3]: base)
-  # Contains 16 nested `@psyre_node systolic_array/pe_r_c [systolic_pe]`
-  # scopes (East/South unused `row_out`/`col_out` ports show `<pruned>`).
-@psyre_node software_drain(col_outputs[0..3]: base, output_valid: base) -> (
-  matrix_ready: base,
-  actual_matrix: clock(software_drain/matrix_ready),
-)
-@psyre_node host_verify(
-  actual_matrix: clock(software_drain/matrix_ready),
-  matrix_ready: base,
-  expected_on_launch: clock(host_job_source/job_launch),
-  job_launch: base,
-) -> (verified: clock(software_drain/matrix_ready))
-```
+- **Hardware (`systolic_pe`, `systolic_array`)**: operates on scalar wires on
+  wavefront periodic clocks (`delay(i + j)` for PE `(i, j)`), inferred from
+  each PE's East/South 1-stage `shift_reg` pipeline registers (`row_reg`,
+  `col_reg`). Each PE also holds 2 `fby` state registers: merged stationary
+  weight/accumulator `acc_reg` and countdown `phase_reg` (`0` = idle, `1` = WS
+  active, `ARRAY_SIZE - 1 -> ... -> 1` = remaining OS steps). Scalar control
+  pins (`mode`, `load_weights`) shift East across columns via `shift_reg(...,
+  1)` and step South across rows via `when(delay(1), ...)`; a corner
+  `valid_inputs` wavefront propagates South along column 0 (`wave_north`) and
+  East across each row (`wave_west`). South outputs `col_outputs[j]` and
+  `col_valid[j]` emerge on `delay(ARRAY_SIZE - 1 + j)`, with `output_valid` on
+  `delay(DRAIN_CYCLES)` (`DRAIN_CYCLES = 2 * (ARRAY_SIZE - 1)`).
+- **Software (`software_controller`, `software_feed`, `software_drain`)**:
+  sequences WS/OS jobs on `base` (`software_controller`), serializes matrix
+  lanes and authorizes diagonal skew buffer inference onto `delay(i)` /
+  `delay(j)` via `auto()` (`software_feed`), and authorizes South-edge deskew
+  via `auto()` onto `clock(output_valid)` before packing `ARRAY_SIZE` rows into
+  `actual_matrix` on `clock(matrix_ready)` (`software_drain`). Consecutive WS
+  jobs with identical `rhs` reuse loaded weights without draining.
+- **Host (`host_job_source`, `host_verify`)** and **`systolic_system`**: keeps
+  workload delivery (`clock(fetch_job)`), reference-product emission
+  (`clock(job_launch)`), and in-graph FIFO verification (`buffer` onto
+  `clock(matrix_ready)`) outside the systolic array's own controller.
 """
 
 from collections.abc import Callable, Sequence
@@ -100,6 +54,7 @@ from psyre.automaton import (
     until,
 )
 from psyre.common import (
+    auto,
     buffer,
     counter,
     current,
@@ -111,12 +66,14 @@ from psyre.common import (
     pack_stream,
     psyre_node,
     reset,
+    shift_reg,
     switch,
     to_bool,
     to_float,
     unpack_stream,
     when,
 )
+from psyre.periodic_clock import delay
 from psyre.stream import Stream
 
 # pylint: enable=g-importing-member,g-multiple-import
@@ -130,7 +87,7 @@ StreamRow = tuple[Stream, ...]
 
 
 class SystolicMode(enum.Enum):
-  """Top-level operating modes of the 4x4 systolic array (WS / OS)."""
+  """Top-level operating modes of the systolic array (WS / OS)."""
 
   WS = enum.auto()
   OS = enum.auto()
@@ -146,7 +103,7 @@ class _SwPhase(enum.Enum):
 
 
 class HardwareControl(NamedTuple):
-  """Broadcast scalar hardware control pins driven by software on `.`."""
+  """Broadcast scalar hardware control pins driven by software on `base`."""
 
   mode: Stream
   load_weights: Stream
@@ -165,7 +122,7 @@ class PEOutputs(NamedTuple):
 
 
 class SystolicOutputs(NamedTuple):
-  """Boundary output wires of the 4x4 hardware systolic array (bottom row)."""
+  """Boundary output wires of the hardware systolic array (bottom row)."""
 
   col_valid: StreamRow
   output_valid: Stream
@@ -173,7 +130,7 @@ class SystolicOutputs(NamedTuple):
 
 
 class MatmulJob(NamedTuple):
-  """High-level 4x4 matrix-multiplication command issued by software."""
+  """High-level matrix-multiplication command issued by software."""
 
   mode: SystolicMode
   lhs: Matrix
@@ -206,7 +163,7 @@ class SoftwareFeedOutputs(NamedTuple):
 
 
 class DrainOutputs(NamedTuple):
-  """Clock-synchronized software deskew and 4x4 matrix assembly outputs."""
+  """Clock-synchronized software deskew and matrix assembly outputs."""
 
   matrix_ready: Stream
   actual_matrix: Stream
@@ -224,7 +181,7 @@ class SystemOutputs(NamedTuple):
 
 
 def _normalize_matrix(mat: Matrix) -> MatrixTuple:
-  """Validates `4x4` shape and converts `mat` to immutable float tuples."""
+  """Validates `ARRAY_SIZE`x`ARRAY_SIZE` shape and converts to float tuples."""
   if len(mat) != ARRAY_SIZE or any(len(row) != ARRAY_SIZE for row in mat):
     raise ValueError(
         f'Expected a {ARRAY_SIZE}x{ARRAY_SIZE} matrix, got '
@@ -245,7 +202,7 @@ def _can_reuse_state(prev: MatmulJob | None, nxt: MatmulJob | None) -> bool:
 
 
 def reference_matmul(mat_a: Matrix, mat_b: Matrix) -> MatrixTuple:
-  """Computes exact left-to-right float 4x4 matrix product `mat_a @ mat_b`."""
+  """Computes exact left-to-right float matrix product `mat_a @ mat_b`."""
   a = _normalize_matrix(mat_a)
   b = _normalize_matrix(mat_b)
   rows: list[tuple[float, ...]] = []
@@ -278,7 +235,7 @@ def workload_horizon(jobs: Sequence[MatmulJob]) -> int:
 
 
 # ---------------------------------------------------------------------------
-# Hardware layer (strictly scalar streams on the base clock `.`).
+# Hardware layer (strictly scalar streams on wavefront periodic clocks).
 # ---------------------------------------------------------------------------
 
 
@@ -323,7 +280,7 @@ def systolic_pe(
 
   acc_curr: Stream
   acc_prev = fby(0.0, lambda: acc_curr, name='acc_reg')
-  row_out = fby(0.0, row_in, name='row_reg')
+  row_out = shift_reg(row_in, 1, name='row_reg')
   prod = row_in * ifthenelse(is_ws, acc_prev, col_in, name='rhs_mux')
   os_base = ifthenelse(wave_out, acc_prev, 0.0, name='os_base_mux')
   base = ifthenelse(
@@ -342,7 +299,7 @@ def systolic_pe(
       col_in,
       name='mode_col_mux',
   )
-  col_out = fby(0.0, col_next, name='col_reg')
+  col_out = shift_reg(col_next, 1, name='col_reg')
 
   # Neighbor-only North-to-South readout chain so interior PEs never export
   # wires outside the mesh (only bottom-row PEs drive array outputs).
@@ -379,53 +336,66 @@ def systolic_array(
     reset_stream: Stream | None = None,
     pe_fn: Callable[..., PEOutputs] | None = None,
 ) -> SystolicOutputs:
-  """Pure 4x4 hardware systolic PE mesh (boundary skew/deskew live in SW).
+  """Pure hardware `ARRAY_SIZE`x`ARRAY_SIZE` systolic PE mesh on wavefront clocks.
 
-  Data inputs enter strictly through the West (`j == 0`) and North (`i == 0`)
-  edges (`row_inputs`, `col_inputs`). A scalar `valid_inputs` stream enters the
-  Northwest corner (`pe_0_0`) and propagates South along column 0 (`wave_north`)
-  and East across every row (`wave_west`) via each PE's `phase_reg` (an explicit
-  4-lane sequence is also accepted). Broadcast scalar control pins (`mode`,
-  `load_weights`) drive all PEs synchronously on `.`, and outputs
-  (`col_outputs`, `col_valid`, `output_valid`) exit from the South edge.
+  PE `(i, j)` runs on `delay(i + j)`, inferred from each PE's East/South
+  1-stage `shift_reg` hops. West `row_inputs[i]` (`delay(i)`), North
+  `col_inputs[j]` (`delay(j)`), and scalar or per-row `valid_inputs` feed the
+  mesh; `mode` and `load_weights` shift East via `shift_reg(..., 1)` and step
+  South via `when(delay(1), ...)`. Outputs exit South on
+  `delay(ARRAY_SIZE - 1 + j)` with `output_valid` on `delay(DRAIN_CYCLES)`.
+  When passing a non-constant `reset_stream`, enclose matching upstream/
+  downstream `auto()` and `software_drain` scopes in `with reset(reset_stream)`.
   """
   build_pe = systolic_pe if pe_fn is None else pe_fn
   mode_s = Stream(SystolicMode.WS) if mode is None else mode
   load_s = Stream(False) if load_weights is None else load_weights
-  if valid_inputs is None:
-    mesh_valid: StreamRow | None = (Stream(True),) * ARRAY_SIZE
-    corner_valid: Stream | None = None
-  elif isinstance(valid_inputs, Stream):
-    mesh_valid = None
-    corner_valid = valid_inputs
+  if valid_inputs is None or isinstance(valid_inputs, Stream):
+    mesh_valid: StreamRow | None = None
+    corner_valid: Stream | None = (
+        Stream(True) if valid_inputs is None else valid_inputs
+    )
   else:
     mesh_valid = tuple(valid_inputs)
     corner_valid = None
-  rst_s = Stream(False) if reset_stream is None else reset_stream
 
+  step_delay = delay(1)
+
+  def drop1(s: Stream) -> Stream:
+    return when(step_delay, s)
+
+  rst_s = Stream(False) if reset_stream is None else reset_stream
   with reset(rst_s):
+    mode_row = [mode_s]
+    load_row = [load_s]
+    for j in range(1, ARRAY_SIZE):
+      mode_row.append(shift_reg(mode_row[-1], 1, name=f'mode_col_{j}'))
+      load_row.append(shift_reg(load_row[-1], 1, name=f'load_col_{j}'))
+
     pe_grid: list[list[PEOutputs]] = []
     for i in range(ARRAY_SIZE):
+      if i > 0:
+        mode_row = [drop1(m) for m in mode_row]
+        load_row = [drop1(ld) for ld in load_row]
       pe_row: list[PEOutputs] = []
       for j in range(ARRAY_SIZE):
         if j > 0:
-          w_west, w_north = pe_row[j - 1].wave_out, None
-        elif mesh_valid is not None:
-          w_west, w_north = mesh_valid[i], None
-        elif i == 0:
-          w_west, w_north = corner_valid, None
+          w_west, w_north = drop1(pe_row[j - 1].wave_out), None
+        elif mesh_valid is not None or i == 0:
+          w_west = mesh_valid[i] if mesh_valid is not None else corner_valid
+          w_north = None
         else:
-          w_west, w_north = None, pe_grid[i - 1][0].wave_out
+          w_west, w_north = None, drop1(pe_grid[i - 1][0].wave_out)
         pe_row.append(
             build_pe(
                 row_inputs[i] if j == 0 else pe_row[j - 1].row_out,
                 col_inputs[j] if i == 0 else pe_grid[i - 1][j].col_out,
-                mode=mode_s,
-                load_weights=load_s,
+                mode=mode_row[j],
+                load_weights=load_row[j],
                 wave_west=w_west,
                 wave_north=w_north,
-                ps_in=None if i == 0 else pe_grid[i - 1][j].ps_out,
-                valid_in=None if i == 0 else pe_grid[i - 1][j].valid,
+                ps_in=None if i == 0 else drop1(pe_grid[i - 1][j].ps_out),
+                valid_in=None if i == 0 else drop1(pe_grid[i - 1][j].valid),
                 is_top_row=(i == 0),
                 is_right_col=(j == ARRAY_SIZE - 1),
                 name=f'pe_{i}_{j}',
@@ -448,50 +418,6 @@ def systolic_array(
 # ---------------------------------------------------------------------------
 # Software control/drain and host workload/verification layers.
 # ---------------------------------------------------------------------------
-
-
-def delay_padded(
-    input_stream: Stream,
-    k: int,
-    pad: Stream | None = None,
-    *,
-    name: str = 'delay_padded',
-) -> Stream:
-  """Delays `input_stream` by `k` local ticks, holding `pad` for the first `k`."""
-  if k == 0:
-    return input_stream
-  return fby(Stream(0.0) if pad is None else pad, input_stream, n=k, name=name)
-
-
-def skew(
-    streams: Sequence[Stream],
-    *,
-    pad: Stream | None = None,
-    prefix: str = 'skew',
-) -> StreamRow:
-  """Skews 4 row or column streams by `0, 1, 2, 3` local ticks via `fby`."""
-  return tuple(
-      delay_padded(streams[idx], idx, pad=pad, name=f'{prefix}_{idx}')
-      for idx in range(ARRAY_SIZE)
-  )
-
-
-def deskew(
-    streams: Sequence[Stream],
-    *,
-    valid: Stream | None = None,
-    prefix: str = 'deskew',
-) -> StreamRow:
-  """Deskews 4 column streams by `3, 2, 1, 0` local ticks onto `clock(valid)`."""
-  valid_s = Stream(True) if valid is None else valid
-  return tuple(
-      when(
-          valid_s,
-          delay_padded(streams[j], ARRAY_SIZE - 1 - j, name=f'{prefix}_{j}'),
-          name=f'{prefix}_valid_{j}',
-      )
-      for j in range(ARRAY_SIZE)
-  )
 
 _ZERO_ROW: tuple[float, ...] = (0.0,) * ARRAY_SIZE
 _ZERO_MAT: MatrixTuple = (_ZERO_ROW,) * ARRAY_SIZE
@@ -565,12 +491,11 @@ def software_feed(
     load_weights: Stream | Callable[[], Stream],
     input_valid: Stream | Callable[[], Stream],
 ) -> SoftwareFeedOutputs:
-  """Latches `MatmulJob`s, emits scalar metadata, and skews array inputs.
+  """Latches `MatmulJob`s, serializes lanes, and skews array inputs via `auto()`.
 
-  Symmetric to `software_drain`: owns matrix latching (`active_job`), a local
-  mod-4 `step` counter gated by `load_weights | input_valid`, row/column
-  slicing, and diagonal `fby` skew, exporting only scalar `(fetched_mode,
-  same_rhs)` metadata to `software_controller`.
+  Owns matrix latching (`active_job`), the mod-`ARRAY_SIZE` `step` counter,
+  row/column slicing, and `auto()` boundary skew, exporting scalar
+  `(fetched_mode, same_rhs)` metadata to `software_controller`.
   """
   fetched_raw = current(
       fetch_job, fetched_job, default=None, name='fetched_raw'
@@ -614,15 +539,8 @@ def software_feed(
   rhs_row = active_rhs.__getitem__(col_idx, name='rhs_row')
   col_vec = ifthenelse(col_active, rhs_row, _ZERO_ROW, name='col_vec')
   raw_cols = unpack_stream(col_vec, ARRAY_SIZE, name='raw_col')
-  row_inputs = skew(raw_rows, prefix='row_skew')
-  skewed_cols = skew(raw_cols, prefix='col_skew')
-  col_inputs = (
-      raw_cols[0],
-      *(
-          ifthenelse(is_ws, raw_cols[j], skewed_cols[j], name=f'col_in_{j}')
-          for j in range(1, ARRAY_SIZE)
-      ),
-  )
+  row_inputs = auto(raw_rows, name='row_skew')
+  col_inputs = auto(raw_cols, name='col_skew')
   return SoftwareFeedOutputs(
       row_inputs=row_inputs,
       col_inputs=col_inputs,
@@ -712,8 +630,11 @@ def software_drain(
     col_outputs: Sequence[Stream],
     output_valid: Stream,
 ) -> DrainOutputs:
-  """Deskews South outputs onto `clock(output_valid)` and packs 4x4 matrices."""
-  deskewed = deskew(col_outputs, valid=output_valid, prefix='deskew_out')
+  """Deskews South outputs via `auto()` and packs output matrices."""
+  deskewed = tuple(
+      when(output_valid, c, name=f'deskew_valid_{j}')
+      for j, c in enumerate(auto(tuple(col_outputs), name='deskew_out'))
+  )
   cur_row = pack_stream(tuple(to_float(c) for c in deskewed), name='pack_row')
   sub_rst = when(output_valid, Stream(False), name='drain_sub_rst')
   with reset(sub_rst):
@@ -724,12 +645,17 @@ def software_drain(
 
   packed_mat = pack_stream((r0, r1, r2, cur_row), name='pack_matrix')
   is_last_row = row_idx == ARRAY_SIZE - 1
-  matrix_ready = merge(
-      output_valid, is_last_row, Stream(False), name='matrix_ready'
-  )
+  valid_clk = delay(DRAIN_CYCLES)
+
+  def to_base(s: Stream, default: Stream, name: str = '') -> Stream:
+    return merge(
+        valid_clk, merge(output_valid, s, default), default, name=name
+    )
+
+  matrix_ready = to_base(is_last_row, Stream(False), name='matrix_ready')
   actual_matrix = when(
       matrix_ready,
-      current(output_valid, packed_mat, default=()),
+      to_base(packed_mat, Stream(_ZERO_MAT)),
       name='actual_matrix',
   )
   return DrainOutputs(matrix_ready=matrix_ready, actual_matrix=actual_matrix)

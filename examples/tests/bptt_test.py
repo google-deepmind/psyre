@@ -31,6 +31,8 @@ from absl.testing import absltest
 # pylint: disable=g-importing-member,g-multiple-import
 from psyre.analysis import CausalityError
 from psyre.builder import build_graph
+from psyre.clock import check_clocks
+from psyre.clock_lowering import lower_buffers
 from psyre.common import (
     Absent,
     Bottom,
@@ -41,6 +43,7 @@ from psyre.common import (
 from examples.src import bptt
 from psyre.scheduler import Scheduler
 from psyre.stream import Stream
+from psyre.trace import present_values
 
 # pylint: enable=g-importing-member,g-multiple-import
 
@@ -266,6 +269,184 @@ class BpttTest(absltest.TestCase):
       self._assert_close(full.grads.wxh, expected.grads.wxh, 'grads.wxh')
       self._assert_close(full.updated.wxh, expected.updated.wxh, 'updated.wxh')
 
+  def test_train_auto_matches_python_loop_and_infers_o1_buffers(self):
+    g = build_graph(bptt.train_auto, _SAMPLES, _PARAMS, lr=_LR, **_SCOTT)
+    clks = check_clocks(g)
+    self.assertFalse(any(n.name.startswith('backfill') for n in g.nodes))
+    auto_plans = {
+        n.name: (
+            clks.buffer_plan(n).kind,
+            clks.buffer_plan(n).size,
+            clks.buffer_plan(n).ordering,
+            clks.buffer_plan(n).is_cycle_breaking,
+        )
+        for n in g.nodes
+        if n.is_auto()
+    }
+    self.assertEqual(
+        auto_plans,
+        {
+            'params_auto_0': ('fifo', 1, 'moore', True),
+            'params_auto_1': ('fifo', 1, 'moore', True),
+            'params_auto_2': ('fifo', 1, 'moore', True),
+        },
+    )
+    lowered = lower_buffers(g, clks)
+    self.assertEmpty([n for n in lowered.nodes if n.is_auto()])
+    self.assertLen(
+        [
+            n
+            for n in lowered.nodes
+            if n.op == 'buffer'
+            and n.kwargs.get('size') == 1
+            and n.kwargs.get('ordering') == 'moore'
+        ],
+        3,
+    )
+
+    out = Scheduler.run(
+        bptt.train_auto,
+        _SAMPLES,
+        _PARAMS,
+        lr=_LR,
+        horizon=_PASSES * _DIM,
+        **_SCOTT,
+    )
+    self.assertFalse(Scheduler.deadlocked)
+    self.assertFalse(Scheduler.truncated)
+    low_out = Scheduler.run_graph(
+        lowered, horizon=_PASSES * _DIM, clocks=check_clocks(lowered)
+    )
+    self.assertEqual(low_out, out)
+
+    async_out = Scheduler.run(
+        bptt.train_auto,
+        _SAMPLES,
+        _PARAMS,
+        lr=_LR,
+        horizon=_PASSES * _DIM,
+        timing=Timing.ASYNC,
+        domain=Domain.SCOTT,
+    )
+    self.assertFalse(Scheduler.deadlocked)
+    self.assertFalse(Scheduler.truncated)
+    self._assert_close(async_out.h, out.h, 'async.h')
+    self._assert_close(
+        async_out.loss, present_values(out.loss), 'async.loss'
+    )
+    for key in ('params', 'grads', 'updated'):
+      for field in bptt.RnnParams._fields:
+        self._assert_close(
+            getattr(getattr(async_out, key), field),
+            present_values(getattr(getattr(out, key), field)),
+            f'async.{key}.{field}',
+        )
+    passes = _python_training(_PASSES)
+    hs = []
+    for p in passes:
+      hs.extend(p['h'])
+    self._assert_close(out.h, hs, 'h')
+    for field, expected in _per_tick(passes, 'params').items():
+      with self.subTest(key='params', field=field):
+        self._assert_close(
+            getattr(out.params, field), expected, f'params.{field}'
+        )
+    # `loss`, `grads`, and `updated` live strictly on pass-end ticks.
+    for tick in range(_PASSES * _DIM):
+      is_end = tick % _DIM == _DIM - 1
+      pass_idx = tick // _DIM
+      if is_end:
+        self._assert_close([out.loss[tick]], [passes[pass_idx]['loss']], 'loss')
+      else:
+        self.assertIs(out.loss[tick], Absent, f'loss[{tick}]')
+      for key in ('grads', 'updated'):
+        for field in bptt.RnnParams._fields:
+          val = getattr(getattr(out, key), field)[tick]
+          if is_end:
+            self._assert_close(
+                [val],
+                [getattr(passes[pass_idx][key], field)],
+                f'{key}.{field}[{tick}]',
+            )
+          else:
+            self.assertIs(val, Absent, f'{key}.{field}[{tick}]')
+
+    # Multi-cut incremental `resume()` keeps `h` and `params` known and
+    # pass-end outputs `Absent` until resumed past each pass end.
+    with Scheduler.open(
+        bptt.train_auto, _SAMPLES, _PARAMS, lr=_LR, **_SCOTT
+    ) as sched:
+      for cut in (2, _DIM, _DIM + 2, 2 * _DIM + 3, _PASSES * _DIM):
+        step = sched.resume(horizon=cut)
+        self.assertFalse(sched.deadlocked)
+        self.assertFalse(sched.truncated)
+        self._assert_close(step.h, out.h[:cut], f'cut{cut}.h')
+        self.assertEqual(step.loss, out.loss[:cut])
+        for key in ('params', 'grads', 'updated'):
+          for field in bptt.RnnParams._fields:
+            self.assertEqual(
+                getattr(getattr(step, key), field),
+                getattr(getattr(out, key), field)[:cut],
+                f'cut{cut}.{key}.{field}',
+            )
+      self.assertEqual(step, out)
+
+    # Also verifies `dimension == 1` (`every(1)` == `base`): `auto()` infers
+    # 3 cycle-breaking `shift_reg(1)` nodes (0 FIFOs) and matches `bptt.train`.
+    for label, d1_samples in (
+        ('two_samples', [([0.5], 0.4), ([-0.2], -0.3)]),
+        ('one_sample', [([0.5], 0.4)]),
+    ):
+      with self.subTest(dim1=label):
+        g_d1 = build_graph(
+            bptt.train_auto, d1_samples, _PARAMS, lr=_LR, **_SCOTT
+        )
+        c_d1 = check_clocks(g_d1)
+        self.assertEqual(
+            {
+                n.name: (
+                    c_d1.buffer_plan(n).kind,
+                    c_d1.buffer_plan(n).stages,
+                    c_d1.buffer_plan(n).is_cycle_breaking,
+                )
+                for n in g_d1.nodes
+                if n.is_auto()
+            },
+            {
+                'params_auto_0': ('shift_reg', 1, True),
+                'params_auto_1': ('shift_reg', 1, True),
+                'params_auto_2': ('shift_reg', 1, True),
+            },
+        )
+        low_d1 = lower_buffers(g_d1, c_d1)
+        self.assertEmpty([n for n in low_d1.nodes if n.is_auto()])
+        self.assertEmpty([n for n in low_d1.nodes if n.op == 'buffer'])
+        self.assertLen(
+            [
+                n
+                for n in low_d1.nodes
+                if n.op == 'shift_reg' and n.kwargs.get('stages') == 1
+            ],
+            3,
+        )
+        out_bf = Scheduler.run(
+            bptt.train, d1_samples, _PARAMS, lr=_LR, horizon=4, **_SCOTT
+        )
+        out_auto = Scheduler.run_graph(g_d1, horizon=4, clocks=c_d1)
+        out_low = Scheduler.run_graph(
+            low_d1, horizon=4, clocks=check_clocks(low_d1)
+        )
+        self.assertEqual(out_low, out_auto)
+        self._assert_close(out_auto.h, out_bf.h, f'{label}.h')
+        self._assert_close(out_auto.loss, out_bf.loss, f'{label}.loss')
+        for key in ('params', 'grads', 'updated'):
+          for field in bptt.RnnParams._fields:
+            self._assert_close(
+                getattr(getattr(out_auto, key), field),
+                getattr(getattr(out_bf, key), field),
+                f'{label}.{key}.{field}',
+            )
+
   def test_cycles_through_post_need_the_scott_domain(self):
     def backfill() -> Stream:
       return bptt.backfill(Stream([1, 2, 3]), Stream([False, False, True]))
@@ -274,6 +455,7 @@ class BpttTest(absltest.TestCase):
         'layer': _layer,
         'backfill': backfill,
         'train': functools.partial(bptt.train, _SAMPLES, _PARAMS),
+        'train_auto': functools.partial(bptt.train_auto, _SAMPLES, _PARAMS),
     }
     for name, program in programs.items():
       with self.subTest(program=name):

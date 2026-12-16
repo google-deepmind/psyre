@@ -103,22 +103,25 @@ in [docs/README.md](docs/README.md).
 - **Examples** (`examples/src/`):
   - *Systolic Array*: Decoupled hardware/software 4x4 weight- and
     output-stationary (`WS` / `OS`) tiled matrix multiplication in pure Psyre: a
-    scalar hardware array (`systolic_pe`, `systolic_array`) synchronized through
-    static subclocks with software array control (`software_controller`,
-    `software_feed`, and `software_drain` with `fby`-based skew/deskew) and
-    separate host boilerplate (`host_job_source`, bounded-`buffer`
+    wavefront-clocked scalar hardware array (`systolic_pe`, `systolic_array`
+    with `shift_reg(1)` inter-PE hops) synchronized through static subclocks
+    with software array control (`software_controller`, `software_feed`, and
+    `software_drain` using `auto()` for automatic skew/deskew buffer inference)
+    and separate host boilerplate (`host_job_source`, bounded-`buffer`
     `host_verify`).
   - *Sparsely-Gated Mixture of Experts*: Dynamic subclock dispatch of sparse
     top-2 experts—the fixed-gate Fig. 12 demo and a trainable chained
     configuration whose 3 experts each run a single self-referential `fby` RNN
     and ReLU perceptron with strictly causal (`post`-free) forward-mode RTRL
-    gradients, delayed parameter updates, `SYNC`/`ASYNC` parity, and hierarchical
-    `INFERENCE`/`TRAINING` mode automata where inactive experts stay absent and
-    frozen.
+    gradients, periodic pass clocks and `auto()`-aligned delayed parameter
+    updates, `SYNC`/`ASYNC` parity, and hierarchical `INFERENCE`/`TRAINING` mode
+    automata where inactive experts stay absent and frozen.
   - *Backpropagation Through Time with `post`*: A 1-layer RNN trained by
     gradient descent, whose forward pass is one cell on a cycle through `fby`
-    and whose reverse pass is one cell on a cycle through `post`, with the
-    recursive `backfill` summing the gradients of each pass; runs under
+    and whose reverse pass is one cell on a cycle through `post`, presented in
+    two side-by-side training variants (`train` showcasing recursive `backfill`
+    under `Domain.SCOTT`, and `train_auto` bridging pass-end updates to
+    pass-start parameters via `auto()` with `O(1)` parameter state); runs under
     `Timing.SYNC` with `Domain.SCOTT` (`bptt.py`).
 - **Notebooks** (`notebooks/`): Interactive Colab/Jupyter walkthroughs.
   Recommended reading order: `simple_colab.ipynb` (canonical Lustre/Heptagon

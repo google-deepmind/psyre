@@ -29,6 +29,7 @@ from psyre.common import (
     fby,
     ifthenelse,
     psyre_node,
+    shift_reg,
 )
 from psyre.equations import psyre_equations
 from psyre.stream import Stream
@@ -51,12 +52,9 @@ try:
       SystemOutputs,
       SystolicMode,
       SystolicOutputs,
-      delay_padded,
-      deskew,
       host_job_source,
       host_verify,
       reference_matmul,
-      skew,
       software_controller,
       software_drain,
       software_feed,
@@ -90,12 +88,9 @@ __all__ = (
     'SystemOutputs',
     'SystolicMode',
     'SystolicOutputs',
-    'delay_padded',
-    'deskew',
     'host_job_source',
     'host_verify',
     'reference_matmul',
-    'skew',
     'software_controller',
     'software_drain',
     'software_feed',
@@ -146,7 +141,7 @@ def systolic_pe(
 
       # pylint: disable-next=undefined-variable,used-before-assignment
       acc_reg = fby(0.0, acc_curr)  # pyrefly: ignore[unknown-name]
-      row_reg = fby(0.0, row_in)
+      row_reg = shift_reg(row_in, 1)
       prod = row_in * ifthenelse(is_ws, acc_reg, col_in)
       os_base = ifthenelse(wave_out, acc_reg, 0.0)
       base = ifthenelse(is_ws, 0.0 if is_top_row else col_in, os_base)
@@ -157,9 +152,9 @@ def systolic_pe(
           mac_out,
           name='mode_acc_mux',
       )
-      col_reg = fby(
-          0.0,
+      col_reg = shift_reg(
           ifthenelse(is_ws, ifthenelse(load_s, col_in, mac_out), col_in),
+          1,
       )
 
       ps_out = (
@@ -195,7 +190,7 @@ def systolic_array(
     valid_inputs: Sequence[Stream] | Stream | None = None,
     reset_stream: Stream | None = None,
 ) -> SystolicOutputs:
-  """Builds the 4x4 hardware systolic array using `psyre_equations` PEs."""
+  """Builds the hardware systolic array using `psyre_equations` PEs."""
   return _systolic.systolic_array(
       row_inputs,
       col_inputs,

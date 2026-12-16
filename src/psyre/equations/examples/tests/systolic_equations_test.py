@@ -15,7 +15,10 @@
 
 from absl.testing import absltest
 
+from psyre.builder import build_graph
+from psyre.clock import check_clocks
 from psyre.equations.examples.src import systolic_equations
+from examples.src import systolic
 from examples.tests import systolic_test
 
 
@@ -23,6 +26,21 @@ class SystolicEquationsTest(systolic_test.SystolicTest):
   """Runs the shared systolic test suite against `systolic_equations`."""
 
   MOD = systolic_equations
+
+  def test_node_signatures_match_core_systolic(self):
+    jobs = [
+        systolic.MatmulJob(
+            systolic.SystolicMode.OS,
+            systolic_test._A0,  # pylint: disable=protected-access
+            systolic_test._B0,  # pylint: disable=protected-access
+        )
+    ]
+    g_core = build_graph(lambda: systolic.systolic_system(jobs))
+    g_eq = build_graph(lambda: systolic_equations.systolic_system(jobs))
+    self.assertEqual(
+        check_clocks(g_eq).format_node_signatures(),
+        check_clocks(g_core).format_node_signatures(),
+    )
 
 
 if __name__ == '__main__':

@@ -30,9 +30,17 @@ with backpropagation through time (BPTT) written as recurrences through `post`
   post(o)))`: carries the value of `i` at the last tick of a pass back to every
   tick of the pass. `pass_sum` uses it to hold the sum of a gradient over a
   pass at every tick of that pass.
-- **The parameter update** (`train`): the parameters are constant over a pass;
-  those of pass `p + 1` are those of pass `p` minus `lr` times the gradients
-  summed over pass `p`, delayed by one pass with `fby_pytree(..., n=dimension)`.
+- **Two parameter-update variants side by side**:
+  - `train`: uses the recursive `backfill` (`pass_sum`) to hold the summed
+    gradients and updated parameters across every tick of a pass and delays
+    them by one pass with `fby_pytree(..., n=dimension)` (`O(dimension)`
+    parameter state) — a `Domain.SCOTT` showcase where partial passes refine
+    monotonically across `Scheduler.open()` / `resume()`.
+  - `train_auto`: computes summed gradients and SGD updates once per pass on
+    `every(dimension, phase=dimension - 1)` and bridges them onto the next pass
+    start (`every(dimension) >> f(t)*`) via `auto()`, letting `check_clocks()`
+    infer a single cycle-breaking 1-slot buffer per parameter (`O(1)` state
+    independent of `dimension`, no `backfill`).
 
 Run the programs of this file with
 `Scheduler.run(..., timing=Timing.SYNC, domain=Domain.SCOTT)`; under
@@ -46,6 +54,8 @@ from typing import Any, NamedTuple
 
 # pylint: disable=g-importing-member,g-multiple-import
 from psyre.common import (
+    auto,
+    current,
     fby,
     ifthenelse,
     merge,
@@ -58,10 +68,7 @@ from psyre.common import (
 )
 from psyre.common_primitives import fby_pytree
 from psyre.math import tanh
-from psyre.static_stream import (
-    StaticWord,
-    repeat,
-)
+from psyre.periodic_clock import delay, every
 from psyre.stream import Stream
 
 # pylint: enable=g-importing-member,g-multiple-import
@@ -85,7 +92,13 @@ class RnnParams[T](NamedTuple):
 
 
 class TrainingOutput(NamedTuple):
-  """Output streams of `train`, all on the base clock but `loss`."""
+  """Output streams of `train` and `train_auto`.
+
+  In `train` (`backfill` variant), `h`, `grads`, `params`, and `updated` are on
+  the base clock and `loss` is on `every(dimension, phase=dimension - 1)`. In
+  `train_auto` (`auto()` variant), `h` and `params` are on the base clock while
+  `loss`, `grads`, and `updated` are on `every(dimension, phase=dimension - 1)`.
+  """
 
   h: Stream
   loss: Stream
@@ -96,12 +109,12 @@ class TrainingOutput(NamedTuple):
 
 def pass_start(dimension: int = DIMENSION) -> Stream:
   """Emits `True` on the first tick of every `dimension`-tick pass."""
-  return Stream.periodic([], StaticWord(True) + repeat(False, dimension - 1))
+  return Stream(every(dimension))
 
 
 def pass_end(dimension: int = DIMENSION) -> Stream:
   """Emits `True` on the last tick of every `dimension`-tick pass."""
-  return Stream.periodic([], repeat(False, dimension - 1) + True)
+  return Stream(every(dimension, phase=dimension - 1))
 
 
 @psyre_node('backfill')
@@ -184,13 +197,28 @@ def pass_dimension(samples: Sequence[tuple[Sequence[float], float]]) -> int:
   return lengths.pop()
 
 
+def _sample_streams(
+    samples: Sequence[tuple[Sequence[float], float]],
+) -> tuple[int, Stream, Stream, Stream, Stream]:
+  """Builds `(dimension, start, end, x, y)` streams for `samples`."""
+  dimension = pass_dimension(samples)
+  start, end = pass_start(dimension), pass_end(dimension)
+  x_values, y_values = [], []
+  for x_seq, target in samples:
+    x_values.extend(x_seq)
+    y_values.extend([float(target)] * dimension)
+  x = Stream.periodic([], x_values, name='x')
+  y = Stream.periodic([], y_values, name='y')
+  return dimension, start, end, x, y
+
+
 def train(
     samples: Sequence[tuple[Sequence[float], float]],
     init: RnnParams[float],
     *,
     lr: float = DEFAULT_LEARNING_RATE,
 ) -> TrainingOutput:
-  """Trains the layer by gradient descent, one pass per sample.
+  """Trains the layer by gradient descent using `backfill` (`Domain.SCOTT`).
 
   Pass `p` reads sample `p % len(samples)`: its input sequence `x_seq`, one
   value per tick, and its target `y`. The loss of a pass is `(h - y)**2` at its
@@ -206,14 +234,7 @@ def train(
     each pass; and, at every tick of a pass, the gradients summed over the
     pass, the parameters of the pass, and the parameters after its update.
   """
-  dimension = pass_dimension(samples)
-  start, end = pass_start(dimension), pass_end(dimension)
-  x_values, y_values = [], []
-  for x_seq, target in samples:
-    x_values.extend(x_seq)
-    y_values.extend([float(target)] * dimension)
-  x = Stream.periodic([], x_values, name='x')
-  y = Stream.periodic([], y_values, name='y')
+  dimension, start, end, x, y = _sample_streams(samples)
   # The parameters of a pass are the updated parameters of the previous pass.
   params = fby_pytree(init, lambda: updated, n=dimension, name='params')
   h, _, grads = grad_rnn_layer(x, params, lambda: dy, start=start, end=end)
@@ -224,6 +245,55 @@ def train(
   # The gradients of a pass, at every tick of it, once its last tick is known.
   pass_grads = grads.map(lambda g: pass_sum(g, start=start, end=end))
   updated = params.map(lambda p, g: p - lr * g, pass_grads)
+  return TrainingOutput(
+      h=h,
+      loss=when(end, err * err, name='loss'),
+      grads=pass_grads,
+      params=params,
+      updated=updated,
+  )
+
+
+def train_auto(
+    samples: Sequence[tuple[Sequence[float], float]],
+    init: RnnParams[float],
+    *,
+    lr: float = DEFAULT_LEARNING_RATE,
+) -> TrainingOutput:
+  """Trains the layer by gradient descent using `auto()` (`O(1)` state).
+
+  Accumulates gradients to pass-end and bridges `updated` onto the next pass
+  start via `auto()`, inferring a 1-slot cycle-breaking buffer per parameter
+  without `backfill`.
+
+  Args:
+    samples: `(x_seq, y)` examples; every `x_seq` has `dimension` values.
+    init: Parameters of the first pass.
+    lr: Learning rate.
+
+  Returns:
+    A `TrainingOutput`: `h` and `params` on `base`, and `loss`, `grads`, and
+    `updated` on `every(dimension, phase=dimension - 1)`.
+  """
+  dimension, start, end, x, y = _sample_streams(samples)
+  next_start = every(dimension) >> delay(1)
+  next_start_s = Stream(next_start)
+  prev_updated = auto(
+      RnnParams(lambda: updated.wxh, lambda: updated.whh, lambda: updated.bh),
+      to=next_start,
+      name='params_auto',
+  )
+  params = init.map(
+      lambda p0, p_prev: current(next_start_s, p_prev, default=p0),
+      prev_updated,
+  )
+  h, _, grads = grad_rnn_layer(x, params, lambda: dy, start=start, end=end)
+  err = h - y
+  dy = ifthenelse(end, 2.0 * err, 0.0)
+  with reset(start):
+    running = grads.map(prefix_sum)
+  pass_grads = running.map(lambda g: when(end, g))
+  updated = params.map(lambda p, g: when(end, p) - lr * g, pass_grads)
   return TrainingOutput(
       h=h,
       loss=when(end, err * err, name='loss'),

@@ -81,13 +81,12 @@ from psyre.automaton import (
     until,
 )
 from psyre.common import (
-    counter,
+    auto,
     current,
     fby,
     ifthenelse,
     is_namedtuple,
     merge,
-    morph,
     pack_stream,
     prefix_sum,
     psyre_node,
@@ -109,10 +108,11 @@ from psyre.math import (
     tanh,
     top2_softmax,
 )
+from psyre.periodic_clock import delay, every
 from psyre.static_stream import (
     StaticWord,
-    word_concat,
     repeat,
+    word_concat,
 )
 from psyre.stream import Stream
 from psyre.trace import present_values
@@ -356,11 +356,6 @@ def pass_final(dimension: int = DIMENSION) -> Stream:
   return Stream.once(dimension - 1)
 
 
-def pass_reset_word(dimension: int = DIMENSION) -> StaticWord:
-  """Returns the periodic `dimension`-cycle pass-start reset pattern."""
-  return StaticWord(True) + repeat(False, dimension - 1)
-
-
 def pass_end_word(dimension: int = DIMENSION) -> StaticWord:
   """Returns the periodic `dimension`-cycle pass-end pulse pattern."""
   return repeat(False, dimension - 1) + True
@@ -374,12 +369,15 @@ def pass_coords(
 ) -> tuple[Stream, Stream]:
   """Returns `(rst, pass_end)` pulse streams for a `dimension`-tick pass."""
   _validate_dimension(dimension)
-  if pass_reset is not None and pass_end is not None:
-    return pass_reset, pass_end
-  pos = counter() % dimension if in_pass is None else in_pass
-  rst = (pos == 0) if pass_reset is None else pass_reset
-  end = (pos == (dimension - 1)) if pass_end is None else pass_end
-  return rst, end
+  if pass_reset is None:
+    pass_reset = Stream(every(dimension)) if in_pass is None else (in_pass == 0)
+  if pass_end is None:
+    pass_end = (
+        Stream(every(dimension, phase=dimension - 1))
+        if in_pass is None
+        else (in_pass == dimension - 1)
+    )
+  return pass_reset, pass_end
 
 
 def hold_from_prev_pass(
@@ -1079,7 +1077,7 @@ def _dispatch_chained(
 ]:
   """Shared pass-gating (1-pass delay) and subclock expert dispatch."""
   rst, end = pass_coords(dimension, in_pass, pass_reset, pass_end)
-  valid_fwd = Stream.periodic(repeat(False, dimension), [True])
+  valid_fwd = Stream(delay(dimension))
   gates = pass_gating_network(x, params, rst=rst, valid_fwd=valid_fwd)
   x_1 = fby(0.0, x, n=dimension)
   conds = dispatch_conds(gates)
@@ -1251,13 +1249,11 @@ def eval_chained_gmoe(
       Stream.periodic(x_word, [0.0]),
       periodic_chained_param_stream(params, dimension=dimension),
       dimension=dimension,
-      pass_reset=Stream.periodic([], pass_reset_word(dimension)),
-      pass_end=Stream.periodic([], pass_end_word(dimension)),
       rnn_fn=rnn_fn,
   )
   return when(
-      _emit_schedule(dimension, len(dataset)),
-      loss(fwd.o, fby(0.0, sample_y, n=dimension)),
+      Stream.periodic(repeat(pass_end_word(dimension), len(dataset)), [False]),
+      loss(when(delay(dimension), fwd.o), sample_y),
       name='eval_loss',
   )
 
@@ -1277,27 +1273,25 @@ def train_chained_gmoe(
   init_stream = periodic_chained_param_stream(
       initial_params, dimension=dimension
   )
-  prev = morph(
-      init_stream,
-      fby(_ZERO_CHAINED_PARAMS, lambda: next_params, n=dimension),
-      n=dimension,
+  pass_delay = delay(dimension)
+  prev = merge(
+      pass_delay, auto(lambda: next_params, name='prev_params'), init_stream
   )
-  pass_reset = Stream.periodic([], pass_reset_word(dimension))
-  pass_end = Stream.periodic([], pass_end_word(dimension))
-  valid_fwd = Stream.periodic(repeat(False, dimension), [True])
   grad_out = grad_chained_gmoe(
       Stream.periodic([], x_word),
       Stream.periodic([], y_word),
       prev,
       dimension=dimension,
-      pass_reset=pass_reset,
-      pass_end=pass_end,
       rtrl_fn=rtrl_fn,
   )
   next_params = apply_chained_gmoe_grads(prev, grad_out.grads, lr)
   return GmoeTrainingOutput(
       params=next_params,
-      loss=when(valid_fwd & pass_end, grad_out.loss, name='train_loss'),
+      loss=when(
+          pass_delay & every(dimension, phase=dimension - 1),
+          grad_out.loss,
+          name='train_loss',
+      ),
       gates=grad_out.gates,
       conds=grad_out.conds,
       expert_outputs=grad_out.expert_outputs,
@@ -1335,8 +1329,6 @@ def _inference_streams(
           sample_x,
           periodic_chained_param_stream(params, dimension=dimension),
           dimension=dimension,
-          pass_reset=Stream.periodic([], pass_reset_word(dimension)),
-          pass_end=Stream.periodic([], pass_end_word(dimension)),
           rnn_fn=rnn_fn,
       )
       infer.loss = loss(fwd.o, fby(0.0, sample_y, n=dimension))
@@ -1406,8 +1398,6 @@ def _training_streams(
           Stream.periodic([], y_word),
           prev,
           dimension=dimension,
-          pass_reset=Stream.periodic([], pass_reset_word(dimension)),
-          pass_end=Stream.periodic([], pass_end_word(dimension)),
           rtrl_fn=rtrl_fn,
       )
       train.loss = grad_out.loss
@@ -1532,8 +1522,6 @@ def _shared_gmoe_step(
             top.y,
             cur_params,
             dimension=dimension,
-            pass_reset=Stream.periodic([], pass_reset_word(dimension)),
-            pass_end=Stream.periodic([], pass_end_word(dimension)),
             rtrl_fn=rtrl_fn,
         )
         step.loss = grad_out.loss
@@ -1598,7 +1586,7 @@ def hierarchical_model(
   _validate_dimension(dimension)
   _validate_train_args(train_init_state, params)
 
-  pass_end = Stream.periodic([], pass_end_word(dimension))
+  pass_end = Stream(every(dimension, phase=dimension - 1))
   switch_req = fby(False, lambda: switch_req & ~pass_end) | switch_mode
   gated_switch = switch_req & pass_end
   prev_params = fby(
