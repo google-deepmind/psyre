@@ -51,11 +51,13 @@ from psyre.jax.hijax import (
     is_hival,
     to_host,
 )
-from psyre.payload import (
-    ARRAY_ELEMWISE_NOUT,
+from psyre.lifting import (
     ARRAY_LINALG_NOUT,
     LiftedNamespace,
     NoutSpec,
+    resolve_nout,
+)
+from psyre.payload import (
     is_callable_target,
     is_from_package,
     normalize_static_argnames,
@@ -63,7 +65,6 @@ from psyre.payload import (
     partition_comb_args,
     register_pytree_node,
     reject_out_kwarg,
-    resolve_nout,
     strip_null_out,
 )
 
@@ -667,6 +668,9 @@ def register_jax_pytree(node_type: type[Any]) -> type[Any]:
   return node_type
 
 
+_JNP_ELEMWISE_NOUT: types.MappingProxyType[str, NoutSpec] = (
+    types.MappingProxyType({'divmod': 2, 'frexp': 2, 'modf': 2})
+)
 _jnp_linalg = make_jax_namespace(
     jnp.linalg, 'psyre.jax.numpy.linalg', multi_output=ARRAY_LINALG_NOUT
 )
@@ -675,7 +679,7 @@ _jnp_fft = make_jax_namespace(jnp.fft, 'psyre.jax.numpy.fft')
 numpy = make_jax_namespace(
     jnp,
     'psyre.jax.numpy',
-    multi_output=ARRAY_ELEMWISE_NOUT,
+    multi_output=_JNP_ELEMWISE_NOUT,
     submodules={'linalg': _jnp_linalg, 'fft': _jnp_fft},
 )
 nn = make_jax_namespace(jax.nn, 'psyre.jax.nn')

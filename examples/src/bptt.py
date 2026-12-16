@@ -47,7 +47,6 @@ from typing import Any, NamedTuple
 # pylint: disable=g-importing-member,g-multiple-import
 from psyre.common import (
     fby,
-    fby_pytree,
     ifthenelse,
     merge,
     post,
@@ -57,6 +56,7 @@ from psyre.common import (
     when,
     whennot,
 )
+from psyre.common_primitives import fby_pytree
 from psyre.math import tanh
 from psyre.static_stream import (
     StaticWord,

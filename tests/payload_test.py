@@ -78,6 +78,7 @@ from psyre.common import (
     whennot,
 )
 from psyre.equations import psyre_equations
+from psyre.lifting import stack_output_trees
 from psyre.match import case, default, match
 from psyre.optimization import optimize_graph
 from psyre.payload import (
@@ -96,7 +97,6 @@ from psyre.payload import (
     partition_comb_args,
     register_pytree_node,
     safe_scalar_eq,
-    stack_output_trees,
     unregister_pytree_node,
 )
 from psyre.scheduler import Scheduler
@@ -1440,6 +1440,127 @@ class JaxInteropTest(absltest.TestCase):
       return m.out
 
     build_graph(prog, timing=Timing.SYNC)
+
+  def test_payload_stage2_edge_cases_and_pytree_fixes(self):
+    # Nested `Absent`/`Bottom` inside containers rejected at Stage 1 and 2.
+    for bad in ((1, Bottom), [Absent], {'k': Bottom}):
+      with self.assertRaisesRegex(TypeError, 'cannot contain'):
+        Stream.constant(bad)
+
+    @psyre_comb
+    def emit_nested_bottom(x):
+      return (x, Bottom)
+
+    with self.assertRaises(ExceptionGroup) as ctx:
+      Scheduler.run(lambda: emit_nested_bottom(Stream([1])), horizon=1)
+    self.assertIsInstance(ctx.exception.exceptions[0], TypeError)
+    self.assertIn('Bottom', str(ctx.exception.exceptions[0]))
+
+    # `Stream.__setitem__` rejects static callable literals at Stage 1.
+    def bad_setitem_stage1():
+      s = Stream.constant([0])
+      s[0] = len
+      return s
+
+    with self.assertRaisesRegex(TypeError, 'first-order'):
+      build_graph(bad_setitem_stage1)
+
+    # Mutable containers must not fold in `when_selector_matches_const`.
+    self.assertIsNone(when_selector_matches_const(None, [1]))
+    self.assertIsNone(when_selector_matches_const(None, {}))
+
+    # `set`/`frozenset` containing deferred thunks rejected instead of leaking.
+    @psyre_comb
+    def identity(x):
+      return x
+
+    with self.assertRaisesRegex(TypeError, 'Dynamic Stream or thunk'):
+      build_graph(lambda: identity({lambda: Stream(1)}))
+
+    # `BlockHandle` rejected as Stream payload; `_LazyBlockHandle` marked.
+    def check_handles():
+      with automaton() as a:
+        with state('S'):
+          pass
+      with self.assertRaisesRegex(TypeError, 'BlockHandle'):
+        Stream.constant(a)
+      with psyre_equations():
+        with match(Stream(True)) as lm:
+          self.assertTrue(is_block_handle_obj(lm))
+          with case(True):
+            lm.y = Stream(1)
+          with case(False):
+            lm.y = Stream(2)
+      return lm.y
+
+    build_graph(check_handles)
+
+    # Registered PyTrees work in `iter_streams`, `contains_stream`,
+    # `slice_trace_at`, and preserve `OrderedDict` in `stack_output_trees`.
+    @dataclasses.dataclass(frozen=True)
+    class _RegWrap:
+      val: Any
+
+    register_pytree_node(
+        _RegWrap, lambda w: ((w.val,), None), lambda _, xs: _RegWrap(*xs)
+    )
+    try:
+      s = Stream(1)
+      wrapped = _RegWrap((s,))
+      self.assertEqual(list(iter_streams(wrapped)), [s])
+      self.assertTrue(contains_stream(wrapped))
+      self.assertEqual(
+          psyre.slice_trace_at(_RegWrap([10, 20]), 1), _RegWrap(20)
+      )
+    finally:
+      unregister_pytree_node(_RegWrap)
+
+    od_stacked = stack_output_trees(
+        [
+            collections.OrderedDict([('a', 1), ('b', 2)]),
+            collections.OrderedDict([('b', 4), ('a', 3)]),
+        ],
+        lambda xs, _: tuple(xs),
+    )
+    self.assertIsInstance(od_stacked, collections.OrderedDict)
+    self.assertEqual(list(od_stacked.items()), [('a', (1, 3)), ('b', (2, 4))])
+
+    # 0-D object `np.ndarray` holding a `Stream` skips `Stream.__eq__`.
+    if np is not None:
+      def check_obj_arr():
+        s0 = Stream([1, 2])
+        arr = np.empty((), dtype=object)
+        arr[()] = s0
+        self.assertFalse(safe_scalar_eq(arr, 1))
+        return s0
+
+      self.assertEmpty(build_graph(check_obj_arr, optimize=False).nodes)
+
+    # `ml_dtypes.bfloat16` scalar (subclass of `np.generic`) recognized.
+    if np is not None and jnp is not None:
+      bf16 = np.dtype(jnp.bfloat16).type(1.0)
+      self.assertTrue(is_numpy_scalar(bf16))
+      self.assertFalse(is_array_object(bf16))
+
+    # Metaclass `@property def shape(cls)` that raises on class lookup never
+    # crashes `is_array_object` (falls back to instance attrs / hooks).
+    class _RaisingShapeMeta(type):
+
+      @property
+      def shape(cls):
+        raise TypeError('no class-level shape')
+
+    class _MetaArray(metaclass=_RaisingShapeMeta):
+
+      def __init__(self, shape, dtype):
+        self.shape = shape
+        self.dtype = dtype
+
+    class _MetaNonArray(metaclass=_RaisingShapeMeta):
+      pass
+
+    self.assertTrue(is_array_object(_MetaArray((2,), 'int32')))
+    self.assertFalse(is_array_object(_MetaNonArray()))
 
 
 if __name__ == '__main__':

@@ -42,7 +42,7 @@ from psyre.jax.ops import (
     lift,
     make_jax_namespace,
 )
-from psyre.payload import NoutSpec
+from psyre.lifting import NoutSpec
 
 # pylint: enable=g-import-not-at-top,g-importing-member,g-multiple-import
 

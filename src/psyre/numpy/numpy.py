@@ -35,35 +35,33 @@ from psyre.common import (
     is_building,
     make_comb_step_func,
     make_sequ_step_func,
-    push_prefix,
-    require_builder,
     resolve_wrapper_purity,
     unwrap_inst_func,
     validate_positive_int,
 )
-from psyre.payload import (
+from psyre.lifting import (
     ARRAY_LINALG_NOUT,
     LiftedNamespace,
+    make_batch_ops,
+    normalize_arg_axes,
+    resolve_nout,
+    stack_output_trees,
+    validate_axis,
+    validate_optional_axis,
+)
+from psyre.payload import (
     is_callable_target,
     is_from_package,
     is_pure_numpy_func,
     is_stream_obj,
     is_zero_arg_function,
-    make_batch_streams,
-    make_stack_streams,
-    make_unstack_stream,
-    normalize_arg_axes,
     normalize_static_argnames,
     normalize_static_argnums,
     partition_comb_args,
     reject_numpy_inplace_ufunc,
     reject_numpy_mutating_func,
-    resolve_nout,
-    stack_output_trees,
     strip_null_out,
     ufunc_nout,
-    validate_axis,
-    validate_optional_axis,
 )
 
 # pylint: enable=g-import-not-at-top,g-importing-member,g-multiple-import
@@ -477,30 +475,18 @@ def dir_names() -> list[str]:
   return dir(_ROOT)
 
 
-stack_streams = make_stack_streams(
+stack_streams, unstack_stream, batch_streams = make_batch_ops(
     np.stack,
-    make_comb_step_func,
-    emit_comb_node,
-    doc=(
+    np.asarray,
+    np.moveaxis,
+    stack_doc=(
         'Stacks one or more array-valued `Stream`s along `axis` via '
         '`np.stack`.'
     ),
-)
-
-unstack_stream = make_unstack_stream(
-    np.asarray,
-    np.moveaxis,
-    make_comb_step_func,
-    emit_comb_node,
-    doc='Unstacks an array-valued `Stream` into a `size`-tuple of `Stream`s.',
-)
-
-batch_streams = make_batch_streams(
-    unstack_stream,
-    stack_streams,
-    require_builder,
-    push_prefix,
-    doc=(
+    unstack_doc=(
+        'Unstacks an array-valued `Stream` into a `size`-tuple of `Stream`s.'
+    ),
+    batch_doc=(
         'Structural Stage-1 lane expansion instantiating `size` independent '
         'copies of `fn` on unstacked `np.ndarray` `Stream` lanes.'
     ),

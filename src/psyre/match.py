@@ -11,37 +11,34 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Psyre match context manager and shared arm-lowering infrastructure.
+"""Psyre match context manager and shared block/arm output infrastructure.
 
 Provides clocked pattern matching (`match`/`case`/`default`), shared inter-arm
-memory (`last`), and the Stage-1 arm lowering pass (`_lower_arms`) translating
-scoped branches to complementary `when`/`whennot` and `merge` equations
+memory (`last`), and the block/arm records (`BlockContext`, `BlockHandle`,
+`MatchArm`, `ArmRecord`, `active_block`) shared with `psyre.automaton`
 following Lucid Synchrone v3 and Heptagon/BZR (Colaço, Pagano & Pouzet,
-*EMSOFT* 2005).
+*EMSOFT* 2005). Stage-1 arm confinement and lowering live in
+`psyre.arm_lowering`.
 """
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
 import contextlib
+import contextvars
 import dataclasses
 import enum
+import types
 from typing import Any
 
 # pylint: disable=g-importing-member,g-multiple-import
-from psyre.builder import GraphBuilder
 from psyre.common import (
-    ArmRecord,
     ArmScope,
-    BlockContext,
-    BlockHandle,
     CapturedEnv,
-    MatchArm,
     MergeSelector,
     TagKey,
+    UNSET,
     WhenSelector,
-    activate_block_context,
-    active_block,
+    active_builder,
     arm_stack,
-    emit_when as emit_when_node,
     fby,
     is_namedtuple,
     is_thunk,
@@ -50,20 +47,19 @@ from psyre.common import (
     prepare_iterated_n,
     push_arm,
     reject_sentinel,
-    require_open_arm_context,
-    selector_from_norm,
     tag_key,
     when,
 )
-from psyre.graph import Node
 from psyre.payload import (
+    aux_equal,
     contains_stream_or_thunk,
-    decompose_registered_pytree,
+    decompose_container,
+    get_pytree_node,
     is_nan_scalar,
     is_numpy_bool,
     reject_callable,
 )
-from psyre.stream import Stream, resolve_stream, same_stream_or_const
+from psyre.stream import Stream, resolve_stream
 
 # pylint: enable=g-importing-member,g-multiple-import
 
@@ -75,485 +71,180 @@ __all__ = (
 )
 
 
-def _require_arm_scope(
-    port_stack: tuple[ArmScope, ...],
-    req_arms: tuple[ArmScope, ...],
-    label: str,
-    consumer: Node,
-) -> None:
-  """Raises RuntimeError if port_stack does not start with req_arms."""
-  if port_stack[: len(req_arms)] != req_arms:
-    raise RuntimeError(
-        f'{label} cannot escape its case()/state() scope '
-        f'(consumed by {consumer}).'
-    )
+@dataclasses.dataclass(frozen=True)
+class MatchArm:
+  """Descriptor for a single arm of a match() or automaton() block."""
+
+  values: tuple[Any, ...] = ()
+  is_wildcard: bool = False
 
 
-def _check_arm_confinement(builder: GraphBuilder) -> None:
-  """Validates that arm-local streams do not escape their arm scope."""
-  graph = builder.graph
-  confined: list[tuple[Stream, tuple[ArmScope, ...], str]] = [
-      (stream, req_arms, 'Arm-local last()')
-      for stream, req_arms in builder.scoped_lasts
-  ]
-  confined.extend(
-      (node.output, node.arms, 'Arm-local stream')
-      for node in graph.nodes
-      if node.arms
+@dataclasses.dataclass
+class ArmRecord:
+  """Collected transitions, arm scope, and named outputs for a single arm."""
+
+  arm: MatchArm
+  arm_scope: ArmScope
+  strong_transitions: list[Any] = dataclasses.field(default_factory=list)
+  weak_transitions: list[Any] = dataclasses.field(default_factory=list)
+  outputs: dict[str, Any] = dataclasses.field(default_factory=dict)
+  output_envs: dict[str, CapturedEnv] = dataclasses.field(default_factory=dict)
+  arm_env: CapturedEnv | None = None
+  reset_thunk: Any = None
+  reset_stream: Any = None
+
+
+@dataclasses.dataclass
+class BlockContext:
+  """Active Stage-1 construction state for a match() or automaton() block."""
+
+  kind: str
+  enclosing_env: CapturedEnv
+  active_selector: Any = None
+  init: Any = UNSET
+  s_stream: Any = None
+  r_stream: Any = None
+  ns_stream: Any = None
+  nr_stream: Any = None
+  claimed_tags: list[Any] = dataclasses.field(default_factory=list)
+  has_wildcard: bool = False
+  arm_records: list[ArmRecord] = dataclasses.field(default_factory=list)
+  active_arm: ArmRecord | None = None
+  unconsumed_unless: list[Any] = dataclasses.field(default_factory=list)
+  default_outputs: dict[str, Any] = dataclasses.field(default_factory=dict)
+  default_output_envs: dict[str, CapturedEnv] = dataclasses.field(
+      default_factory=dict
   )
-  if not confined:
-    return
-  output_ids = {s.id for s in graph.output_streams()}
-  for stream, req_arms, label in confined:
-    if stream.id in output_ids:
+  merged_outputs: dict[str, Any] = dataclasses.field(default_factory=dict)
+  finalized: bool = False
+
+
+active_block: contextvars.ContextVar[BlockContext | None] = (
+    contextvars.ContextVar('psyre_active_block', default=None)
+)
+
+_BLOCK_HANDLE_RESERVED_ATTRS = frozenset({'keys', 'items', 'values', 'get'})
+
+
+class BlockHandle(Mapping[str, Any]):
+  """Namespace binding per-arm outputs and exposing merged output Streams."""
+
+  _psyre_is_block_handle: bool = True
+  _ctx: BlockContext
+
+  def __init__(self, ctx: BlockContext):
+    super().__setattr__('_ctx', ctx)
+
+  def __getattr__(self, name: str) -> Any:
+    ctx = self._ctx
+    if ctx.finalized:
+      if ctx.kind == 'automaton' and name == 'state':
+        return ctx.s_stream
+      if name in ctx.merged_outputs:
+        return ctx.merged_outputs[name]
+      raise AttributeError(f'{ctx.kind}() handle has no output {name!r}.')
+    if ctx.kind == 'automaton' and name == 'state':
+      raise AttributeError(
+          "Automaton 'state' stream is not finalized until the automaton() "
+          'block exits; wrap forward references in lambda: ...'
+      )
+    raise AttributeError(
+        f'Output {name!r} is not finalized until the {ctx.kind}() block exits; '
+        'wrap forward references in lambda: ...'
+    )
+
+  def __setattr__(self, name: str, value: Any) -> None:
+    ctx = self._ctx
+    if name.startswith('_') or name in _BLOCK_HANDLE_RESERVED_ATTRS:
+      raise AttributeError(
+          f'Attribute {name!r} is reserved on {ctx.kind}() handles.'
+      )
+    if ctx.kind == 'automaton' and name == 'state':
+      raise AttributeError(
+          "Attribute 'state' is reserved on automaton() handles (read-only "
+          'active state stream).'
+      )
+    if ctx.finalized:
+      raise AttributeError(
+          f'Cannot assign output {name!r} after {ctx.kind}() block has exited.'
+      )
+    arm_fn = 'case()' if ctx.kind == 'match' else 'state()'
+    if active_block.get() is not ctx:
       raise RuntimeError(
-          f'{label} cannot escape its case()/state() scope '
-          'via return or program output.'
+          f'Cannot assign output {name!r} on enclosing {ctx.kind}() handle '
+          'from another block.'
       )
-    for consumer in graph.consumers(stream):
-      merge_stacks = consumer.merge_arms
-      c_arms = consumer.arms
-      for port_idx, in_s in enumerate(consumer.inputs):
-        if in_s is not stream:
-          continue
-        has_merge = (
-            merge_stacks is not None and 0 < port_idx <= len(merge_stacks)
-        )
-        _require_arm_scope(
-            merge_stacks[port_idx - 1] if has_merge else c_arms,
-            req_arms,
-            label,
-            consumer,
-        )
-      for r_idx, r_s in enumerate(consumer.resets):
-        if r_s is stream:
-          _require_arm_scope(
-              consumer.arms_at_reset(r_idx), req_arms, label, consumer
-          )
-
-
-_StepKey = tuple[int, bool, frozenset[TagKey], bool]
-
-
-def _streams_differ(
-    a: Sequence[Stream], b: Sequence[Stream]
-) -> bool:
-  """Returns True if two stream sequences differ in length or stream identity."""
-  return len(a) != len(b) or any(x is not y for x, y in zip(a, b))
-
-
-def _lower_arms(builder: GraphBuilder) -> None:
-  """Lowers enclosing-clock arm inputs and resets to `when` subclock nodes."""
-  graph = builder.graph
-  # Three passes over the finalized (thunk-resolved) Stage-1 graph:
-  #   1. Instantaneous DFS over initial nodes, sampling slower-clock inputs via
-  #      `when`/`whennot` (`when_cache`) and anchoring each subclocked stateful
-  #      node with `base_false` when no reset carries its full arm depth.
-  #   2. Delayed back-edges of `fby` (`inputs[1]`) and `pre` (`inputs[0]`),
-  #      deferred until Pass 1 records `stream_steps` for every node.
-  #   3. Nested `ArmScope` condition alignment so `node.arms` stays synced with
-  #      inner `merge` selector streams after `optimize_graph` folds.
-  if not any(node.arms or node.merge_arms for node in graph.nodes):
-    return
-
-  def resolve_scope_cond(scope: ArmScope) -> Stream:
-    scope.cond = resolve_stream(scope.cond)
-    return scope.cond
-
-  def _steps_prefix(
-      a: tuple[_StepKey, ...], b: tuple[_StepKey, ...]
-  ) -> bool:
-    return len(a) <= len(b) and b[: len(a)] == a
-
-  def selector_step(
-      sel_s: Stream,
-      selector: WhenSelector | None,
-      *,
-      op: str = 'when',
-      base_steps: tuple[_StepKey, ...] = (),
-  ) -> _StepKey | None:
-    def can_unwrap_when(prod: Node) -> bool:
-      payload = prod.inputs[1]
-      prod_steps = stream_steps.get(prod.output.id)
-      return (
-          prod_steps is not None
-          and _steps_prefix(prod_steps, base_steps)
-          and (
-              not graph.is_polymorphic_static(payload)
-              or payload.is_one_periodic
-          )
+    if ctx.active_arm is None:
+      if not ctx.arm_records:
+        ctx.default_outputs[name] = value
+        ctx.default_output_envs[name] = CapturedEnv.capture()
+        return
+      raise RuntimeError(
+          f'Output {name!r} must be assigned inside a {arm_fn} block of '
+          f'{ctx.kind}() (or before the first {arm_fn} as a block default).'
       )
+    ctx.active_arm.outputs[name] = value
+    ctx.active_arm.output_envs[name] = CapturedEnv.capture()
 
-    def can_unwrap_node(prod: Node) -> bool:
-      prod_steps = stream_steps.get(prod.output.id)
-      return prod_steps is not None and _steps_prefix(prod_steps, base_steps)
-
-    def can_unwrap_poly(sel: Stream, prod: Node) -> bool:
-      return (
-          stream_steps.get(prod.output.id) == base_steps
-          or not graph.is_polymorphic_static(sel)
-          or sel.is_one_periodic
+  def _finalized_outputs(self) -> dict[str, Any]:
+    ctx = self._ctx
+    if not ctx.finalized:
+      raise RuntimeError(
+          f'{ctx.kind}() handle cannot be returned before its block exits.'
       )
+    return ctx.merged_outputs
 
-    resolved = graph.resolve_clock_selector_step(
-        sel_s,
-        selector,
-        op=op,
-        can_unwrap_when=can_unwrap_when,
-        can_unwrap_node=can_unwrap_node,
-        can_unwrap_poly=can_unwrap_poly,
+  def __getitem__(self, name: str) -> Any:
+    return self._finalized_outputs()[name]
+
+  def __iter__(self) -> Iterator[str]:
+    return iter(self._finalized_outputs())
+
+  def __len__(self) -> int:
+    return len(self._finalized_outputs())
+
+
+def block_active_arm_outputs(handle: BlockHandle) -> Mapping[str, Any] | None:
+  """Returns a read-only view of the currently open arm's outputs, or None."""
+  arm = handle._ctx.active_arm  # pylint: disable=protected-access
+  return None if arm is None else types.MappingProxyType(arm.outputs)
+
+
+def block_merged_outputs(handle: BlockHandle) -> Mapping[str, Any]:
+  """Returns a read-only view of `handle`'s merged outputs without raising."""
+  return types.MappingProxyType(handle._ctx.merged_outputs)  # pylint: disable=protected-access
+
+
+@contextlib.contextmanager
+def activate_block_context(ctx: BlockContext) -> Iterator[BlockHandle]:
+  """Activates `ctx` on `active_block` and yields its `BlockHandle`."""
+  handle = BlockHandle(ctx)
+  block_token = active_block.set(ctx)
+  try:
+    yield handle
+  finally:
+    active_block.reset(block_token)
+
+
+def require_open_arm_context(expected_kind: str, caller: str) -> BlockContext:
+  """Returns the enclosing BlockContext for case(), default(), or state()."""
+  ctx = active_block.get()
+  article = 'an' if expected_kind == 'automaton' else 'a'
+  if ctx is None or ctx.kind != expected_kind:
+    hint = (
+        'use state() inside automaton()'
+        if expected_kind == 'match'
+        else 'use case() or default() inside match()'
     )
-    if resolved is None:
-      return None
-    canon_s, norm, _ = resolved
-    return (canon_s.id, *norm)
-
-  def scopes_to_steps(scopes: Sequence[ArmScope]) -> tuple[_StepKey, ...]:
-    acc: list[_StepKey] = []
-    for scope in scopes:
-      step = selector_step(
-          resolve_scope_cond(scope), scope.selector, base_steps=tuple(acc)
-      )
-      if step is not None:
-        acc.append(step)
-    return tuple(acc)
-
-  def compute_node_steps(
-      node: Node,
-      inputs: Sequence[Stream],
-      resets: Sequence[Stream],
-  ) -> tuple[_StepKey, ...]:
-    # Zero-input stateless nodes carry no input to emit `Absent`, so they run
-    # on `BASE_CLOCK` and are sampled downstream.
-    arm_steps = (
-        scopes_to_steps(node.arms) if (node.is_stateful or inputs) else ()
+    raise RuntimeError(
+        f'{caller} can only be used directly inside {article} '
+        f'{expected_kind}() block ({hint}).'
     )
-    if node.is_primitive('buffer') and len(inputs) >= 3:
-      ip_s, op_s = inputs[1], inputs[2]
-      if not graph.is_polymorphic_static(op_s):
-        op_steps = stream_steps.get(op_s.id, ())
-        if len(arm_steps) > len(op_steps) and _steps_prefix(
-            op_steps, arm_steps
-        ):
-          op_steps = arm_steps
-      elif not graph.is_polymorphic_static(ip_s):
-        op_steps = stream_steps.get(ip_s.id, ())
-        if len(arm_steps) > len(op_steps) and _steps_prefix(
-            op_steps, arm_steps
-        ):
-          op_steps = arm_steps
-      else:
-        op_steps = arm_steps
-        if resets:
-          rst_steps = [
-              r_steps
-              for r in resets
-              if not graph.is_polymorphic_static(r)
-              and len(r_steps := stream_steps.get(r.id, ())) > len(op_steps)
-              and r_steps[: len(op_steps)] == op_steps
-          ]
-          if rst_steps:
-            op_steps = max(rst_steps, key=len)
-      extra_step = selector_step(op_s, None, base_steps=op_steps)
-      return op_steps if extra_step is None else op_steps + (extra_step,)
-    base_steps = arm_steps
-    has_concrete_input = False
-    for h in node.rate_inputs():
-      if not graph.is_polymorphic_static(h):
-        has_concrete_input = True
-        h_steps = stream_steps.get(h.id, ())
-        if len(h_steps) > len(base_steps):
-          base_steps = h_steps
-    if not has_concrete_input and node.is_stateful and resets:
-      rst_steps = [
-          r_steps
-          for r in resets
-          if not graph.is_polymorphic_static(r)
-          and len(r_steps := stream_steps.get(r.id, ())) > len(base_steps)
-          and r_steps[: len(base_steps)] == base_steps
-      ]
-      if rst_steps:
-        base_steps = max(rst_steps, key=len)
-    extra_step: _StepKey | None = None
-    if node.is_primitive('when', 'whennot') and inputs:
-      extra_step = selector_step(
-          inputs[0],
-          node.kwargs.get('selector'),
-          op=node.op,
-          base_steps=base_steps,
-      )
-    return base_steps if extra_step is None else base_steps + (extra_step,)
-
-  initial_nodes = list(graph.nodes)
-  stream_steps: dict[int, tuple[_StepKey, ...]] = {}
-  # Pass 0: propagate `stream_steps` across all `rate_inputs()` (including
-  # delayed `fby`/`pre` edges) to a fixed point so forward-thunk subclocked
-  # state nodes created before their producers get exact steps before Pass 1.
-  for _ in range(len(initial_nodes) + 2):
-    steps_changed = False
-    for node in initial_nodes:
-      nxt = compute_node_steps(node, node.inputs, node.resets)
-      if stream_steps.get(node.output.id) != nxt:
-        stream_steps[node.output.id] = nxt
-        steps_changed = True
-    if not steps_changed:
-      break
-
-  when_cache: dict[
-      tuple[int, tuple[_StepKey, ...]],
-      list[tuple[Any, Stream, tuple[str, ...], Stream]],
-  ] = {}
-  base_false: Stream | None = None
-  visited: set[int] = set()
-
-  def visit_stream(s: Stream) -> None:
-    prod = graph.producer(s)
-    if prod is not None and prod.id not in visited:
-      visit(prod)
-
-  def emit_when(
-      arm: ArmScope,
-      norm_sel: tuple[bool, frozenset[TagKey], bool],
-      val_stream: Stream,
-      arm_prefix: tuple[ArmScope, ...],
-      raw_pfxs: tuple[tuple[str, int], ...],
-      raw_scopes: tuple[tuple[int, int], ...] = (),
-  ) -> Stream:
-    raw_cond = resolve_scope_cond(arm)
-    visit_stream(raw_cond)
-    cond_s = (
-        lower_stream(raw_cond, arm_prefix, raw_pfxs, raw_scopes)
-        if arm_prefix
-        else raw_cond
+  if ctx.active_arm is not None:
+    raise RuntimeError(
+        f'Nested {caller} requires an inner {expected_kind}() block.'
     )
-    pfx_names = tuple(p for p, _ in raw_pfxs)
-    scope_ids = tuple(sid for sid, _ in raw_scopes)
-    bucket = when_cache.setdefault((cond_s.id, scopes_to_steps(arm_prefix)), [])
-    for c_sel, c_val, c_pfxs, c_scopes, c_out in bucket:
-      if (
-          c_sel == norm_sel
-          and c_pfxs == pfx_names
-          and c_scopes == scope_ids
-          and same_stream_or_const(c_val, val_stream)
-      ):
-        return c_out
-    sel_obj = selector_from_norm(norm_sel, fallback=arm.selector)
-    with CapturedEnv(
-        arms=arm_prefix, prefixes=raw_pfxs, node_scopes=raw_scopes
-    ).restore():
-      prev_len = len(graph.nodes)
-      out_stream = emit_when_node(cond_s, val_stream, sel_obj)
-      builder.resolve_pending_nodes(prev_len, resolve_stream)
-      stream_steps[out_stream.id] = scopes_to_steps((*arm_prefix, arm))
-      bucket.append((norm_sel, val_stream, pfx_names, scope_ids, out_stream))
-      return out_stream
-
-  def lower_stream(
-      stream: Stream,
-      target_arms: tuple[ArmScope, ...],
-      raw_pfxs: tuple[tuple[str, int], ...],
-      raw_scopes: tuple[tuple[int, int], ...] = (),
-  ) -> Stream:
-    if graph.is_polymorphic_static(stream):
-      return stream
-    visit_stream(stream)
-    steps = stream_steps.get(stream.id, ())
-    active_arms: list[tuple[int, ArmScope, _StepKey]] = []
-    acc_steps: list[_StepKey] = []
-    for idx, arm in enumerate(target_arms):
-      step = selector_step(
-          resolve_scope_cond(arm), arm.selector, base_steps=tuple(acc_steps)
-      )
-      if step is not None:
-        acc_steps.append(step)
-        active_arms.append((idx, arm, step))
-    target_steps = tuple(acc_steps)
-    d = len(steps)
-    if d < len(target_steps) and target_steps[:d] == steps:
-      prod = graph.producer(stream)
-      prod_pfxs = prod.prefixes if prod is not None else ()
-      prod_scopes = prod.node_scopes if prod is not None else ()
-      for idx, arm, _ in active_arms[d:]:
-        # Keep the synthetic `when` node placed inside the narrowest enclosing
-        # visualization hierarchy shared by the consumer (`raw_pfxs`) and either
-        # the arm or producer (`prod_pfxs`).
-        arm_pfxs = (
-            tuple(p for p in arm.prefixes if p in raw_pfxs) or arm.prefixes
-        )
-        if (
-            len(prod_pfxs) > len(arm_pfxs)
-            and raw_pfxs[: len(prod_pfxs)] == prod_pfxs
-        ):
-          arm_pfxs = prod_pfxs
-        arm_scopes = (
-            tuple(sc for sc in arm.node_scopes if sc in raw_scopes)
-            or arm.node_scopes
-        )
-        if (
-            len(prod_scopes) > len(arm_scopes)
-            and raw_scopes[: len(prod_scopes)] == prod_scopes
-        ):
-          arm_scopes = prod_scopes
-        raw_cond = resolve_scope_cond(arm)
-        norm_arm = graph.normalize_when_selector(raw_cond, arm.selector)
-        stream = emit_when(
-            arm,
-            norm_arm,
-            stream,
-            target_arms[:idx],
-            arm_pfxs,
-            arm_scopes,
-        )
-    return stream
-
-  def visit(node: Node) -> None:
-    nonlocal base_false
-    if node.id in visited:
-      return
-    visited.add(node.id)
-
-    node_arms = node.arms
-    merge_stacks = node.merge_arms
-    raw_pfxs = node.prefixes
-    raw_scopes = node.node_scopes
-    for s in node.instantaneous_input_streams():
-      visit_stream(s)
-
-    orig_inputs = node.inputs
-    new_inputs = list(orig_inputs)
-    if merge_stacks is not None and node.is_primitive('merge'):
-      if new_inputs:
-        new_inputs[0] = lower_stream(
-            new_inputs[0], node_arms, raw_pfxs, raw_scopes
-        )
-      for arm_idx, arm_stack_entry in enumerate(merge_stacks):
-        port = arm_idx + 1
-        if port < len(new_inputs):
-          new_inputs[port] = lower_stream(
-              new_inputs[port], arm_stack_entry, raw_pfxs, raw_scopes
-          )
-    elif node_arms and not (
-        node.is_primitive('pre')
-        or (
-            node.is_primitive('shift_reg')
-            and int(node.kwargs.get('stages', 1)) >= 1
-        )
-    ):
-      inst_len = 1 if node.is_primitive('fby') else len(new_inputs)
-      for i in range(min(inst_len, len(new_inputs))):
-        new_inputs[i] = lower_stream(
-            new_inputs[i], node_arms, raw_pfxs, raw_scopes
-        )
-
-    new_resets: list[Stream] = []
-    if node.is_stateful and (node.resets or node_arms):
-      has_full_depth = False
-      for r_idx, r_s in enumerate(node.resets):
-        r_arms = node.arms_at_reset(r_idx)
-        r_pfxs = node.prefixes_at_reset(r_idx)
-        r_scopes = node.scopes_at_reset(r_idx)
-        new_resets.append(lower_stream(r_s, r_arms, r_pfxs, r_scopes))
-        has_full_depth = has_full_depth or (
-            not graph.is_polymorphic_static(r_s)
-            and len(r_arms) == len(node_arms)
-        )
-      if node_arms and not has_full_depth and scopes_to_steps(node_arms):
-        # Anchor activation-clock cadence on stateful subclocked nodes so
-        # `Scheduler` delivers `Absent` (SYNC) / finite EOF (ASYNC) even when
-        # all user resets live on outer clocks or are polymorphic static.
-        if base_false is None:
-          base_false = Stream(False)
-          graph.pin_base_clock(base_false)
-        new_resets.append(
-            lower_stream(base_false, node_arms, raw_pfxs, raw_scopes)
-        )
-
-    if _streams_differ(new_inputs, orig_inputs) or _streams_differ(
-        new_resets, node.resets
-    ):
-      graph.rewire_node(
-          node, inputs=tuple(new_inputs), resets=tuple(new_resets)
-      )
-
-    stream_steps[node.output.id] = compute_node_steps(
-        node, orig_inputs, new_resets
-    )
-
-  # Pass 1: lower instantaneous inputs/resets in topological-like DFS order.
-  for node in initial_nodes:
-    visit(node)
-
-  # Pass 2: lower delayed inputs of `fby`, `pre`, and `shift_reg(stages >= 1)`:
-  for node in initial_nodes:
-    if not node.arms:
-      continue
-    if node.is_primitive('fby'):
-      delayed_port = 1
-    elif node.is_primitive('pre') or (
-        node.is_primitive('shift_reg')
-        and int(node.kwargs.get('stages', 1)) >= 1
-    ):
-      delayed_port = 0
-    else:
-      continue
-    if delayed_port >= len(node.inputs):
-      continue
-    delayed_s = node.inputs[delayed_port]
-    delayed_new = lower_stream(
-        delayed_s, node.arms, node.prefixes, node.node_scopes
-    )
-    if delayed_new is not delayed_s:
-      new_inputs = list(node.inputs)
-      new_inputs[delayed_port] = delayed_new
-      graph.rewire_node(node, inputs=tuple(new_inputs), resets=node.resets)
-
-  # Pass 3: lower nested dynamic `ArmScope` selectors onto their enclosing arm
-  # prefix clocks so later optimizations (such as folding
-  # `when(Stream(True), seq)` to polymorphic `seq`) keep `node.arms` aligned
-  # with the corresponding inner `merge` selector stream.
-  scope_cache: dict[ArmScope, ArmScope] = {}
-  node_idx = 0
-  while node_idx < len(graph.nodes):
-    node = graph.nodes[node_idx]
-    node_idx += 1
-    if len(node.arms) <= 1:
-      continue
-    orig_arms = node.arms
-    new_arms: list[ArmScope] = [orig_arms[0]]
-    arms_changed = False
-    for idx in range(1, len(orig_arms)):
-      scope = orig_arms[idx]
-      cached = scope_cache.get(scope)
-      if cached is None:
-        raw_cond = resolve_scope_cond(scope)
-        cond_s = lower_stream(
-            raw_cond, orig_arms[:idx], scope.prefixes, scope.node_scopes
-        )
-        cached = (
-            scope
-            if cond_s is raw_cond
-            else dataclasses.replace(scope, cond=cond_s)
-        )
-        scope_cache[scope] = cached
-      if cached is not scope:
-        arms_changed = True
-      new_arms.append(cached)
-    if arms_changed:
-      node.arms = tuple(new_arms)
-
-  # All arm merges have been lowered to explicit `when`/`whennot` nodes; clear
-  # temporary `merge_arms` stacks so finalized nodes drop stale references.
-  for node in graph.nodes:
-    node.merge_arms = None
-
-
-def _on_finalize(builder: GraphBuilder) -> None:
-  """Validates arm confinement and lowers arm inputs/resets to `when`."""
-  _check_arm_confinement(builder)
-  _lower_arms(builder)
-
-
-GraphBuilder.on_finalize = _on_finalize
+  return ctx
 
 
 def validate_discrete_tag(tag: Any, caller: str) -> None:
@@ -622,7 +313,7 @@ def last(
   with last_env.restore():
     mem_stream = fby(init, source, n=n, name=name)
   if caller_arms != last_env.arms and (
-      curr_builder := GraphBuilder.current()
+      curr_builder := active_builder.get()
   ) is not None:
     curr_builder.scoped_lasts.append((mem_stream, caller_arms))
   return mem_stream
@@ -712,13 +403,18 @@ def merge_arm_outputs(
       is_boolean=False, arms=arm_map, default_index=default_idx
   )
   out_stream = merge(selector_stream, *arm_streams, lookup=lookup, name=name)
-  if (curr_builder := GraphBuilder.current()) is not None:
+  if (curr_builder := active_builder.get()) is not None:
     merge_node = curr_builder.graph.producer(out_stream)
     if merge_node is not None:
       merge_node.merge_arms = tuple(
           encl_arms + (scope,) for scope in arm_scopes
       )
   return out_stream
+
+
+def _is_mergeable_tree(val: Any) -> bool:
+  """Returns True when `val` is a tuple, NamedTuple, or registered PyTree."""
+  return isinstance(val, tuple) or get_pytree_node(type(val)) is not None
 
 
 def _merge_arm_values(
@@ -733,23 +429,40 @@ def _merge_arm_values(
 ) -> Any:
   """Validates and recursively merges an output attribute across all arms."""
   first = arm_values[0]
-  if isinstance(first, tuple):
+  if _is_mergeable_tree(first):
     cls: Any = type(first)
-    is_nt = is_namedtuple(first)
-    if {type(val) for val in arm_values} != {cls} or any(
-        len(val) != len(first) for val in arm_values
+    first_parts = decompose_container(first, include_slice=False)
+    assert first_parts is not None
+    rebuild, aux, first_children = first_parts
+    decomposed = [
+        decompose_container(val, include_slice=False)
+        if type(val) is cls  # pylint: disable=unidiomatic-typecheck
+        else None
+        for val in arm_values
+    ]
+    if any(
+        d is None
+        or d[0] != rebuild
+        or not aux_equal(d[1], aux)
+        or len(d[2]) != len(first_children)
+        for d in decomposed
     ):
-      kind = 'NamedTuple' if is_nt else 'tuple'
+      if is_namedtuple(first):
+        kind = 'NamedTuple'
+      elif isinstance(first, tuple):
+        kind = 'tuple'
+      else:
+        kind = f'{cls.__name__} PyTree'
       raise ValueError(
-          f'All {construct}() arms must assign matching {kind} types of '
-          f'identical length to {out_name!r}.'
+          f'All {construct}() arms must assign matching {kind} structures '
+          f'to {out_name!r}.'
       )
     suffixes = (
         first._fields  # pylint: disable=protected-access
-        if is_nt
-        else (str(i) for i in range(len(first)))
+        if is_namedtuple(first)
+        else (str(i) for i in range(len(first_children)))
     )
-    merged = (
+    merged = tuple(
         _merge_arm_values(
             f'{out_name}_{sfx}',
             selector_stream,
@@ -759,43 +472,12 @@ def _merge_arm_values(
             arm_scopes=arm_scopes,
             arm_envs=arm_envs,
         )
-        for sfx, col in zip(suffixes, zip(*arm_values))
-    )
-    return cls(*merged) if is_nt else tuple(merged)
-  reg_first = decompose_registered_pytree(first)
-  if reg_first is not None:
-    cls, first_children, aux, unflatten_fn = reg_first
-    decomposed = [decompose_registered_pytree(val) for val in arm_values]
-    if any(
-        d is None
-        or d[0] is not cls
-        or d[2] != aux
-        or len(d[1]) != len(first_children)
-        for d in decomposed
-    ):
-      raise ValueError(
-          f'All {construct}() arms must assign matching {cls.__name__} PyTree '
-          f'structures to {out_name!r}.'
-      )
-    merged = tuple(
-        _merge_arm_values(
-            f'{out_name}_{i}',
-            selector_stream,
-            arms,
-            col,
-            construct=construct,
-            arm_scopes=arm_scopes,
-            arm_envs=arm_envs,
-        )
-        for i, col in enumerate(
-            zip(*(d[1] for d in decomposed if d is not None))
+        for sfx, col in zip(
+            suffixes, zip(*(d[2] for d in decomposed if d is not None))
         )
     )
-    return unflatten_fn(aux, merged)
-  if any(
-      isinstance(val, tuple) or decompose_registered_pytree(val) is not None
-      for val in arm_values
-  ):
+    return rebuild(aux, merged)
+  if any(_is_mergeable_tree(val) for val in arm_values):
     raise ValueError(
         f'Inconsistent {construct}() arms for {out_name!r}: mixing scalar '
         'Stream and structured values.'
@@ -837,6 +519,7 @@ def finalize_named_outputs(
     if actual_set != expected_set:
       missing = [key for key in expected_keys if key not in actual_set]
       extra = [key for key in rec.outputs if key not in expected_set]
+
       def _arm_desc(arm: MatchArm) -> str:
         return (
             'default()'

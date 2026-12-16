@@ -26,13 +26,11 @@ structurally in `O(|DAG|)` time.
 from __future__ import annotations
 
 import bisect
-import collections
 from collections.abc import (
     AsyncGenerator,
     Callable,
     Iterable,
     Iterator,
-    Mapping,
 )
 import itertools
 import struct
@@ -50,6 +48,7 @@ from psyre.payload import (
     exact_value_key,
     is_array_object,
     is_lazy_thunk_obj,
+    is_mutable_container,
     is_nan_scalar,
     is_numpy_scalar,
     is_stream_obj,
@@ -62,8 +61,6 @@ from psyre.payload import (
 
 _STATIC_STREAM_STEP_ATTR = '_psyre_static_stream'
 MAX_WORD_LENGTH = (1 << 31) - 1
-
-_MUTABLE_CONTAINERS = (list, set, Mapping, bytearray, collections.deque)
 
 
 def _format_atom_str(value: Any) -> str:
@@ -144,7 +141,7 @@ def same_const_value(av: Any, bv: Any) -> bool:
     ):
       return same_const_value(av.item(), bv.item())
     return av is bv
-  if isinstance(av, _MUTABLE_CONTAINERS) or hasattr(type(av), '__setitem__'):
+  if is_mutable_container(av):
     return av is bv
   return _safe_eq(av, bv) and zero_sign_key(av) == zero_sign_key(bv)
 

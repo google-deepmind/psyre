@@ -59,11 +59,11 @@ from psyre.jax.ops import (
 )
 from psyre.payload import (
     CALL_PLAN_KWARG,
-    ContainerTemplate,
     DynamicSlot,
     is_array_object,
     is_int_axis,
     is_numpy_scalar,
+    iter_plan_slots,
     materialize_comb_call,
     normalize_static_argnames,
     normalize_static_argnums,
@@ -141,14 +141,6 @@ def jit(
   )
 
 
-def _iter_dynamic_slots(item: Any) -> Iterable[int]:
-  if isinstance(item, DynamicSlot):
-    yield item.index
-  elif isinstance(item, ContainerTemplate):
-    for child in item.children:
-      yield from _iter_dynamic_slots(child)
-
-
 def _host_scalar_stream_ids(graph: Graph) -> frozenset[int]:
   """Returns stream IDs that must remain host Python values, not jax.Array."""
   host_ids: set[int] = set()
@@ -172,7 +164,7 @@ def _host_scalar_stream_ids(graph: Graph) -> frozenset[int]:
       plan = nd.kwargs.get(CALL_PLAN_KWARG)
       if plan is not None:
         if len(plan.args_template) >= 2:
-          for slot_idx in _iter_dynamic_slots(plan.args_template[1]):
+          for slot_idx in iter_plan_slots(plan.args_template[1]):
             seed(nd.inputs[slot_idx])
       elif len(nd.inputs) >= 2:
         seed(nd.inputs[1])

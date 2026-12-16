@@ -77,7 +77,7 @@ from psyre.jax.transforms import (
     value_and_grad,
     vmap,
 )
-from psyre.payload import LiftedNamespace
+from psyre.lifting import LiftedNamespace
 
 # pylint: enable=g-importing-member,g-multiple-import
 

@@ -45,8 +45,6 @@ from psyre.common import (
     force_thunk,
     is_thunk,
     make_comb_step_func,
-    push_prefix,
-    require_builder,
     unwrap_inst_func,
     validate_positive_int,
 )
@@ -69,15 +67,13 @@ from psyre.jax.ops import (
     read_wrapper_nout_spec,
     unwrap_jax_fn,
 )
+from psyre.lifting import make_batch_ops
 from psyre.payload import (
     is_array_object,
     is_callable_target,
     is_dynamic_leaf,
     is_int_axis,
     is_numpy_scalar,
-    make_batch_streams,
-    make_stack_streams,
-    make_unstack_stream,
     materialize_comb_call,
     partition_comb_args,
 )
@@ -102,38 +98,23 @@ def _jax_stack(vals: Sequence[Any], axis: int = 0) -> Any:
   return jnp.stack(vals, axis=axis)
 
 
-stack_streams = make_stack_streams(
+stack_streams, unstack_stream, batch_streams = make_batch_ops(
     _jax_stack,
-    make_jax_step_func,
-    emit_comb_node,
-    doc=(
+    jnp.asarray,
+    jnp.moveaxis,
+    make_step_fn=make_jax_step_func,
+    is_custom_fn=is_hival,
+    custom_slice_fn=slice_hival_axis,
+    error_cls=BatchError,
+    stack_doc=(
         'Stacks one or more `jax.Array` or `HiType` `Stream`s along `axis` '
         '(via `jnp.stack` or registered/generic HiJAX stacking).'
     ),
-)
-
-
-unstack_stream = make_unstack_stream(
-    jnp.asarray,
-    jnp.moveaxis,
-    make_jax_step_func,
-    emit_comb_node,
-    is_custom_fn=is_hival,
-    custom_slice_fn=slice_hival_axis,
-    doc=(
+    unstack_doc=(
         'Unstacks a `jax.Array` or `HiType` `Stream` into a `size`-tuple '
         'of lane `Stream`s along `axis`.'
     ),
-)
-
-
-batch_streams = make_batch_streams(
-    unstack_stream,
-    stack_streams,
-    require_builder,
-    push_prefix,
-    error_cls=BatchError,
-    doc=(
+    batch_doc=(
         'Structural Stage-1 lane expansion instantiating `size` independent '
         'copies of `fn` on unstacked `jax.Array` or `HiType` `Stream` lanes. '
         'Supports arbitrary heterogeneous per-lane clocks, automata, and '

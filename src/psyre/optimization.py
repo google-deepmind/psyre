@@ -21,8 +21,7 @@ clock polymorphism and synchronous/asynchronous equivalence (Halbwachs et al.,
 """
 
 import collections
-from collections.abc import Iterable, Iterator, Mapping, Sequence
-import dataclasses
+from collections.abc import Iterable, Iterator, Sequence
 import types
 from typing import Any
 
@@ -76,10 +75,9 @@ def _same_kwarg_value(a: Any, b: Any) -> bool:
         and _same_kwarg_value(a.aux, b.aux)
         and _same_kwarg_value(a.children, b.children)
     )
-  if isinstance(a, payload.PlanNode):
-    return all(
-        _same_kwarg_value(getattr(a, field.name), getattr(b, field.name))
-        for field in dataclasses.fields(a)
+  if isinstance(a, payload.PyTreeSpec):
+    return a.num_leaves == b.num_leaves and _same_kwarg_value(
+        a.template, b.template
     )
   if isinstance(a, slice):
     return (
@@ -1434,6 +1432,8 @@ def _cse_value_key(val: Any) -> Any:
         _cse_value_key(val.aux),
         _cse_value_key(val.children),
     )
+  if isinstance(val, payload.PyTreeSpec):
+    return (val_type, val.num_leaves, _cse_value_key(val.template))
   if val_type is types.MappingProxyType:
     return (
         val_type,
@@ -1460,9 +1460,7 @@ def _cse_value_key(val: Any) -> Any:
     ):
       return (val_type, dtype, _cse_value_key(val.item()))
     return (val_type, id(val))
-  if isinstance(
-      val, (list, set, Mapping, bytearray, collections.deque)
-  ) or hasattr(val_type, '__setitem__'):
+  if payload.is_mutable_container(val):
     return (val_type, id(val))
   try:
     return (val_type, hash(val))

@@ -620,14 +620,6 @@ class _WriteEdge:
   is_self: bool
 
 
-def _iter_slots(tmpl: Any) -> Iterator[int]:
-  if isinstance(tmpl, payload.DynamicSlot):
-    yield tmpl.index
-  elif isinstance(tmpl, payload.ContainerTemplate):
-    for child in tmpl.children:
-      yield from _iter_slots(child)
-
-
 def _format_key(key: Any) -> str:
   """Formats a `Stream.__setitem__` key concisely for schematic labels."""
   if isinstance(key, slice):
@@ -666,8 +658,8 @@ def _parse_setitem_node(node: graph_lib.Node) -> _SetitemInfo | None:
     key_tmpl, val_tmpl = payload.DynamicSlot(1), payload.DynamicSlot(2)
   else:
     return None
-  key_ports = tuple(_iter_slots(key_tmpl))
-  val_ports = tuple(_iter_slots(val_tmpl))
+  key_ports = tuple(payload.iter_plan_slots(key_tmpl))
+  val_ports = tuple(payload.iter_plan_slots(val_tmpl))
   if isinstance(key_tmpl, payload.DynamicSlot):
     key_obj: Any = _DYN_PLACEHOLDER
   elif isinstance(key_tmpl, payload.ContainerTemplate):

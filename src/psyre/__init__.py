@@ -128,7 +128,6 @@ from psyre.common import (
     counter,
     current,
     fby,
-    fby_pytree,
     force_thunk,
     ifthenelse,
     is_,
@@ -139,7 +138,6 @@ from psyre.common import (
     logger,
     merge,
     morph,
-    mux_pytree,
     pack_stream,
     post,
     pre,
@@ -157,10 +155,14 @@ from psyre.common import (
     to_bool,
     to_float,
     to_int,
-    tree_reduce,
     unpack_stream,
     when,
     whennot,
+)
+from psyre.common_primitives import (
+    fby_pytree,
+    mux_pytree,
+    tree_reduce,
 )
 from psyre.graph import Graph, Node, NodeScope
 from psyre.match import case, default, last

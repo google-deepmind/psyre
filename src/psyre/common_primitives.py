@@ -14,16 +14,17 @@
 """Timing-independent Psyre stream primitives shared by SYNC and ASYNC.
 
 Defines all stateless `@psyre_comb` / PyTree-packing primitives, `RingBuffer`,
-`buffer_step`, and the stateful / same-clock kernels (`switch`, `fby`, `pre`,
+`buffer_step`, the stateful / same-clock kernels (`switch`, `fby`, `pre`,
 `morph`, `current`, `counter`, `prefix_sum`, `scan`, `post`) shared verbatim
 across `Timing.SYNC` (`psyre.sync_primitives`) and `Timing.ASYNC`
-(`psyre.async_primitives`). Under `Timing.ASYNC`, streams never emit `Absent`,
-so every `is Absent` check in the shared stateful kernels is a never-taken
-pointer-identity check.
+(`psyre.async_primitives`), and Stage-1 PyTree/structural combinators
+(`fby_pytree`, `mux_pytree`, `tree_reduce`). Under `Timing.ASYNC`, streams
+never emit `Absent`, so every `is Absent` check in the shared stateful kernels
+is a never-taken pointer-identity check.
 """
 
 import collections
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from typing import Any
 
 # pylint: disable=g-importing-member,g-multiple-import
@@ -32,11 +33,15 @@ from psyre.common import (
     Bottom,
     UNSET,
     emit_comb_node,
+    fby as _dispatch_fby,
+    force_thunk,
+    is_thunk,
     make_comb_step_func,
     mark_builtin_scalar_op,
     prepare_counter,
     prepare_current,
     prepare_fby,
+    prepare_iterated_n,
     prepare_morph,
     prepare_post,
     prepare_pre,
@@ -49,6 +54,7 @@ from psyre.common import (
     pull,
     pull_all,
     reject_sentinel,
+    require_builder,
     wait_horizon,
 )
 from psyre.payload import (
@@ -56,6 +62,7 @@ from psyre.payload import (
     PyTreeSpec,
     compile_pytree_spec,
     is_int_ge,
+    is_stream_obj,
     validate_positive_int,
 )
 from psyre.stream import StreamPort, resolve_stream, wrap_const_literals
@@ -569,3 +576,158 @@ async def post(o_stream, i_stream, *, n: int = 1):
     while (i_val := await pull(i_stream)) is Absent:
       pass
     o_stream.push(i_val)
+
+
+def _flatten_matching_pytree(
+    spec: PyTreeSpec, value: Any, mismatch_prefix: str
+) -> list[Any]:
+  """Flattens `value` to `spec`, matching `Mapping` keys order-independently."""
+  try:
+    return spec.flatten_up_to(value, exact=True)
+  except ValueError as err:
+    raise ValueError(
+        f'{mismatch_prefix}: {spec!r} vs {compile_pytree_spec(value)!r}.'
+    ) from err
+
+
+def _literal_thunk(fn: Callable[[], Any]) -> Callable[[], Any]:
+  """Marks a zero-arg thunk so `resolve_stream` accepts literal values."""
+  setattr(fn, '_psyre_allow_literal_stream', True)
+  return fn
+
+
+def _as_literal_stream_arg(value: Any, *, allow_thunk: bool = True) -> Any:
+  """Routes non-Stream values through `resolve_stream` via a literal thunk."""
+  if is_stream_obj(value) or (allow_thunk and is_thunk(value)):
+    return value
+  return _literal_thunk(lambda: value)
+
+
+def _shared_stream_arg(value: Any) -> Any:
+  """Resolves `value` once so multi-leaf PyTree ops share one `Stream`."""
+  if is_stream_obj(value):
+    return value
+  if not is_thunk(value):
+    return resolve_stream(value)
+  cache: list[Any] = []
+
+  def _cached() -> Any:
+    if not cache:
+      cache.append(resolve_stream(value))
+    return cache[0]
+
+  return _cached
+
+
+def fby_pytree(
+    init: Any,
+    next_val: Any,
+    *,
+    enable: Any = None,
+    n: int = 1,
+    name: str = 'fby',
+) -> Any:
+  """Applies `fby` leaf-wise across a PyTree (container or registered type)."""
+  require_builder()
+  n = prepare_iterated_n(n, 'fby')
+  if enable is not None and n != 1:
+    raise ValueError(
+        f'fby_pytree does not support combining enable with n={n} '
+        '(expected n=1).'
+    )
+  spec = compile_pytree_spec(init)
+  init_leaves = spec.flatten_up_to(init)
+  is_deferred = is_thunk(next_val)
+  cache: list[list[Any] | None] = [None]
+
+  def _resolve_next() -> list[Any]:
+    if cache[0] is None:
+      raw = force_thunk(next_val) if is_deferred else next_val
+      cache[0] = _flatten_matching_pytree(
+          spec, raw, 'fby_pytree init and next_val structures do not match'
+      )
+    return cache[0]
+
+  if not init_leaves:
+    if is_deferred:
+      raise ValueError(
+          'fby_pytree does not support deferred next_val on empty PyTrees.'
+      )
+    _resolve_next()
+    return spec.unflatten([])
+
+  get_leaf = (
+      (lambda i: _resolve_next()[i])
+      if is_deferred
+      else _resolve_next().__getitem__
+  )
+  cur_leaves: list[Any] = []
+  multi = spec.num_leaves > 1
+  en_arg = None if enable is None else _shared_stream_arg(enable)
+
+  def _next_arg(index: int) -> Any:
+    if en_arg is None:
+      return (
+          _literal_thunk(lambda: get_leaf(index))
+          if is_deferred
+          else get_leaf(index)
+      )
+    return lambda: ifthenelse(
+        en_arg,
+        _as_literal_stream_arg(get_leaf(index), allow_thunk=not is_deferred),
+        cur_leaves[index],
+    )
+
+  for idx, init_leaf in enumerate(init_leaves):
+    leaf_name = f'{name}_{idx}' if name and multi else name
+    cur_leaves.append(
+        _dispatch_fby(init_leaf, _next_arg(idx), n=n, name=leaf_name)
+    )
+  return spec.unflatten(cur_leaves)
+
+
+def mux_pytree(
+    cond: Any,
+    on_true: Any,
+    on_false: Any,
+    *,
+    name: str = 'ifthenelse',
+) -> Any:
+  """Applies `ifthenelse(cond, ...)` leaf-wise across matching PyTrees."""
+  require_builder()
+  t_spec = compile_pytree_spec(on_true)
+  t_leaves = t_spec.flatten_up_to(on_true)
+  f_leaves = _flatten_matching_pytree(
+      t_spec, on_false, 'mux_pytree branch structures do not match'
+  )
+  multi = t_spec.num_leaves > 1
+  cond_arg = _shared_stream_arg(cond) if t_leaves else cond
+  return t_spec.unflatten([
+      ifthenelse(
+          cond_arg,
+          tl,
+          fl,
+          name=f'{name}_{idx}' if name and multi else name,
+      )
+      for idx, (tl, fl) in enumerate(zip(t_leaves, f_leaves, strict=True))
+  ])
+
+
+def tree_reduce(
+    items: Sequence[Any], op: Callable[[Any, Any], Any]
+) -> Any:
+  """Balanced binary tree reduction over a non-empty sequence of streams."""
+  if isinstance(items, (str, bytes, bytearray, Mapping)):
+    raise TypeError(
+        'tree_reduce expects a sequence of streams, got '
+        f'{type(items).__name__}.'
+    )
+  cur = list(items)
+  if not cur:
+    raise ValueError('tree_reduce requires a non-empty sequence.')
+  while len(cur) > 1:
+    nxt = [op(cur[i], cur[i + 1]) for i in range(0, len(cur) - 1, 2)]
+    if len(cur) % 2:
+      nxt.append(cur[-1])
+    cur = nxt
+  return cur[0]

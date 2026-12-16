@@ -23,7 +23,7 @@ constraints (`clock_eq`, `assume_exclusive`, `check_exclusive`,
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterator
 import dataclasses
 import itertools
 from typing import Any
@@ -37,6 +37,7 @@ from psyre.common import (
     format_tag,
     is_thunk,
     node_scope_stack,
+    normalize_tag_keys,
     reject_sentinel,
     reset_stack,
     tag_key,
@@ -569,21 +570,16 @@ def clock(
         f'Stage-1 thunk, got {type(selector).__name__}.'
     )
   if value is not UNSET:
-    raw_tags: tuple[Any, ...] = (value,)
-  elif isinstance(values, (str, bytes, bytearray)) or not isinstance(
-      values, Iterable
-  ):
-    raw_tags = (values,)
+    reject_sentinel(value, label='clock() selector value')
+    reject_callable(value, label='clock() selector value')
+    tag_keys = frozenset((tag_key(value),))
   else:
-    raw_tags = tuple(values)
-  if not raw_tags:
-    return BASE_CLOCK_EXPR if negated else PeriodicClockExpr(ALWAYS_FALSE)
-  for tag in raw_tags:
-    reject_sentinel(tag, label='clock() selector value')
-    reject_callable(tag, label='clock() selector value')
+    raw_tags, tag_keys = normalize_tag_keys(values, 'clock() selector value')
+    if not raw_tags:
+      return BASE_CLOCK_EXPR if negated else PeriodicClockExpr(ALWAYS_FALSE)
   return StreamStepExpr(
       selector,
-      frozenset(tag_key(v) for v in raw_tags),
+      tag_keys,
       negated=bool(negated),
       is_boolean=False,
   )

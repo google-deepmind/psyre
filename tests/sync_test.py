@@ -42,12 +42,10 @@ from psyre.common import (
     counter,
     current,
     fby,
-    fby_pytree,
     ifthenelse,
     logger,
     merge,
     morph,
-    mux_pytree,
     post,
     pre,
     prefix_sum,
@@ -58,11 +56,17 @@ from psyre.common import (
     reset,
     scan,
     switch,
-    tree_reduce,
     when,
     whennot,
 )
+from psyre.common_primitives import (
+    fby_pytree,
+    mux_pytree,
+    tree_reduce,
+)
 from psyre.match import (
+    block_active_arm_outputs,
+    block_merged_outputs,
     case,
     match,
 )
@@ -2154,12 +2158,12 @@ class SyncTest(absltest.TestCase):
       with match(cond) as m:
         with case(True):
           m.out = ext
-          arm_outs = common.block_active_arm_outputs(m)
+          arm_outs = block_active_arm_outputs(m)
           observed['arm_keys'] = None if arm_outs is None else set(arm_outs)
         with case(False):
           m.out = Stream(0)
-      observed['arm_after'] = common.block_active_arm_outputs(m)
-      observed['merged_keys'] = set(common.block_merged_outputs(m))
+      observed['arm_after'] = block_active_arm_outputs(m)
+      observed['merged_keys'] = set(block_merged_outputs(m))
       return buf, cnt, psum1, add_one(m.out), wn
 
     g = scheduler.build_graph(ir_prog, optimize=False)

@@ -37,17 +37,11 @@ from typing import Any
 # pylint: disable=g-importing-member,g-multiple-import
 from psyre.builder import GraphBuilder
 from psyre.common import (
-    ArmRecord,
     ArmScope,
-    BlockContext,
-    BlockHandle,
     CapturedEnv,
-    MatchArm,
     MergeSelector,
     TagKey,
     UNSET,
-    activate_block_context,
-    active_block,
     fby,
     ifthenelse,
     is_thunk,
@@ -56,17 +50,23 @@ from psyre.common import (
     push_prefix,
     push_reset,
     require_builder,
-    require_open_arm_context,
     switch,
     tag_key,
     when,
 )
 from psyre.match import (
+    ArmRecord,
+    BlockContext,
+    BlockHandle,
+    MatchArm,
+    activate_block_context,
+    active_block,
     bind_thunk_env,
     finalize_named_outputs,
     last,
     make_arm_selector,
     merge_arm_outputs,
+    require_open_arm_context,
     validate_discrete_tag,
     validate_exhaustiveness,
 )

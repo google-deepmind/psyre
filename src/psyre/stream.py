@@ -180,6 +180,10 @@ def _stream_setitem(target: Any, key: Any, value: Any):
   while True:
     if value is Absent or value is Bottom:
       reject_sentinel(value, label='Stream.__setitem__ value')
+    if type(value) not in BUILTIN_SCALAR_TYPES:
+      reject_callable(
+          value, label='Stream.__setitem__ value', reject_streams=True
+      )
     target[key] = value
     target, key, value = yield target
 
@@ -770,6 +774,12 @@ class Stream:
     """
     reject_sentinel(key, label='Stream.__setitem__ key')
     reject_sentinel(value, label='Stream.__setitem__ value')
+    if not contains_stream_or_thunk(key, include_zero_arg_fn=True):
+      reject_callable(key, label='Stream.__setitem__ key', reject_streams=True)
+    if not contains_stream_or_thunk(value, include_zero_arg_fn=True):
+      reject_callable(
+          value, label='Stream.__setitem__ value', reject_streams=True
+      )
     _stream_setitem(self, key, value)
 
   @psyre_comb(static_literals=True)

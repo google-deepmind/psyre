@@ -29,7 +29,6 @@ from collections.abc import (
     Set as AbstractSet,
 )
 import dataclasses
-import functools
 from typing import Any
 
 # pylint: disable=g-importing-member,g-multiple-import
@@ -56,7 +55,6 @@ from psyre.common import (
     is_step_of,
     is_tautological_selector,
     normalize_when_selector,
-    remap_arm_scopes,
     require_timing_and_domain,
     when_selector_matches_const,
 )
@@ -409,14 +407,9 @@ class Node:
 
   def comb_func(self) -> Callable[..., Any] | None:
     """Returns the Python callable wrapped by a stateless `@psyre_comb` node."""
-    raw = (
-        self.step_func.func
-        if isinstance(self.step_func, functools.partial)
-        else self.step_func
-    )
-    if is_stateful_step_func(raw):
+    if is_stateful_step_func(self.step_func):
       return None
-    return getattr(raw, '_psyre_inst_func', None)
+    return getattr(self.step_func, '_psyre_inst_func', None)
 
   def arms_at_reset(self, reset_index: int) -> tuple[ArmScope, ...]:
     """Returns `self.arms` entries opened at or before `resets[reset_index]`."""
@@ -1667,9 +1660,19 @@ class Graph:
       stream_map: Mapping[int, Stream],
   ) -> tuple[ArmScope, ...]:
     """Remaps `ArmScope` tokens, preserving per-scope identity across `self`."""
-    return remap_arm_scopes(
-        scopes, lambda s: stream_map.get(s.id, s), self._arm_remap_cache
-    )
+    if not scopes:
+      return ()
+    out: list[ArmScope] = []
+    cache = self._arm_remap_cache
+    for sc in scopes:
+      mapped = cache.get(id(sc))
+      if mapped is None:
+        mapped = dataclasses.replace(
+            sc, cond=stream_map.get(sc.cond.id, sc.cond)
+        )
+        cache[id(sc)] = mapped
+      out.append(mapped)
+    return tuple(out)
 
   def copy_node_into(
       self,

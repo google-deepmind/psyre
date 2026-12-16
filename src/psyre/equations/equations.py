@@ -63,7 +63,6 @@ from psyre.clock_expr import (
     with_clock,
 )
 from psyre.common import (
-    BlockHandle,
     CapturedEnv,
     Domain,
     LazyThunk,
@@ -79,6 +78,7 @@ from psyre.common import (
     push_prefix,
 )
 from psyre.graph import Graph
+from psyre.match import BlockHandle
 from psyre.optimization import optimize_graph
 from psyre.payload import (
     NUMPY_UFUNC_METHODS,
@@ -433,6 +433,7 @@ for _op_name in ('pos', 'neg', 'invert', 'abs'):
 class _LazyBlockHandle(Mapping[str, Any]):
   """Proxies a `BlockHandle` inside `EquationScope` for lazy forward reads."""
 
+  _psyre_is_block_handle: bool = True
   __slots__ = ('_handle',)
 
   def __init__(self, handle: BlockHandle):

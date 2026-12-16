@@ -32,9 +32,7 @@ from collections.abc import (
     Callable,
     Generator,
     Iterable,
-    Iterator,
     Mapping,
-    Sequence,
 )
 import contextlib
 import contextvars
@@ -52,28 +50,25 @@ from typing import Any, Protocol
 from psyre.payload import (
     CALL_PLAN_KWARG,
     PlanNode,
-    compile_pytree_spec,
     is_array_object,
     is_callable_target,
     is_int_ge,
     is_lazy_thunk_obj,
+    is_mutable_container,
     is_numpy_bool,
     is_numpy_bool_array_scalar,
-    is_stream_obj,
     is_zero_arg_function,
     normalize_static_argnames,
     normalize_static_argnums,
     partition_comb_args,
     reject_callable,
     safe_scalar_eq,
+    validate_non_negative_int,
     validate_positive_int,
 )
 # Re-exported for internal/downstream modules (`graph`, `match`, `visualize`,
-# `static_stream`, `scheduler`, examples).
-from psyre.payload import (  # pylint: disable=unused-import
-    is_namedtuple,
-    validate_non_negative_int,
-)
+# `trace`, `equations`, examples).
+from psyre.payload import is_namedtuple  # pylint: disable=unused-import
 
 # pylint: enable=g-importing-member,g-multiple-import
 
@@ -521,7 +516,7 @@ def when_selector_matches_const(
   Returns:
     `True` or `False` if statically decidable, otherwise `None`.
   """
-  if is_array_object(value):
+  if is_array_object(value) or is_mutable_container(value):
     return None
   try:
     if op == 'whennot':
@@ -531,6 +526,22 @@ def when_selector_matches_const(
     return bool(selector(value))
   except (TypeError, ValueError):
     return None
+
+
+def normalize_tag_keys(
+    values: Any, label: str
+) -> tuple[tuple[Any, ...], frozenset[TagKey]]:
+  """Validates selector tag(s) and returns `(raw_tags, frozenset[TagKey])`."""
+  if isinstance(values, (str, bytes, bytearray)) or not isinstance(
+      values, Iterable
+  ):
+    raw_tags: tuple[Any, ...] = (values,)
+  else:
+    raw_tags = tuple(values)
+  for tag in raw_tags:
+    reject_sentinel(tag, label=label)
+    reject_callable(tag, label=label)
+  return raw_tags, frozenset(tag_key(v) for v in raw_tags)
 
 
 def prepare_when(
@@ -561,16 +572,7 @@ def prepare_when(
           'selector': WhenSelector(is_boolean=True, negated=True)
       }
     return (c, i), {}
-  if isinstance(values, (str, bytes, bytearray)) or not isinstance(
-      values, Iterable
-  ):
-    raw_tags = (values,)
-  else:
-    raw_tags = tuple(values)
-  for tag in raw_tags:
-    reject_sentinel(tag, label='when selector value')
-    reject_callable(tag, label='when selector value')
-  tag_keys = frozenset(tag_key(v) for v in raw_tags)
+  _, tag_keys = normalize_tag_keys(values, 'when selector value')
   return (c, i), {
       'selector': WhenSelector(
           is_boolean=False, values=tag_keys, negated=bool(negated)
@@ -872,7 +874,9 @@ def prepare_counter(
   if has_mod and has_max:
     raise ValueError('counter cannot specify both max_val and mod_val.')
   if has_mod:
-    if isinstance(mod_val, bool):
+    if isinstance(mod_val, bool) or (
+        isinstance(mod_val, (int, float)) and mod_val <= 0
+    ):
       raise ValueError(f'counter mod_val must be positive, got {mod_val!r}.')
     if (
         isinstance(start, (int, float))
@@ -883,12 +887,6 @@ def prepare_counter(
           f'counter start must be non-negative when mod_val is set, '
           f'got {start!r}.'
       )
-    if (
-        isinstance(mod_val, (int, float))
-        and not isinstance(mod_val, bool)
-        and mod_val <= 0
-    ):
-      raise ValueError(f'counter mod_val must be positive, got {mod_val!r}.')
     return (start, tick, None, mod_val), {}
   if has_max:
     return (start, tick, max_val), {}
@@ -1088,30 +1086,6 @@ arm_stack: contextvars.ContextVar[tuple[ArmScope, ...]] = (
 )
 
 
-def remap_arm_scopes(
-    scopes: tuple[ArmScope, ...],
-    resolve_cond: Callable[[Any], Any],
-    cache: dict[int, ArmScope],
-    *,
-    reset_depth_offset: int = 0,
-) -> tuple[ArmScope, ...]:
-  """Remaps `ArmScope` tokens while preserving per-scope object identity."""
-  if not scopes:
-    return ()
-  out: list[ArmScope] = []
-  for sc in scopes:
-    mapped = cache.get(id(sc))
-    if mapped is None:
-      mapped = dataclasses.replace(
-          sc,
-          cond=resolve_cond(sc.cond),
-          reset_depth=sc.reset_depth + reset_depth_offset,
-      )
-      cache[id(sc)] = mapped
-    out.append(mapped)
-  return tuple(out)
-
-
 @dataclasses.dataclass(frozen=True)
 class CapturedEnv:
   """Captured Stage-1 arm, prefix, reset, and `@psyre_node` scope stacks."""
@@ -1177,183 +1151,6 @@ def push_node_scope(scope_id: int) -> contextlib.AbstractContextManager[None]:
 def push_arm(arm: ArmScope) -> contextlib.AbstractContextManager[None]:
   """Pushes an ArmScope onto the active Stage-1 arm stack."""
   return _push_stack(arm_stack, arm)
-
-
-@dataclasses.dataclass(frozen=True)
-class MatchArm:
-  """Descriptor for a single arm of a match() or automaton() block."""
-
-  values: tuple[Any, ...] = ()
-  is_wildcard: bool = False
-
-
-@dataclasses.dataclass
-class ArmRecord:
-  """Collected transitions, arm scope, and named outputs for a single arm."""
-
-  arm: MatchArm
-  arm_scope: ArmScope
-  strong_transitions: list[Any] = dataclasses.field(default_factory=list)
-  weak_transitions: list[Any] = dataclasses.field(default_factory=list)
-  outputs: dict[str, Any] = dataclasses.field(default_factory=dict)
-  output_envs: dict[str, CapturedEnv] = dataclasses.field(default_factory=dict)
-  arm_env: CapturedEnv | None = None
-  reset_thunk: Any = None
-  reset_stream: Any = None
-
-
-@dataclasses.dataclass
-class BlockContext:
-  """Active Stage-1 construction state for a match() or automaton() block."""
-
-  kind: str
-  enclosing_env: CapturedEnv
-  active_selector: Any = None
-  init: Any = UNSET
-  s_stream: Any = None
-  r_stream: Any = None
-  ns_stream: Any = None
-  nr_stream: Any = None
-  claimed_tags: list[Any] = dataclasses.field(default_factory=list)
-  has_wildcard: bool = False
-  arm_records: list[ArmRecord] = dataclasses.field(default_factory=list)
-  active_arm: ArmRecord | None = None
-  unconsumed_unless: list[Any] = dataclasses.field(default_factory=list)
-  default_outputs: dict[str, Any] = dataclasses.field(default_factory=dict)
-  default_output_envs: dict[str, CapturedEnv] = dataclasses.field(
-      default_factory=dict
-  )
-  merged_outputs: dict[str, Any] = dataclasses.field(default_factory=dict)
-  finalized: bool = False
-
-
-active_block: contextvars.ContextVar[BlockContext | None] = (
-    contextvars.ContextVar('psyre_active_block', default=None)
-)
-
-
-_BLOCK_HANDLE_RESERVED_ATTRS = frozenset({'keys', 'items', 'values', 'get'})
-
-
-class BlockHandle(Mapping[str, Any]):
-  """Namespace binding per-arm outputs and exposing merged output Streams."""
-
-  _psyre_is_block_handle: bool = True
-  _ctx: BlockContext
-
-  def __init__(self, ctx: BlockContext):
-    super().__setattr__('_ctx', ctx)
-
-  def __getattr__(self, name: str) -> Any:
-    ctx = self._ctx
-    if ctx.finalized:
-      if ctx.kind == 'automaton' and name == 'state':
-        return ctx.s_stream
-      if name in ctx.merged_outputs:
-        return ctx.merged_outputs[name]
-      raise AttributeError(f'{ctx.kind}() handle has no output {name!r}.')
-    if ctx.kind == 'automaton' and name == 'state':
-      raise AttributeError(
-          "Automaton 'state' stream is not finalized until the automaton() "
-          'block exits; wrap forward references in lambda: ...'
-      )
-    raise AttributeError(
-        f'Output {name!r} is not finalized until the {ctx.kind}() block exits; '
-        'wrap forward references in lambda: ...'
-    )
-
-  def __setattr__(self, name: str, value: Any) -> None:
-    ctx = self._ctx
-    if name.startswith('_') or name in _BLOCK_HANDLE_RESERVED_ATTRS:
-      raise AttributeError(
-          f'Attribute {name!r} is reserved on {ctx.kind}() handles.'
-      )
-    if ctx.kind == 'automaton' and name == 'state':
-      raise AttributeError(
-          "Attribute 'state' is reserved on automaton() handles (read-only "
-          'active state stream).'
-      )
-    if ctx.finalized:
-      raise AttributeError(
-          f'Cannot assign output {name!r} after {ctx.kind}() block has exited.'
-      )
-    arm_fn = 'case()' if ctx.kind == 'match' else 'state()'
-    if active_block.get() is not ctx:
-      raise RuntimeError(
-          f'Cannot assign output {name!r} on enclosing {ctx.kind}() handle '
-          'from another block.'
-      )
-    if ctx.active_arm is None:
-      if not ctx.arm_records:
-        ctx.default_outputs[name] = value
-        ctx.default_output_envs[name] = CapturedEnv.capture()
-        return
-      raise RuntimeError(
-          f'Output {name!r} must be assigned inside a {arm_fn} block of '
-          f'{ctx.kind}() (or before the first {arm_fn} as a block default).'
-      )
-    ctx.active_arm.outputs[name] = value
-    ctx.active_arm.output_envs[name] = CapturedEnv.capture()
-
-  def _finalized_outputs(self) -> dict[str, Any]:
-    ctx = self._ctx
-    if not ctx.finalized:
-      raise RuntimeError(
-          f'{ctx.kind}() handle cannot be returned before its block exits.'
-      )
-    return ctx.merged_outputs
-
-  def __getitem__(self, name: str) -> Any:
-    return self._finalized_outputs()[name]
-
-  def __iter__(self) -> Iterator[str]:
-    return iter(self._finalized_outputs())
-
-  def __len__(self) -> int:
-    return len(self._finalized_outputs())
-
-
-def block_active_arm_outputs(handle: BlockHandle) -> Mapping[str, Any] | None:
-  """Returns a read-only view of the currently open arm's outputs, or None."""
-  arm = handle._ctx.active_arm  # pylint: disable=protected-access
-  return None if arm is None else types.MappingProxyType(arm.outputs)
-
-
-def block_merged_outputs(handle: BlockHandle) -> Mapping[str, Any]:
-  """Returns a read-only view of `handle`'s merged outputs without raising."""
-  return types.MappingProxyType(handle._ctx.merged_outputs)  # pylint: disable=protected-access
-
-
-@contextlib.contextmanager
-def activate_block_context(ctx: BlockContext) -> Iterator[BlockHandle]:
-  """Activates `ctx` on `active_block` and yields its `BlockHandle`."""
-  handle = BlockHandle(ctx)
-  block_token = active_block.set(ctx)
-  try:
-    yield handle
-  finally:
-    active_block.reset(block_token)
-
-
-def require_open_arm_context(expected_kind: str, caller: str) -> BlockContext:
-  """Returns the enclosing BlockContext for case(), default(), or state()."""
-  ctx = active_block.get()
-  article = 'an' if expected_kind == 'automaton' else 'a'
-  if ctx is None or ctx.kind != expected_kind:
-    hint = (
-        'use state() inside automaton()'
-        if expected_kind == 'match'
-        else 'use case() or default() inside match()'
-    )
-    raise RuntimeError(
-        f'{caller} can only be used directly inside {article} '
-        f'{expected_kind}() block ({hint}).'
-    )
-  if ctx.active_arm is not None:
-    raise RuntimeError(
-        f'Nested {caller} requires an inner {expected_kind}() block.'
-    )
-  return ctx
 
 
 reset = push_reset
@@ -1443,10 +1240,10 @@ def is_builtin_primitive_step(
     op: str, step_func: Callable[..., Any]
 ) -> bool:
   """Returns True if `step_func` matches a registered builtin primitive `op`."""
-  return any(
-      step_func is get_step_func(mod.get(op))
-      for mod in primitives_registry.values()
-  )
+  for mod in primitives_registry.values():
+    if step_func is get_step_func(mod.get(op)):
+      return True
+  return False
 
 
 def _exported_primitives(module: Any) -> dict[str, Any]:
@@ -1616,13 +1413,13 @@ async def _sequ(
         o_stream.push(Absent)
         continue
       i_vals = await pull_all(*args) if args else ()
-      call_args, call_kwargs = (
-          plan.materialize(i_vals) if plan is not None else (i_vals, kwargs)
-      )
       if start or gen is None:
         if gen is not None:
           gen.close()
           gen = None
+        call_args, call_kwargs = (
+            plan.materialize(i_vals) if plan is not None else (i_vals, kwargs)
+        )
         cand = inst_func(*call_args, **call_kwargs)
         if not (hasattr(cand, 'send') and hasattr(cand, 'close')):
           raise TypeError(
@@ -1632,6 +1429,9 @@ async def _sequ(
         gen = cand
         send_val = None
       else:
+        call_args = (
+            plan.materialize_args(i_vals) if plan is not None else i_vals
+        )
         send_val = call_args[0] if len(call_args) == 1 else call_args
       try:
         o_val = gen.send(send_val)
@@ -2350,16 +2150,6 @@ whennot = make_primitive(
 )
 
 
-def step_lookup(ws: WhenSelector) -> MergeSelector:
-  """Two-arm `MergeSelector` mapping active tags to index 0, inactive to 1."""
-  tag_idx = 1 if ws.negated else 0
-  return MergeSelector(
-      is_boolean=False,
-      arms={key: tag_idx for key in ws.values},
-      default_index=1 - tag_idx,
-  )
-
-
 def emit_mux_step(
     sel: Any, ws: WhenSelector, on_active: Any, on_inactive: Any
 ) -> Any:
@@ -2368,7 +2158,13 @@ def emit_mux_step(
     if ws.negated:
       return merge(sel, on_inactive, on_active)
     return merge(sel, on_active, on_inactive)
-  return merge(sel, on_active, on_inactive, lookup=step_lookup(ws))
+  tag_idx = 1 if ws.negated else 0
+  lookup = MergeSelector(
+      is_boolean=False,
+      arms={key: tag_idx for key in ws.values},
+      default_index=1 - tag_idx,
+  )
+  return merge(sel, on_active, on_inactive, lookup=lookup)
 
 
 def emit_when(
@@ -2387,156 +2183,3 @@ def emit_when(
       return whennot(sel, val, **kwargs)
     return when(sel, val, **kwargs)
   return when(sel, val, selector=selector, **kwargs)
-
-
-def _flatten_matching_pytree(
-    spec: Any, value: Any, mismatch_prefix: str
-) -> list[Any]:
-  """Flattens `value` to `spec`, matching `Mapping` keys order-independently."""
-  try:
-    return spec.flatten_up_to(value, exact=True)
-  except ValueError as err:
-    raise ValueError(
-        f'{mismatch_prefix}: {spec!r} vs {compile_pytree_spec(value)!r}.'
-    ) from err
-
-
-def _literal_thunk(fn: Callable[[], Any]) -> Callable[[], Any]:
-  """Marks a zero-arg thunk so `resolve_stream` accepts literal values."""
-  setattr(fn, '_psyre_allow_literal_stream', True)
-  return fn
-
-
-def _as_literal_stream_arg(value: Any, *, allow_thunk: bool = True) -> Any:
-  """Routes non-Stream values through `resolve_stream` via a literal thunk."""
-  if is_stream_obj(value) or (allow_thunk and is_thunk(value)):
-    return value
-  return _literal_thunk(lambda: value)
-
-
-def _shared_stream_arg(builder: Any, value: Any) -> Any:
-  """Resolves `value` once so multi-leaf PyTree ops share one `Stream`."""
-  if is_stream_obj(value):
-    return value
-  if not is_thunk(value):
-    return builder.resolve_stream(value)
-  cache: list[Any] = []
-
-  def _cached() -> Any:
-    if not cache:
-      cache.append(builder.resolve_stream(value))
-    return cache[0]
-
-  return _cached
-
-
-def fby_pytree(
-    init: Any,
-    next_val: Any,
-    *,
-    enable: Any = None,
-    n: int = 1,
-    name: str = 'fby',
-) -> Any:
-  """Applies `fby` leaf-wise across a PyTree (container or registered type)."""
-  builder = require_builder()
-  n = prepare_iterated_n(n, 'fby')
-  if enable is not None and n != 1:
-    raise ValueError(
-        f'fby_pytree does not support combining enable with n={n} '
-        '(expected n=1).'
-    )
-  spec = compile_pytree_spec(init)
-  init_leaves = spec.flatten_up_to(init)
-  is_deferred = is_thunk(next_val)
-  cache: list[list[Any] | None] = [None]
-
-  def _resolve_next() -> list[Any]:
-    if cache[0] is None:
-      raw = force_thunk(next_val) if is_deferred else next_val
-      cache[0] = _flatten_matching_pytree(
-          spec, raw, 'fby_pytree init and next_val structures do not match'
-      )
-    return cache[0]
-
-  if not init_leaves:
-    if is_deferred:
-      raise ValueError(
-          'fby_pytree does not support deferred next_val on empty PyTrees.'
-      )
-    _resolve_next()
-    return spec.unflatten([])
-
-  get_leaf = (
-      (lambda i: _resolve_next()[i])
-      if is_deferred
-      else _resolve_next().__getitem__
-  )
-  cur_leaves: list[Any] = []
-  multi = spec.num_leaves > 1
-  en_arg = None if enable is None else _shared_stream_arg(builder, enable)
-
-  def _next_arg(index: int) -> Any:
-    if en_arg is None:
-      return (
-          _literal_thunk(lambda: get_leaf(index))
-          if is_deferred
-          else get_leaf(index)
-      )
-    return lambda: ifthenelse(
-        en_arg,
-        _as_literal_stream_arg(get_leaf(index), allow_thunk=not is_deferred),
-        cur_leaves[index],
-    )
-
-  for idx, init_leaf in enumerate(init_leaves):
-    leaf_name = f'{name}_{idx}' if name and multi else name
-    cur_leaves.append(fby(init_leaf, _next_arg(idx), n=n, name=leaf_name))
-  return spec.unflatten(cur_leaves)
-
-
-def mux_pytree(
-    cond: Any,
-    on_true: Any,
-    on_false: Any,
-    *,
-    name: str = 'ifthenelse',
-) -> Any:
-  """Applies `ifthenelse(cond, ...)` leaf-wise across matching PyTrees."""
-  builder = require_builder()
-  t_spec = compile_pytree_spec(on_true)
-  t_leaves = t_spec.flatten_up_to(on_true)
-  f_leaves = _flatten_matching_pytree(
-      t_spec, on_false, 'mux_pytree branch structures do not match'
-  )
-  multi = t_spec.num_leaves > 1
-  cond_arg = _shared_stream_arg(builder, cond) if t_leaves else cond
-  return t_spec.unflatten([
-      ifthenelse(
-          cond_arg,
-          tl,
-          fl,
-          name=f'{name}_{idx}' if name and multi else name,
-      )
-      for idx, (tl, fl) in enumerate(zip(t_leaves, f_leaves, strict=True))
-  ])
-
-
-def tree_reduce(
-    items: Sequence[Any], op: Callable[[Any, Any], Any]
-) -> Any:
-  """Balanced binary tree reduction over a non-empty sequence of streams."""
-  if isinstance(items, (str, bytes, bytearray, Mapping)):
-    raise TypeError(
-        'tree_reduce expects a sequence of streams, got '
-        f'{type(items).__name__}.'
-    )
-  cur = list(items)
-  if not cur:
-    raise ValueError('tree_reduce requires a non-empty sequence.')
-  while len(cur) > 1:
-    nxt = [op(cur[i], cur[i + 1]) for i in range(0, len(cur) - 1, 2)]
-    if len(cur) % 2:
-      nxt.append(cur[-1])
-    cur = nxt
-  return cur[0]

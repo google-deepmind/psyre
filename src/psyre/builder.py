@@ -39,6 +39,7 @@ from typing import Any
 # pylint: disable=g-importing-member,g-multiple-import
 from psyre import async_primitives as _async_primitives  # pylint: disable=unused-import
 from psyre import sync_primitives as _sync_primitives  # pylint: disable=unused-import
+from psyre.arm_lowering import finalize_arms
 from psyre.clock import (
     BASE_CLOCK,
     Clock,
@@ -79,7 +80,6 @@ from psyre.clock_solver import (
 from psyre.common import (
     Absent,
     ArmScope,
-    BlockHandle,
     CapturedEnv,
     Domain,
     LazyThunk,
@@ -107,7 +107,6 @@ from psyre.common import (
     require_timing_and_domain,
     reset_stack,
     shift_reg,
-    step_lookup,
     when_selector_matches_const,
 )
 from psyre.graph import Graph, Node, NodeScope
@@ -116,6 +115,7 @@ from psyre.payload import (
     BUILTIN_SCALAR_TYPES,
     decompose_registered_pytree,
     is_array_object,
+    is_block_handle_obj,
 )
 from psyre.periodic_clock import delay
 from psyre.static_stream import StaticSequence, StaticWord, static_stream
@@ -228,6 +228,8 @@ def _may_materialize_state(val: Any, seen: set[int] | None = None) -> bool:
     items = val
   elif isinstance(val, Mapping):
     items = val.values()
+  elif (decomposed := decompose_registered_pytree(val)) is not None:
+    items = decomposed[1]
   else:
     return False
   active = set() if seen is None else seen
@@ -270,8 +272,9 @@ def _extract_scope_leaves(
   if isinstance(value, Stream) or is_thunk(value):
     label = prefix or 'out'
     return [(label, value, from_block_handle if not is_output else not prefix)]
-  if isinstance(value, BlockHandle):
-    ctx = value._ctx  # pylint: disable=protected-access
+  if is_block_handle_obj(value) and (
+      ctx := getattr(value, '_ctx', None)
+  ) is not None:
     if not ctx.finalized:
       return []
     leaves: list[tuple[str, Any, bool]] = []
@@ -358,7 +361,6 @@ def _extract_scope_leaves(
 class GraphBuilder:
   """Stage-1 builder constructing and finalizing a Psyre dataflow Graph."""
 
-  on_finalize: Callable[['GraphBuilder'], None] | None = None
   resolve_stream = staticmethod(resolve_stream)
 
   def __init__(
@@ -860,13 +862,12 @@ class GraphBuilder:
   def finalize(
       self, resolve_fn: Callable[[Any], Stream] = resolve_stream
   ) -> Graph:
-    """Resolves deferred thunks, runs finalize hooks, and locks the Graph."""
+    """Resolves deferred thunks, lowers arm scopes, and locks the Graph."""
     idx = self.resolve_pending_nodes(0, resolve_fn)
     self._finalize_clock_metadata(resolve_fn)
     idx = self.resolve_pending_nodes(idx, resolve_fn)
-    if GraphBuilder.on_finalize is not None:
-      GraphBuilder.on_finalize(self)
-      self.resolve_pending_nodes(idx, resolve_fn)
+    finalize_arms(self)
+    self.resolve_pending_nodes(idx, resolve_fn)
     self._finalize_node_scopes()
     self._graph.mark_finalized()
     return self._graph
@@ -1195,7 +1196,7 @@ def when_selector_predicate_stream(
     return Stream(selector.negated)
   if selector.is_boolean:
     return merge(sel, False, True) if selector.negated else sel
-  return merge(sel, True, False, lookup=step_lookup(selector))
+  return emit_mux_step(sel, selector, True, False)
 
 
 def emit_static_stream_node(
