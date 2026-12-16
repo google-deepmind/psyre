@@ -111,27 +111,45 @@ from psyre.stream import Stream, resolve_stream
 # pylint: enable=g-importing-member,g-multiple-import
 
 
-def _clock_has_sym(clk: Clock) -> bool:
-  """Returns True when `clk` contains any `ClockSymStep`."""
-  return any(
-      isinstance(st, ClockSymStep) for st in (*clk.left_steps, *clk.steps)
-  )
+def _first_clock_sym_name(
+    clk: Clock, ignore_uids: frozenset[int] = frozenset()
+) -> str | None:
+  """Returns the first `ClockSymStep` name in `clk`, or `None`."""
+  for st in (*clk.left_steps, *clk.steps):
+    if isinstance(st, ClockSymStep) and st.uid not in ignore_uids:
+      return st.name
+  return None
 
 
-def _has_clock_sym(graph: Graph, clocks: ClockAnalysis) -> bool:
-  """Returns True when any inferred clock in `clocks` contains a `ClockSym`."""
-  if any(_clock_has_sym(clocks.stream_clock(s)) for s in graph.streams):
-    return True
+def find_unmaterialized_clock_sym(
+    graph: Graph,
+    clocks: ClockAnalysis,
+    *,
+    ignore_unifiers: bool = False,
+) -> str | None:
+  """Returns the first unmaterialized `ClockSymStep` name in `clocks`, or None."""
+  ignore_uids_set: set[int] = set()
+  if ignore_unifiers:
+    for u in clocks.unifiers:
+      ignore_uids_set.add(u.lhs_sup.uid)
+      ignore_uids_set.add(u.rhs_sup.uid)
+  ignore_uids = frozenset(ignore_uids_set)
+  for s in graph.streams:
+    if (
+        name := _first_clock_sym_name(clocks.stream_clock(s), ignore_uids)
+    ) is not None:
+      return name
   for nd in graph.nodes:
-    if _clock_has_sym(clocks.node_clock(nd)):
-      return True
+    if (
+        name := _first_clock_sym_name(clocks.node_clock(nd), ignore_uids)
+    ) is not None:
+      return name
     plan = clocks.buffer_plan(nd)
-    if plan is not None and any(
-        _clock_has_sym(c)
-        for c in (plan.base_clock, plan.in_clock, plan.out_clock)
-    ):
-      return True
-  return False
+    if plan is not None:
+      for c in (plan.base_clock, plan.in_clock, plan.out_clock):
+        if (name := _first_clock_sym_name(c, ignore_uids)) is not None:
+          return name
+  return None
 
 
 def _drop_first_bit(word: PeriodicWord) -> PeriodicWord:
@@ -751,7 +769,8 @@ def materialize_unifiers(
   graph.require_finalized()
   validate_clock_analysis(graph, clocks)
   needs_mat = bool(clocks.unifiers) or (
-      sym_streams is not None and _has_clock_sym(graph, clocks)
+      sym_streams is not None
+      and find_unmaterialized_clock_sym(graph, clocks) is not None
   )
   if not needs_mat:
     return graph
@@ -1578,7 +1597,8 @@ def lower_buffers(
   graph.require_finalized()
   validate_clock_analysis(graph, clocks)
   if clocks.unifiers or (
-      sym_streams is not None and _has_clock_sym(graph, clocks)
+      sym_streams is not None
+      and find_unmaterialized_clock_sym(graph, clocks) is not None
   ):
     graph = materialize_unifiers(graph, clocks, sym_streams=sym_streams)
     clocks = check_clocks(graph)

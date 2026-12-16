@@ -71,8 +71,9 @@ branches.
   kernel receives `(o_stream, i_stream, i_p_stream, o_p_stream, *, size=1,
   ordering='legacy')`). Abstract 1-arg clock-adapting calls
   `buffer(i_stream, *, to=..., delay=..., max_size=None, ordering='auto',
-  name='')` are sized during [`check_clocks`](periodic_clock.md) and executed
-  directly by [`Scheduler`](scheduler.md) or lowered via `lower_buffers()`.
+  name='')` are sized during [`check_clocks`](periodic_clock.md) and lowered
+  via `lower_buffers()` (automatically on an internal clone during
+  [`Scheduler`](scheduler.md) execution).
 - Backed by [`RingBuffer(size)`](common.md#strict-lossless-ringbuffer) (reset to
   a fresh `RingBuffer(size)` on truthy `start`) with three `ordering` modes:
   - `'legacy'` (default): writes (`enqueue`) before reading (`dequeue`),

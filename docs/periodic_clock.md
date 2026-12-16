@@ -31,13 +31,12 @@ periodic clock calculi):
   SCC condensation with Bellman–Ford left-shift propagation, and automatic
   sizing of explicit clock-adapting `buffer(...)` sites (`wire`, `shift_reg`, or
   `moore`/`mealy` FIFO).
-- **Direct Stage-2 execution & Stage-1 lowering (`psyre.clock_lowering`)**:
+- **Stage-1 lowering & transparent Stage-2 execution (`psyre.clock_lowering`)**:
   `build_graph` keeps abstract `buffer(...)` nodes intact and
-  [`Scheduler.run_graph`](scheduler.md) executes them directly from
-  `ClockAnalysis.buffer_plan(node)` (automatically invoking
-  `materialize_unifiers` only when `clocks.unifiers` is non-empty), while
-  `lower_buffers(graph, clocks)` provides an explicit Stage-1 graph-to-graph
-  lowering pass for IR inspection, visualization, and downstream tools.
+  [`Scheduler.run_graph`](scheduler.md) lowers unifiers and abstract buffers
+  automatically on an internal clone (leaving the caller's `Graph` unchanged),
+  while `lower_buffers(graph, clocks)` provides the explicit Stage-1
+  graph-to-graph pass for IR inspection, visualization, and downstream tools.
 
 ## Syntax & Combinators (`psyre.periodic_clock` & `psyre.clock_expr`)
 
@@ -209,16 +208,14 @@ base `?b` and two boolean control symbols `(usup, vsup)`:
   wire alias, concrete `shift_reg`, or concrete 3-arg `buffer(x, i_p, o_p,
   size=L, ordering=...)`. Returns `graph` unchanged when already concrete.
 
-### Direct Stage-2 Simulation
+### Stage-2 Simulation
 
 `Scheduler.run` and `Scheduler.run_graph` do **not** require calling
-`lower_buffers` first: `Scheduler._execute` invokes `materialize_unifiers`
-automatically only when `clocks.unifiers` is non-empty, executes abstract
-`buffer` nodes directly from `ClockAnalysis.buffer_plan(node)` under
-`Domain.KAHN` (tracking dependent/periodic base clocks via an internal
-`_ClockTracker`) or lowers them automatically before `ScottEngine` execution
-under `Domain.SCOTT`, and produces bit-for-bit identical traces to
-`lower_buffers(graph, clocks)` across `Timing.SYNC` (`Domain.KAHN` and
+`materialize_unifiers` or `lower_buffers` manually: `Scheduler._execute`
+invokes `materialize_unifiers`, `lower_buffers`, and `lower_resets`
+automatically on an internal clone when unifiers or abstract `buffer` nodes are
+present, keeping the caller's Stage-1 `Graph` intact while guaranteeing
+bit-for-bit identical traces across `Timing.SYNC` (`Domain.KAHN` and
 `Domain.SCOTT`) and `Timing.ASYNC`.
 
 ## See Also

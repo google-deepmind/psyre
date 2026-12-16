@@ -2561,6 +2561,31 @@ def _append_decomposed_step(
   return (root, steps + (step,), prefixes + (term,))
 
 
+def _same_root(r1: _ClockTerm, r2: _ClockTerm) -> bool:
+  """Returns True when two decomposed clock roots are identical."""
+  if r1 is r2:
+    return True
+  if isinstance(r1, _LeftShiftTerm) and isinstance(r2, _LeftShiftTerm):
+    return (
+        r1.stages == r2.stages
+        and r1.reset_scope == r2.reset_scope
+        and _same_root(r1.inner, r2.inner)
+    )
+  return False
+
+
+def _leading_left_shift_steps(root: _RootTerm) -> tuple[PeriodicStep, ...]:
+  """Extracts leading `PeriodicStep(delay(k))` steps from a `_LeftShiftTerm`."""
+  if not isinstance(root, _LeftShiftTerm):
+    return ()
+  out: list[PeriodicStep] = []
+  cur: _ClockTerm = root
+  while isinstance(cur, _LeftShiftTerm):
+    out.append(PeriodicStep(delay(cur.stages), reset_scope=cur.reset_scope))
+    cur = cur.inner
+  return tuple(out)
+
+
 def _dec_is_prefix(a: _Decomposed, b: _Decomposed) -> bool:
   """Returns True when decomposed clock term `a` is a prefix of `b`."""
   r1, s1, _ = a
@@ -2568,12 +2593,12 @@ def _dec_is_prefix(a: _Decomposed, b: _Decomposed) -> bool:
   if r1 is _BASE_TERM and not s1:
     # Every concrete clock is rooted at `.`, so `.` prefixes every clock term.
     return True
-  return r1 is r2 and len(s1) <= len(s2) and s2[: len(s1)] == s1
+  return _same_root(r1, r2) and len(s1) <= len(s2) and s2[: len(s1)] == s1
 
 
 def _dec_is_equal(a: _Decomposed, b: _Decomposed) -> bool:
   """Returns True when decomposed clock terms `a` and `b` are equal."""
-  return a[0] is b[0] and a[1] == b[1]
+  return _same_root(a[0], b[0]) and a[1] == b[1]
 
 
 class _ClockAnalyzer:
@@ -2672,7 +2697,7 @@ class _ClockAnalyzer:
         can_unwrap_when=can_unwrap_when,
         can_unwrap_node=can_unwrap_node,
         can_unwrap_poly=can_unwrap_poly,
-        base_steps=base_dec[1],
+        base_steps=(*_leading_left_shift_steps(base_dec[0]), *base_dec[1]),
     )
 
   def _expand_lifted_bool_merge(
@@ -2734,14 +2759,34 @@ class _ClockAnalyzer:
       in_root, in_steps, in_pfxs = self._decompose(t.inner, resolving)
       if in_steps and _normalize_clock_steps(in_steps, fuse_selectors=True)[1]:
         return (_BASE_TERM, (PeriodicStep(ALWAYS_FALSE),), (_BASE_TERM, t))
-      if not isinstance(in_root, _BaseTerm):
-        return (t, (), (t,))
-      shift_step = PeriodicStep(delay(t.stages), reset_scope=t.reset_scope)
       shifted_steps = shift_concrete_steps(in_steps, t.stages)
-      shifted_pfxs = tuple(
-          _LeftShiftTerm(t.stages, p, t.reset_scope) for p in in_pfxs[:-1]
-      ) + (t,)
-      return (in_root, (shift_step, *shifted_steps), (in_root, *shifted_pfxs))
+      if isinstance(in_root, _BaseTerm):
+        shift_step = PeriodicStep(delay(t.stages), reset_scope=t.reset_scope)
+        shifted_pfxs = tuple(
+            _LeftShiftTerm(t.stages, p, t.reset_scope) for p in in_pfxs[:-1]
+        ) + (t,)
+        return (
+            in_root,
+            (shift_step, *shifted_steps),
+            (in_root, *shifted_pfxs),
+        )
+      if (
+          isinstance(in_root, _LeftShiftTerm)
+          and in_root.reset_scope == t.reset_scope
+      ):
+        new_root = _LeftShiftTerm(
+            t.stages + in_root.stages, in_root.inner, t.reset_scope
+        )
+      else:
+        new_root = _LeftShiftTerm(t.stages, in_root, t.reset_scope)
+      shifted_pfxs = (
+          (new_root,)
+          + tuple(
+              _LeftShiftTerm(t.stages, p, t.reset_scope) for p in in_pfxs[1:-1]
+          )
+          + ((t,) if shifted_steps else ())
+      )
+      return (new_root, shifted_steps, shifted_pfxs)
     base_dec = self._decompose(t.base, resolving)
     expanded = self._expand_lifted_bool_merge(t, base_dec, resolving)
     if expanded is not None:
@@ -2863,43 +2908,75 @@ class _ClockAnalyzer:
       other_root: _RootTerm,
       other_steps: tuple[ClockStepLike, ...],
       *,
+      ls_steps: tuple[ClockStepLike, ...] = (),
       node: Node,
       mismatch: tuple[str, Stream] | None,
       is_output: bool,
   ) -> bool:
     """Attempts to peel `ls_term` against `(other_root, other_steps)`."""
-    if not other_steps and isinstance(other_root, _LeftShiftTerm):
-      if (
-          ls_term.stages == other_root.stages
-          and ls_term.reset_scope == other_root.reset_scope
-      ):
-        self._unify(
-            ls_term.inner,
-            other_root.inner,
-            node=node,
-            mismatch=mismatch,
-            is_output=is_output,
-        )
-        return True
-      return False
     if (
-        other_steps
+        isinstance(other_root, _LeftShiftTerm)
+        and ls_term.reset_scope == other_root.reset_scope
+    ):
+      common = min(ls_term.stages, other_root.stages)
+      lhs_tail = try_shift_concrete_steps(ls_steps, -common)
+      rhs_tail = try_shift_concrete_steps(other_steps, -common)
+      if lhs_tail is None or rhs_tail is None:
+        return False
+      if ls_term.stages == common:
+        lhs_root: _ClockTerm = ls_term.inner
+      else:
+        lhs_root = _LeftShiftTerm(
+            ls_term.stages - common, ls_term.inner, ls_term.reset_scope
+        )
+      if other_root.stages == common:
+        rhs_root: _ClockTerm = other_root.inner
+      else:
+        rhs_root = _LeftShiftTerm(
+            other_root.stages - common,
+            other_root.inner,
+            other_root.reset_scope,
+        )
+      self._unify(
+          self._term_from_steps(lhs_root, lhs_tail),
+          self._term_from_steps(rhs_root, rhs_tail),
+          node=node,
+          mismatch=mismatch,
+          is_output=is_output,
+      )
+      return True
+    if (
+        isinstance(other_root, _BaseTerm)
+        and other_steps
         and isinstance(other_steps[0], PeriodicStep)
         and other_steps[0].reset_scope == ls_term.reset_scope
     ):
-      q = periodic_subclock_quotient(
-          delay(ls_term.stages), other_steps[0].word
-      )
+      shift_word = delay(ls_term.stages)
+      acc_word = other_steps[0].word
+      consumed = 1
+      q = periodic_subclock_quotient(shift_word, acc_word)
+      while (
+          q is None
+          and consumed < len(other_steps)
+          and isinstance(other_steps[consumed], PeriodicStep)
+          and other_steps[consumed].reset_scope == ls_term.reset_scope
+      ):
+        acc_word = flatten(acc_word, other_steps[consumed].word)
+        consumed += 1
+        q = periodic_subclock_quotient(shift_word, acc_word)
       if q is not None:
-        rem_tail = try_shift_concrete_steps(other_steps[1:], -ls_term.stages)
-        if rem_tail is not None:
+        lhs_tail = try_shift_concrete_steps(ls_steps, -ls_term.stages)
+        rem_tail = try_shift_concrete_steps(
+            other_steps[consumed:], -ls_term.stages
+        )
+        if lhs_tail is not None and rem_tail is not None:
           rem_steps = (
               ()
               if q.is_all_true
               else (PeriodicStep(q, reset_scope=ls_term.reset_scope),)
           ) + rem_tail
           self._unify(
-              ls_term.inner,
+              self._term_from_steps(ls_term.inner, lhs_tail),
               self._term_from_steps(other_root, rem_steps),
               node=node,
               mismatch=mismatch,
@@ -2938,7 +3015,7 @@ class _ClockAnalyzer:
         if never1 and never2:
           return
         if norm1 == norm2:
-          if r1 is r2:
+          if _same_root(r1, r2):
             return
           if isinstance(r1, _ClockVar) and not self._occurs_in(r1, r2):
             r1.link = r2
@@ -2963,11 +3040,31 @@ class _ClockAnalyzer:
                 is_output=is_output,
             )
             return
+        if isinstance(r1, _LeftShiftTerm) and self._unify_left_shift_root(
+            r1,
+            r2,
+            s2[:n],
+            ls_steps=s1[:m],
+            node=node,
+            mismatch=mismatch,
+            is_output=is_output,
+        ):
+          return
+        if isinstance(r2, _LeftShiftTerm) and self._unify_left_shift_root(
+            r2,
+            r1,
+            s1[:m],
+            ls_steps=s2[:n],
+            node=node,
+            mismatch=mismatch,
+            is_output=is_output,
+        ):
+          return
         self._raise_mismatch(s1, s2, node, mismatch, r1=r1, r2=r2)
       m -= 1
       n -= 1
     if m == 0 and n == 0:
-      if r1 is r2:
+      if _same_root(r1, r2):
         return
       if isinstance(r1, _LeftShiftTerm) and isinstance(r2, _LeftShiftTerm):
         if self._unify_left_shift_root(
@@ -3008,7 +3105,7 @@ class _ClockAnalyzer:
           is_output=is_output,
       ):
         return
-    if r1 is r2 or (
+    if _same_root(r1, r2) or (
         isinstance(root, _ClockVar) and self._occurs_in(root, target)
     ):
       if is_output or node.is_primitive('fby', 'pre'):

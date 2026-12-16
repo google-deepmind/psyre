@@ -28,10 +28,8 @@ import asyncio
 import collections
 from collections.abc import (
     AsyncGenerator,
-    Awaitable,
     Callable,
     Iterable,
-    Mapping,
     Sequence,
 )
 import inspect
@@ -42,7 +40,6 @@ from typing import Any
 from psyre.analysis import (
     causal_node_order,
     check_causality,
-    node_instantaneous_inputs,
 )
 from psyre.builder import (
     build_graph,
@@ -50,26 +47,20 @@ from psyre.builder import (
     requires_clock_analysis,
 )
 from psyre.clock import (
-    BASE_CLOCK,
-    Clock,
     ClockAnalysis,
     ClockError,
-    ClockStep,
     check_clocks,
-    ground_polymorphic_clock,
 )
-from psyre.clock_lowering import lower_buffers, materialize_unifiers
-from psyre.clock_solver import (
-    BufferPlan,
-    ClockSymStep,
-    PeriodicStep,
-    try_shift_concrete_steps,
+from psyre.clock_lowering import (
+    find_unmaterialized_clock_sym,
+    lower_buffers,
+    materialize_unifiers,
 )
+from psyre.clock_solver import PeriodicStep
 from psyre.common import (
     Absent,
     Domain,
     MergeSelector,
-    RingBuffer,
     Timing,
     UNREADY,
     active_builder,
@@ -274,7 +265,6 @@ def _post_eof_stream_ids(graph: Graph) -> frozenset[int]:
 def _group_sibling_merges(
     graph: Graph,
     ordered_nodes: Sequence[Node],
-    exec_plans: Mapping[int, BufferPlan] | None = None,
 ) -> tuple[dict[int, tuple[Node, ...]], frozenset[int]]:
   """Groups causally independent sibling `merge` nodes sharing `(sel, lookup)`.
 
@@ -286,8 +276,6 @@ def _group_sibling_merges(
   Args:
     graph: Lowered finalized `Graph` about to execute in Stage 2.
     ordered_nodes: Nodes of `graph` in valid `causal_node_order`.
-    exec_plans: Optional mapping of abstract buffer `Node.id` to `BufferPlan`,
-      used so instantaneous reachability tracks base-clock control streams.
 
   Returns:
     `(fused_by_spawn_id, fused_member_ids)` mapping the last member's `Node.id`
@@ -329,7 +317,7 @@ def _group_sibling_merges(
 
   inst_succ: dict[int, list[Node]] = {}
   for node in graph.nodes:
-    for s in node_instantaneous_inputs(graph, node, exec_plans or None):
+    for s in node.instantaneous_input_streams():
       prod = graph.producer(s)
       if prod is not None:
         inst_succ.setdefault(prod.id, []).append(node)
@@ -376,284 +364,6 @@ def _group_sibling_merges(
         for member in grp_tuple:
           fused_members.add(member.id)
   return fused_by_spawn_id, frozenset(fused_members)
-
-
-async def _always_true(tick_id: int) -> bool:
-  del tick_id
-  return True
-
-
-async def _always_false(tick_id: int) -> bool:
-  del tick_id
-  return False
-
-
-class _ClockTracker:
-  """Evaluates concrete `Clock` activation bitstreams on `BASE_CLOCK`.
-
-  Used during direct Stage-2 execution of abstract `buffer` nodes without
-  requiring graph-rewriting `lower_buffers()`. All selector `StreamPort`s are
-  registered up front in `readers_by_stream` and `cleanups` so stream eviction
-  tracks them accurately.
-  """
-
-  __slots__ = (
-      '_sched',
-      '_graph',
-      '_clocks',
-      '_is_sync',
-      '_readers',
-      '_cleanups',
-      '_stream_by_id',
-      '_evals',
-      '_cache',
-      '_sel_ports',
-      '_sel_vals',
-      '_delayed_advancers',
-  )
-
-  def __init__(
-      self,
-      scheduler: Scheduler,
-      work_graph: Graph,
-      work_clocks: ClockAnalysis,
-      is_sync: bool,
-      readers_by_stream: dict[int, list[Any]],
-      cleanups: list[tuple[Stream, Any]],
-  ):
-    self._sched = scheduler
-    self._graph = work_graph
-    self._clocks = work_clocks
-    self._is_sync = is_sync
-    self._readers = readers_by_stream
-    self._cleanups = cleanups
-    self._stream_by_id: dict[int, Stream] = {
-        s.id: s for s in work_graph.streams
-    }
-    self._evals: dict[Clock, Callable[[int], Awaitable[bool]]] = {}
-    self._cache: dict[Clock, tuple[int, bool]] = {}
-    self._sel_ports: dict[int, StreamPort] = {}
-    self._sel_vals: dict[int, tuple[int, Any]] = {}
-    self._delayed_advancers: list[Callable[[int], Awaitable[None]]] = []
-
-  async def advance_delayed(self, tick_id: int) -> None:
-    """Advances delayed selector queues after output push for `tick_id`."""
-    for adv in self._delayed_advancers:
-      await adv(tick_id)
-
-  def _get_port(self, stream: Stream) -> StreamPort:
-    port = self._sel_ports.get(stream.id)
-    if port is None:
-      port = StreamPort(stream)
-      self._sel_ports[stream.id] = port
-      if not stream.static:
-        self._readers.setdefault(stream.id, []).append(port)
-        self._cleanups.append((stream, port))
-    return port
-
-  async def _pull_stream_once(
-      self, stream: Stream, tick_id: int
-  ) -> Any:
-    cached = self._sel_vals.get(stream.id)
-    if cached is not None and cached[0] == tick_id:
-      return cached[1]
-    port = self._get_port(stream)
-    val = await self._sched._pull_fast(port)  # pylint: disable=protected-access
-    self._sel_vals[stream.id] = (tick_id, val)
-    return val
-
-  def prepare(self, clk: Clock) -> Callable[[int], Awaitable[bool]]:
-    """Prepares (and registers ports for) a per-tick evaluator of `clk`."""
-    clk = ground_polymorphic_clock(clk)
-    existing = self._evals.get(clk)
-    if existing is not None:
-      return existing
-    if clk.is_base:
-      self._evals[clk] = _always_true
-      return _always_true
-    if clk.is_never:
-      self._evals[clk] = _always_false
-      return _always_false
-
-    steps = BASE_CLOCK.relative_steps(clk)
-    assert steps is not None, clk
-    parent_clk = Clock(steps=steps[:-1])
-    last_step = steps[-1]
-    parent_eval = self.prepare(parent_clk)
-
-    if isinstance(last_step, PeriodicStep):
-      word = last_step.word
-      dyn_rsts: list[
-          tuple[Stream, Callable[[int], Awaitable[bool]] | None]
-      ] = []
-      static_rsts: list[list[Any]] = []
-      for rid in last_step.reset_scope:
-        rs = self._stream_by_id.get(rid)
-        if rs is None:
-          continue
-        if rs.static and self._graph.producer(rs) is None:
-          r_seq = rs.static_sequence
-          assert r_seq is not None
-          r_clk = self._clocks.resolve_reset_stream_clock(
-              rs, owner_stream=last_step.selector, enclosing_clock=parent_clk
-          )
-          r_eval = self.prepare(r_clk)
-          static_rsts.append([r_seq, r_eval, 0])
-        else:
-          self._get_port(rs)
-          r_eval = (
-              None
-              if self._is_sync
-              else self.prepare(self._clocks.stream_clock(rs))
-          )
-          dyn_rsts.append((rs, r_eval))
-      word_it = word.iter_bits()
-      pending_rst = False
-
-      async def _eval_periodic(tick_id: int) -> bool:
-        nonlocal word_it, pending_rst
-        cached = self._cache.get(clk)
-        if cached is not None and cached[0] == tick_id:
-          return cached[1]
-        p_act = await parent_eval(tick_id)
-        for rs, r_eval in dyn_rsts:
-          if r_eval is None or await r_eval(tick_id):
-            rv = await self._pull_stream_once(rs, tick_id)
-            if rv is not Absent and bool(rv):
-              pending_rst = True
-        for st_entry in static_rsts:
-          r_seq, r_eval = st_entry[0], st_entry[1]
-          if p_act if r_eval is None else await r_eval(tick_id):
-            rv = r_seq.value_at(st_entry[2])
-            st_entry[2] += 1
-            if rv is not Absent and bool(rv):
-              pending_rst = True
-        if p_act:
-          if pending_rst:
-            word_it = word.iter_bits()
-            pending_rst = False
-          active = next(word_it)
-        else:
-          active = False
-        self._cache[clk] = (tick_id, active)
-        return active
-
-      self._evals[clk] = _eval_periodic
-      return _eval_periodic
-
-    if isinstance(last_step, ClockSymStep):
-      raise ClockError(
-          f'Cannot execute unmaterialized ClockSymStep {last_step.name!r}; '
-          'materialize abstract clock symbols via materialize_unifiers() '
-          'before running.'
-      )
-    assert isinstance(last_step, ClockStep), last_step
-    sel = last_step.selector
-    ws = last_step.to_when_selector()
-    d_off = last_step.delay_offset
-    is_static_src = sel.static and self._graph.producer(sel) is None
-    is_poly = is_static_src and self._graph.is_polymorphic_static(sel)
-    # Polymorphic static selectors normally advance on `parent_eval` (which
-    # already shifts ticks by `d_off`), EXCEPT when an ancestor `PeriodicStep`
-    # carries a `reset_scope`: resetting `delay(d_off)` pauses `parent_eval`
-    # while the unreset polymorphic selector keeps advancing on its unshifted
-    # parent clock and feeds a `d_off`-stage `delay_q`.
-    poly_unshifted: tuple[Any, ...] | None = None
-    if (
-        d_off > 0
-        and is_poly
-        and any(
-            isinstance(st, PeriodicStep) and st.reset_scope for st in steps[:-1]
-        )
-    ):
-      rem = d_off
-      idx = 0
-      while (
-          rem > 0
-          and idx < len(steps) - 1
-          and isinstance(steps[idx], PeriodicStep)
-          and (pk := steps[idx].word.pure_left_shift) is not None
-          and 0 < pk <= rem
-      ):
-        rem -= pk
-        idx += 1
-      if rem == 0:
-        poly_unshifted = try_shift_concrete_steps(steps[idx:-1], -d_off)
-    use_delay_q = d_off > 0 and (not is_poly or poly_unshifted is not None)
-    delay_q: collections.deque[Any] | None = (
-        collections.deque((Absent,) * d_off) if use_delay_q else None
-    )
-    seq = sel.static_sequence if is_static_src else None
-    if is_static_src:
-      assert seq is not None
-      if poly_unshifted is not None:
-        sel_eval = (
-            self.prepare(Clock(steps=poly_unshifted))
-            if poly_unshifted
-            else _always_true
-        )
-      else:
-        sel_eval = (
-            None if is_poly else self.prepare(self._clocks.stream_clock(sel))
-        )
-    else:
-      self._get_port(sel)
-      sel_eval = (
-          None
-          if self._is_sync
-          else self.prepare(self._clocks.stream_clock(sel))
-      )
-    cursor = 0
-
-    async def _read_sel(tick_id: int, p_act: bool | None = None) -> Any:
-      nonlocal cursor
-      if seq is not None:
-        if sel_eval is not None:
-          should_step = await sel_eval(tick_id)
-        else:
-          should_step = await parent_eval(tick_id) if p_act is None else p_act
-        if should_step:
-          raw = seq.value_at(cursor)
-          cursor += 1
-          return raw
-        return Absent
-      if sel_eval is None or await sel_eval(tick_id):
-        return await self._pull_stream_once(sel, tick_id)
-      return Absent
-
-    if delay_q is not None:
-
-      async def _eval_delayed_clock_step(tick_id: int) -> bool:
-        cached = self._cache.get(clk)
-        if cached is not None and cached[0] == tick_id:
-          return cached[1]
-        p_act = await parent_eval(tick_id)
-        shifted = delay_q[0]
-        active = p_act and shifted is not Absent and bool(ws(shifted))
-        self._cache[clk] = (tick_id, active)
-        return active
-
-      async def _advance_delay(tick_id: int) -> None:
-        raw = await _read_sel(tick_id)
-        delay_q.popleft()
-        delay_q.append(raw)
-
-      self._delayed_advancers.append(_advance_delay)
-      self._evals[clk] = _eval_delayed_clock_step
-      return _eval_delayed_clock_step
-
-    async def _eval_clock_step(tick_id: int) -> bool:
-      cached = self._cache.get(clk)
-      if cached is not None and cached[0] == tick_id:
-        return cached[1]
-      p_act = await parent_eval(tick_id)
-      raw = await _read_sel(tick_id, p_act)
-      active = p_act and raw is not Absent and bool(ws(raw))
-      self._cache[clk] = (tick_id, active)
-      return active
-
-    self._evals[clk] = _eval_clock_step
-    return _eval_clock_step
 
 
 _DEFAULT_HORIZON = 4
@@ -987,10 +697,25 @@ class Scheduler:
     if work_clocks is None and self._timing is Timing.SYNC:
       work_clocks = check_clocks(work_graph)
     if work_clocks is not None:
+      if (
+          work_clocks.unifiers
+          or work_clocks.buffer_plans
+          or work_graph.clock_annotations
+          or work_graph.clock_constraints
+      ):
+        sym_name = find_unmaterialized_clock_sym(
+            work_graph, work_clocks, ignore_unifiers=True
+        )
+        if sym_name is not None:
+          raise ClockError(
+              f'Cannot execute unmaterialized ClockSymStep {sym_name!r}; '
+              'materialize abstract clock symbols via '
+              'materialize_unifiers(..., sym_streams=...) before running.'
+          )
       if work_clocks.unifiers:
         work_graph = materialize_unifiers(work_graph, work_clocks)
         work_clocks = check_clocks(work_graph)
-      if self._domain is Domain.SCOTT and work_clocks.buffer_plans:
+      if work_clocks.buffer_plans:
         work_graph = lower_buffers(work_graph, work_clocks)
         work_clocks = check_clocks(work_graph)
       exec_graph = lower_resets(work_graph, work_clocks)
@@ -1005,10 +730,7 @@ class Scheduler:
         )
       exec_graph = self._graph
 
-    exec_plans: Mapping[int, BufferPlan] = (
-        work_clocks.buffer_plans if work_clocks is not None else {}
-    )
-    ordered_nodes = causal_node_order(exec_graph, clocks=exec_plans or None)
+    ordered_nodes = causal_node_order(exec_graph)
     if self._domain is Domain.SCOTT:
       return self._execute_scott(exec_graph, ordered_nodes, named)
     has_mutations = any(
@@ -1027,7 +749,7 @@ class Scheduler:
         self._timing is Timing.SYNC or clocks is not None
     ):
       fused_by_spawn_id, fused_member_ids = _group_sibling_merges(
-          exec_graph, ordered_nodes, exec_plans
+          exec_graph, ordered_nodes
       )
     else:
       fused_by_spawn_id, fused_member_ids = {}, frozenset()
@@ -1058,10 +780,6 @@ class Scheduler:
         ],
     ] = {}
     readers_by_stream: dict[int, list[Any]] = {}
-    abstract_buf_runners: dict[
-        int, tuple[BufferPlan, _ClockTracker | None]
-    ] = {}
-    is_sync = self._timing is Timing.SYNC
     for node in ordered_nodes:
       if node.id in fused_member_ids:
         continue
@@ -1085,39 +803,6 @@ class Scheduler:
           continue
         readers_by_stream.setdefault(rs.id, []).append(r_port)
         cleanups.append((rs, r_port))
-      if node.is_abstract_buffer() and node.id in exec_plans:
-        plan = exec_plans[node.id]
-        tracker: _ClockTracker | None = None
-        if work_clocks is not None:
-          g_base = ground_polymorphic_clock(plan.base_clock)
-          g_in = ground_polymorphic_clock(plan.in_clock)
-          needs_base = g_base != BASE_CLOCK and (
-              plan.kind == 'fifo'
-              or (
-                  plan.kind == 'shift_reg'
-                  and plan.out_left_shift <= plan.in_left_shift
-              )
-          )
-          needs_kahn_sr = (
-              not is_sync
-              and plan.kind == 'shift_reg'
-              and plan.out_left_shift > plan.in_left_shift
-              and g_in != BASE_CLOCK
-          )
-          if needs_base or needs_kahn_sr:
-            tracker = _ClockTracker(
-                self,
-                work_graph,
-                work_clocks,
-                is_sync,
-                readers_by_stream,
-                cleanups,
-            )
-            if needs_base:
-              tracker.prepare(plan.base_clock)
-            if needs_kahn_sr:
-              tracker.prepare(plan.in_clock)
-        abstract_buf_runners[node.id] = (plan, tracker)
       node_ports[node.id] = (o_port, in_ports, rst_ports, cleanups)
 
     for spawn_id, grp in fused_by_spawn_id.items():
@@ -1160,23 +845,12 @@ class Scheduler:
                 self._producer_tasks[m_node.output.id] = task
               continue
             o_port, in_ports, rst_ports, cleanups = node_ports[node.id]
-            if node.id in abstract_buf_runners:
-              plan, tracker = abstract_buf_runners[node.id]
-              coro = self._run_abstract_buffer(
-                  node,
-                  plan,
-                  tracker,
-                  o_port,
-                  in_ports[0],
-                  rst_ports,
-                  cleanups,
-                  order_idx,
-              )
-            else:
-              coro = self._run_node(
-                  node, o_port, in_ports, rst_ports, cleanups, order_idx
-              )
-            task = tg.create_task(coro, name=f'{node.name}')
+            task = tg.create_task(
+                self._run_node(
+                    node, o_port, in_ports, rst_ports, cleanups, order_idx
+                ),
+                name=f'{node.name}',
+            )
             self._tasks.add(task)
             self._producer_tasks[node.output.id] = task
             self._task_nodes[task] = node
@@ -1383,7 +1057,6 @@ class Scheduler:
         or node.arms
         or node.resets
         or node.is_primitive('post')
-        or node.is_abstract_buffer()
         or port.index > 0
     )
 
@@ -1524,261 +1197,6 @@ class Scheduler:
       return start, False
     reset_values = [await self._pull_fast(r_port) for r_port in rst_ports]
     return next_start_flag(start, reset_values)
-
-  async def _run_abstract_loop(
-      self,
-      node: Node,
-      order_idx: int,
-      tracker: _ClockTracker | None,
-      step_fn: Callable[[int], Awaitable[None]],
-      *,
-      mark_eof_on_done: bool,
-  ) -> None:
-    """Shared horizon/EOF/cycle-barrier loop for abstract buffer runners."""
-    for k in range(self._horizon):
-      try:
-        await step_fn(k)
-        if tracker is not None:
-          await tracker.advance_delayed(k)
-        if self._cycle_barrier is not None and k + 1 < self._horizon:
-          await self._cycle_barrier.wait(order_idx)
-      except asyncio.CancelledError:
-        if not self._handle_eof_cancel():
-          raise
-        self._eof_streams.add(node.output.id)
-        break
-    else:
-      if mark_eof_on_done:
-        self._eof_streams.add(node.output.id)
-
-  async def _run_abstract_wire(
-      self,
-      node: Node,
-      o_port: StreamPort,
-      in_port: StreamPort,
-      rst_ports: tuple[StreamPort, ...],
-      order_idx: int,
-  ) -> None:
-    """Executes an abstract zero-delay wire `buffer` node."""
-    start = True
-
-    async def step_wire(k: int) -> None:
-      del k
-      nonlocal start
-      o_port.push(await self._pull_fast(in_port))
-      if rst_ports:
-        _, start = await self._step_resets(rst_ports, start)
-
-    await self._run_abstract_loop(
-        node, order_idx, None, step_wire, mark_eof_on_done=False
-    )
-
-  async def _run_abstract_shift_reg(
-      self,
-      node: Node,
-      plan: BufferPlan,
-      tracker: _ClockTracker | None,
-      o_port: StreamPort,
-      in_port: StreamPort,
-      rst_ports: tuple[StreamPort, ...],
-      order_idx: int,
-  ) -> None:
-    """Executes an abstract `shift_reg`-planned `buffer` node."""
-    is_sync = self._timing is Timing.SYNC
-    stages = plan.stages
-    buf: collections.deque[Any] = collections.deque((Absent,) * stages)
-    is_base_left_shift = plan.out_left_shift > plan.in_left_shift
-    base_eval = (
-        tracker.prepare(plan.base_clock)
-        if (not is_base_left_shift and tracker is not None)
-        else None
-    )
-    in_eval = (
-        tracker.prepare(plan.in_clock)
-        if (is_base_left_shift and not is_sync and tracker is not None)
-        else None
-    )
-    start = True
-
-    async def step_shift_reg(k: int) -> None:
-      nonlocal buf, start
-      active = True
-      if not is_base_left_shift and base_eval is not None:
-        active = await base_eval(k)
-        if not active and is_sync and rst_ports:
-          _, start = await self._step_resets(rst_ports, start)
-      if active:
-        step_start, start = await self._step_resets(rst_ports, start)
-        active = step_start is not Absent
-      else:
-        step_start = Absent
-      if not active:
-        if is_sync:
-          o_port.push(Absent)
-          in_port.skip_absent()
-        return
-      if step_start:
-        buf = collections.deque((Absent,) * stages)
-      out = buf.popleft()
-      if is_sync or out is not Absent:
-        o_port.push(out)
-      if is_base_left_shift and in_eval is not None:
-        buf.append(
-            await self._pull_fast(in_port) if await in_eval(k) else Absent
-        )
-      else:
-        buf.append(await self._pull_fast(in_port))
-
-    await self._run_abstract_loop(
-        node, order_idx, tracker, step_shift_reg, mark_eof_on_done=True
-    )
-
-  async def _run_abstract_fifo(
-      self,
-      node: Node,
-      plan: BufferPlan,
-      tracker: _ClockTracker | None,
-      o_port: StreamPort,
-      in_port: StreamPort,
-      rst_ports: tuple[StreamPort, ...],
-      order_idx: int,
-  ) -> None:
-    """Executes an abstract `fifo`-planned `buffer` node directly."""
-    is_sync = self._timing is Timing.SYNC
-    fifo = RingBuffer(plan.size)
-    ordering = plan.ordering
-    w1_it = plan.in_word.iter_bits()
-    w2_it = plan.out_word.iter_bits()
-    k1 = plan.in_left_shift
-    k2 = plan.out_left_shift
-    has_shifts = k1 > 0 or k2 > 0
-    in_q = collections.deque((False,) * k1) if k1 > 0 else None
-    out_q = collections.deque((False,) * k2) if k2 > 0 else None
-    base_eval = (
-        tracker.prepare(plan.base_clock) if tracker is not None else None
-    )
-
-    def _do_read(do_read: bool) -> None:
-      if do_read:
-        o_port.push(fifo.dequeue())
-      elif is_sync:
-        o_port.push(Absent)
-
-    async def _do_write(do_write: bool) -> None:
-      if do_write:
-        fifo.enqueue(await self._pull_fast(in_port))
-      elif is_sync:
-        in_port.skip_absent()
-
-    async def step_fifo(do_write: bool, do_read: bool) -> None:
-      if ordering != 'moore' and do_write and do_read and fifo.is_empty:
-        o_port.push(await self._pull_fast(in_port))
-        return
-      _do_read(do_read)
-      await _do_write(do_write)
-
-    start = True
-
-    async def step_tick(k: int) -> None:
-      nonlocal fifo, w1_it, w2_it, in_q, out_q, start
-      active = True
-      if has_shifts:
-        step_start, start = await self._step_resets(rst_ports, start)
-        active = step_start is not Absent
-      else:
-        base_act = True if base_eval is None else await base_eval(k)
-        if not base_act:
-          active = False
-          step_start = Absent
-          if is_sync and rst_ports:
-            _, start = await self._step_resets(rst_ports, start)
-        else:
-          step_start, start = await self._step_resets(rst_ports, start)
-          active = step_start is not Absent
-
-      if not active:
-        if is_sync:
-          in_port.skip_absent()
-          o_port.push(Absent)
-        return
-      if step_start:
-        fifo = RingBuffer(plan.size)
-        if plan.reset_scope:
-          w1_it = plan.in_word.iter_bits()
-          w2_it = plan.out_word.iter_bits()
-          if in_q is not None:
-            in_q = collections.deque((False,) * k1)
-          if out_q is not None:
-            out_q = collections.deque((False,) * k2)
-      if not has_shifts:
-        await step_fifo(next(w1_it), next(w2_it))
-        return
-      if in_q is not None and out_q is not None:
-        await step_fifo(in_q.popleft(), out_q.popleft())
-        base_act = True if base_eval is None else await base_eval(k)
-        in_q.append(next(w1_it) if base_act else False)
-        out_q.append(next(w2_it) if base_act else False)
-      elif out_q is not None and (
-          ordering == 'moore' or not out_q[0] or not fifo.is_empty
-      ):
-        _do_read(out_q.popleft())
-        base_act = True if base_eval is None else await base_eval(k)
-        do_write = next(w1_it) if base_act else False
-        out_q.append(next(w2_it) if base_act else False)
-        await _do_write(do_write)
-      else:
-        base_act = True if base_eval is None else await base_eval(k)
-        raw_w = next(w1_it) if base_act else False
-        raw_r = next(w2_it) if base_act else False
-        if in_q is not None:
-          do_write = in_q.popleft()
-          in_q.append(raw_w)
-        else:
-          do_write = raw_w
-        if out_q is not None:
-          do_read = out_q.popleft()
-          out_q.append(raw_r)
-        else:
-          do_read = raw_r
-        await step_fifo(do_write, do_read)
-
-    await self._run_abstract_loop(
-        node, order_idx, tracker, step_tick, mark_eof_on_done=True
-    )
-
-  async def _run_abstract_buffer(
-      self,
-      node: Node,
-      plan: BufferPlan,
-      tracker: _ClockTracker | None,
-      o_port: StreamPort,
-      in_port: StreamPort,
-      rst_ports: tuple[StreamPort, ...],
-      reader_cleanups: list[tuple[Stream, Any]],
-      order_idx: int = 0,
-  ) -> None:
-    """Executes an abstract `buffer` node directly from its `BufferPlan`."""
-    try:
-      if plan.kind == 'wire':
-        await self._run_abstract_wire(
-            node, o_port, in_port, rst_ports, order_idx
-        )
-      elif plan.kind == 'shift_reg':
-        await self._run_abstract_shift_reg(
-            node, plan, tracker, o_port, in_port, rst_ports, order_idx
-        )
-      else:
-        await self._run_abstract_fifo(
-            node, plan, tracker, o_port, in_port, rst_ports, order_idx
-        )
-    except BaseException as exc:
-      if not isinstance(exc, asyncio.CancelledError):
-        self._failed = True
-      raise
-    finally:
-      for stream, entry in reader_cleanups:
-        stream.remove_reader(entry)
-      self._complete_task()
 
   async def _run_fused_merges(
       self,

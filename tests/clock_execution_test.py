@@ -512,8 +512,8 @@ class ClockExecutionTest(absltest.TestCase):
         expected_sync=[Absent, Absent, Absent, 10, 200, 30, 40, 500],
     )
 
-    # Base-left-shift `shift_reg` under SYNC does not attach an unread
-    # `_ClockTracker` port to a dynamic `fast` stream, so `fast` evicts cleanly.
+    # Base-left-shift `shift_reg` under SYNC does not attach an extra reader
+    # port to a dynamic `fast` stream, so `fast` evicts cleanly.
     observed_eviction: list[int] = []
 
     def dyn_fast_prog():
@@ -535,9 +535,11 @@ class ClockExecutionTest(absltest.TestCase):
 
     dyn_fast.configure_eviction = spy_configure  # type: ignore[method-assign]
     Scheduler.run_graph(g_dyn, horizon=12)
-    # Only the 3 real graph consumers (`fby`, `when`, `whennot`, `shift_reg` =
-    # 4 ports), with zero extra `_ClockTracker` reader from `fast_aligned`.
+    # Only the 4 real graph consumers (`fby`, `when`, `whennot`, `shift_reg`),
+    # with zero extra lowered clock reader from `fast_aligned`.
     self.assertEqual(observed_eviction, [4])
+    # Caller's Stage-1 graph stays intact with its abstract buffer node.
+    self.assertTrue(any(n.is_abstract_buffer() for n in g_dyn.nodes))
 
   # 4. Cyclic Moore buffers (with `fby` and pure Moore cycle without `fby`)
 
@@ -687,7 +689,7 @@ class ClockExecutionTest(absltest.TestCase):
     )
 
   def test_static_reset_in_periodic_step_base_clock(self):
-    """`_ClockTracker` handles static reset streams in `PeriodicStep`."""
+    """Handles static reset streams in `PeriodicStep` base clocks."""
     def prog():
       data = Stream([1, 2, 3, 4, 5, 6, 7, 8], period=[9])
       with reset(Stream([False, False, False, True], period=[False])):
@@ -1136,10 +1138,14 @@ class ClockExecutionTest(absltest.TestCase):
     def wire_prog():
       c = Stream([True, False, True, False], name='c')
       x = when(c, Stream([10, 20, 30, 40]))
-      return buffer(x)
+      return buffer(x, name='w')
 
     self._assert_full_parity(
         wire_prog, horizon=4, expected_sync=[10, Absent, 30, Absent]
+    )
+    self.assertEqual(
+        Scheduler.run(wire_prog, horizon=4, timing=Timing.SYNC, streams=('w',)),
+        {'w': [10, Absent, 30, Absent]},
     )
 
     # Monomorphic static stream directly in output AND via `streams=`.
@@ -1490,7 +1496,7 @@ class ClockExecutionTest(absltest.TestCase):
     self._assert_full_parity(prog_whennot_reset_shifted, horizon=6)
 
     # P0 #4: Shifted polymorphic static selector inside `with reset(r):` stays
-    # synchronized across resets in `_ClockTracker` and `lower_buffers`.
+    # synchronized across resets under `lower_buffers`.
     def prog_shifted_poly_reset():
       p = Stream(period=[True, False, False], name='p')
       r = Stream([False, False, True, False, False, False], name='r')
@@ -1614,8 +1620,97 @@ class ClockExecutionTest(absltest.TestCase):
     clks_sym = check_clocks(g_sym)
     with self.assertRaises(ClockError):
       Scheduler.run_graph(g_sym, horizon=4, clocks=clks_sym)
+    g_sym_scott = build_graph(
+        prog_pure_sym, timing=Timing.SYNC, domain=Domain.SCOTT, optimize=False
+    )
+    with self.assertRaises(ClockError):
+      Scheduler.run_graph(g_sym_scott, horizon=4)
     low_sym = lower_buffers(g_sym, clks_sym, sym_streams={'c_sym': c_ext})
     check_clocks(low_sym)
+
+    # A graph with both a synthesized unifier and an ungrounded user `ClockSym`
+    # raises `ClockError` (not `ValueError` from `materialize_unifiers`).
+    def prog_unifier_and_ungrounded_sym():
+      m, s = ClockVar('m'), ClockVar('s')
+      c_sym = ClockSym('c_sym')
+      u = with_clock(Stream([False, True, False, True], name='u'), m)
+      cnt = with_clock(counter(1), m)
+      u_c = when(u, cnt)
+      clock_eq(clk(u_c), s >> P('(tf)*'))
+      z = Stream([1, 2, 3, 4], name='z', clock=c_sym)
+      return (current(P('(tf)*'), u_c, 0), z)
+
+    g_usym = build_graph(prog_unifier_and_ungrounded_sym, optimize=False)
+    clks_usym = check_clocks(g_usym)
+    self.assertTrue(clks_usym.unifiers)
+    with self.assertRaises(ClockError):
+      Scheduler.run_graph(g_usym, horizon=4, clocks=clks_usym)
+    g_usym_scott = build_graph(
+        prog_unifier_and_ungrounded_sym,
+        timing=Timing.SYNC,
+        domain=Domain.SCOTT,
+        optimize=False,
+    )
+    with self.assertRaises(ClockError):
+      Scheduler.run_graph(g_usym_scott, horizon=4)
+
+    # Chained `shift_reg` on a polymorphic `fby` clock checks cleanly under the
+    # basic `_ClockAnalyzer` (without any abstract buffer or annotations).
+    def prog_chained_poly_shift_reg():
+      fast = fby(True, lambda: ~fast)
+      x = Stream([1, 2, 3, 4], period=[5])
+      fast_y = shift_reg(when(fast, x) * 10, stages=1)
+      fast_aligned = shift_reg(fast_y, stages=2)
+      slow_y = shift_reg(whennot(fast, x) * 100, stages=3)
+      return merge(shift_reg(fast, stages=3), fast_aligned, slow_y)
+
+    g_csr = build_graph(prog_chained_poly_shift_reg, timing=Timing.SYNC)
+    check_clocks(g_csr)
+    self.assertEqual(
+        Scheduler.run_graph(g_csr, horizon=6),
+        [Absent, Absent, Absent, 10, 200, 30],
+    )
+
+    # Chained `shift_reg` on `base` unifies with an equal-delay `shift_reg` on a
+    # polymorphic root under the basic `_ClockAnalyzer`.
+    def prog_chained_base_vs_poly_shift_reg():
+      x = counter(1)
+      s = fby(10, lambda: s + 10)
+      return shift_reg(shift_reg(x, stages=1), stages=1) + shift_reg(
+          s, stages=2
+      )
+
+    g_cbp = build_graph(prog_chained_base_vs_poly_shift_reg, timing=Timing.SYNC)
+    check_clocks(g_cbp)
+    self.assertEqual(
+        Scheduler.run_graph(g_cbp, horizon=5),
+        [Absent, Absent, 11, 22, 33],
+    )
+
+    # Nested `shift_reg`s under distinct `reset(...)` scopes over a polymorphic
+    # root exercise recursive `_LeftShiftTerm` comparison, decomposition, and
+    # selector unwrapping in `_ClockAnalyzer`.
+    def prog_nested_reset_poly_shift_reg():
+      r1 = Stream([False, False, True, False, False, False], period=[False])
+      r2 = Stream([False, False, False, True, False, False], period=[False])
+      fast = fby(True, lambda: ~fast)
+      x = Stream([1, 2, 3, 4], period=[5])
+      with reset(r1):
+        f1 = shift_reg(fast, stages=1)
+        a1 = shift_reg(when(fast, x) * 10, stages=1)
+        b1 = shift_reg(whennot(fast, x) * 100, stages=1)
+      with reset(r2):
+        f2 = shift_reg(f1, stages=1)
+        a2 = shift_reg(a1, stages=1)
+        b2 = shift_reg(b1, stages=1)
+        return merge(f2, a2, b2)
+
+    g_nrp = build_graph(prog_nested_reset_poly_shift_reg, timing=Timing.SYNC)
+    check_clocks(g_nrp)
+    self.assertEqual(
+        Scheduler.run_graph(g_nrp, horizon=6),
+        [Absent, Absent, 10, Absent, 30, 400],
+    )
 
     # P1 #16.2: Non-1-periodic polymorphic static reset on a unifier-grounded
     # stateful node preserves its reset cadence on `clock(usup)`.
@@ -1705,6 +1800,68 @@ class ClockExecutionTest(absltest.TestCase):
     )
     self.assertTrue(Scheduler.deadlocked)
     self.assertEqual(out_rcyc, [Bottom] * 6)
+
+  def test_left_shift_peeling_requires_base_root(self):
+    def assert_fails_on_bad(prog):
+      graph = build_graph(prog, timing=Timing.SYNC)
+      with self.assertRaisesRegex(ClockError, 'incompatible') as err:
+        check_clocks(graph)
+      self.assertIs(err.exception.node, graph.producer(graph.output[0]))
+
+    # Cross-reset-scope `_LeftShiftTerm` must not commute past a trailing
+    # `PeriodicStep` from another reset scope.
+    def prog_cross_reset_scope():
+      r1 = Stream([False, False, True, False], name='r1')
+      r2 = Stream([False, False, False, True], name='r2')
+      a = fby(1, lambda: a + 1)
+      b = fby(10, lambda: b + 10)
+      with reset(r1):
+        s1 = shift_reg(a, stages=1)
+      with reset(r2):
+        s2_inner = shift_reg(b, stages=1)
+      with reset(r1):
+        s2 = when(P('f(t)*'), s2_inner)
+      return (s1 + s2, a + counter(1))
+
+    assert_fails_on_bad(prog_cross_reset_scope)
+
+    # A polymorphic `_ClockVar` root does not commute with trailing
+    # `PeriodicStep(delay(k))`, both with empty (`m=0`) and non-empty (`m=1`)
+    # steps on the left-shift side.
+    for wrap in (False, True):
+      with self.subTest(wrap=wrap):
+
+        def prog_poly_var_delay(wrap_lhs=wrap):
+          c = Stream([True, False, True, False], name='c')
+          a = fby(1, lambda: a + 1)
+          b = fby(10, lambda: b + 10)
+          s1 = shift_reg(a, stages=1)
+          if wrap_lhs:
+            s1 = when(P('f(t)*'), s1)
+            s2 = when(P('ff(t)*'), b)
+          else:
+            s2 = when(P('f(t)*'), b)
+          return (
+              s1 + s2,
+              a + counter(1),
+              b + when(c, Stream([1, 2, 3, 4], period=[5])),
+          )
+
+        assert_fails_on_bad(prog_poly_var_delay)
+
+    # Positive control: peeling against a grounded `_BaseTerm` succeeds.
+    def prog_base_root_delay():
+      a = fby(1, lambda: a + 1)
+      s1 = when(P('f(t)*'), shift_reg(a, stages=1))
+      s2 = when(P('ff(t)*'), counter(10))
+      return s1 + s2
+
+    g_base = build_graph(prog_base_root_delay, timing=Timing.SYNC)
+    check_clocks(g_base)
+    self.assertEqual(
+        Scheduler.run_graph(g_base, horizon=5),
+        [Absent, Absent, 14, 16, 18],
+    )
 
 
 if __name__ == '__main__':
