@@ -101,7 +101,7 @@ from psyre.payload import (
 )
 from psyre.scheduler import Scheduler
 from psyre.static_stream import StaticSequence, StaticWord, same_const_value
-from psyre.stream import Stream, resolve_stream
+from psyre.stream import SlotChannel, Stream, resolve_stream
 
 # pylint: enable=g-import-not-at-top,g-importing-member,g-multiple-import
 
@@ -335,7 +335,7 @@ class PayloadTest(absltest.TestCase):
         lambda: Stream([existing]),
         lambda: Stream.periodic([existing], [0]),
         lambda: StaticWord([existing]),
-        lambda: Stream().push(existing, 0),
+        lambda: SlotChannel(Stream()).push(existing, 0),
     ):
       with self.assertRaisesRegex(TypeError, 'Stream'):
         bad_stream()

@@ -1354,8 +1354,8 @@ class KahnTest(absltest.TestCase):
           self.assertIsInstance(eg.exception.exceptions[0], ValueError)
           self.assertIn(match_msg, str(eg.exception.exceptions[0]))
           self.assertEqual(stderr.getvalue(), '')
-          self.assertEmpty(handles['a'].seq)
-          self.assertEmpty(handles['b'].seq)
+          self.assertIsNone(Scheduler.current().channel_of(handles['a']))
+          self.assertIsNone(Scheduler.current().channel_of(handles['b']))
 
   def test_deferred_mux_dedup_and_post_skip_parity(self):
     def mux_thunk_dedup():

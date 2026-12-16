@@ -29,6 +29,7 @@ from typing import Any
 from psyre.common import (
     Absent,
     Timing,
+    UNREADY,
     prepare_buffer,
     prepare_merge,
     prepare_shift_reg,
@@ -36,6 +37,7 @@ from psyre.common import (
     prepare_whennot,
     psyre_loop,
     pull,
+    pull_unready,
     register_primitives,
 )
 # Re-export timing-independent primitives so `register_primitives(Timing.SYNC,
@@ -97,12 +99,15 @@ __all__ = (
 @psyre_loop(prepare=prepare_when)
 async def when(o_stream, c_stream, i_stream, *, selector=None):
   """Downsamples an input stream, emitting Absent when condition fails."""
-  cond = await pull(c_stream)
+  if (cond := c_stream.try_pull_ready()) is UNREADY:
+    cond = await pull_unready(c_stream, 'when()')
   if cond is Absent:
     o_stream.push(Absent)
     i_stream.skip_absent()
-  elif bool(cond) if selector is None else selector(cond):
-    o_stream.push(await pull(i_stream))
+  elif cond if selector is None else selector(cond):
+    if (val := i_stream.try_pull_ready()) is UNREADY:
+      val = await pull_unready(i_stream, 'when()')
+    o_stream.push(val)
   else:
     o_stream.push(Absent)
     i_stream.skip()
@@ -111,12 +116,15 @@ async def when(o_stream, c_stream, i_stream, *, selector=None):
 @psyre_loop(prepare=prepare_whennot)
 async def whennot(o_stream, c_stream, i_stream):
   """Downsamples an input stream, emitting Absent when condition is true."""
-  cond = await pull(c_stream)
+  if (cond := c_stream.try_pull_ready()) is UNREADY:
+    cond = await pull_unready(c_stream, 'whennot()')
   if cond is Absent:
     o_stream.push(Absent)
     i_stream.skip_absent()
   elif not cond:
-    o_stream.push(await pull(i_stream))
+    if (val := i_stream.try_pull_ready()) is UNREADY:
+      val = await pull_unready(i_stream, 'whennot()')
+    o_stream.push(val)
   else:
     o_stream.push(Absent)
     i_stream.skip()
@@ -125,12 +133,24 @@ async def whennot(o_stream, c_stream, i_stream):
 @psyre_loop(prepare=prepare_merge)
 async def merge(o_stream, s_stream, *arm_streams, lookup):
   """Merges synchronous streams according to a selector stream."""
-  tag = await pull(s_stream)
-  sel = None if tag is Absent else lookup(tag)
-  o_stream.push(Absent if sel is None else await pull(arm_streams[sel]))
-  for idx, arm_stream in enumerate(arm_streams):
-    if idx != sel:
+  if (tag := s_stream.try_pull_ready()) is UNREADY:
+    tag = await pull_unready(s_stream, 'merge()')
+  if tag is Absent:
+    o_stream.push(Absent)
+    for arm_stream in arm_streams:
       arm_stream.skip_absent()
+    return
+  sel = (0 if tag else 1) if lookup.is_boolean else lookup(tag)
+  arm = arm_streams[sel]
+  if (val := arm.try_pull_ready()) is UNREADY:
+    val = await pull_unready(arm, 'merge()')
+  o_stream.push(val)
+  if len(arm_streams) == 2:
+    arm_streams[1 - sel].skip_absent()
+  else:
+    for idx, arm_stream in enumerate(arm_streams):
+      if idx != sel:
+        arm_stream.skip_absent()
 
 
 @psyre_loop(prepare=prepare_buffer, stateful=True)

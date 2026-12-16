@@ -32,6 +32,7 @@ from psyre.automaton import (
 )
 from psyre.builder import build_graph
 from psyre.common import (
+    Bottom,
     Timing,
     buffer,
     counter,
@@ -288,7 +289,9 @@ class AnalysisTest(absltest.TestCase):
           causality_analysis=False,
       )
       self.assertTrue(Scheduler.deadlocked)
-      self.assertEqual(a_trace, [])
+      self.assertEqual(
+          a_trace, [Bottom, Bottom, Bottom] if sem is Timing.SYNC else []
+      )
 
 
 if __name__ == '__main__':

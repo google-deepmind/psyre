@@ -14,6 +14,7 @@
 """End-to-end execution and lowering tests for extended periodic clocks."""
 
 import enum
+from unittest import mock
 
 from absl.testing import absltest
 # pylint: disable=g-importing-member,g-multiple-import
@@ -60,7 +61,7 @@ from psyre.match import case, match
 from psyre.optimization import optimize_graph
 from psyre.periodic_clock import P
 from psyre.scheduler import Scheduler
-from psyre.stream import Stream
+from psyre.stream import SlotChannel, Stream
 from psyre.trace import present_values
 # pylint: enable=g-importing-member,g-multiple-import
 
@@ -527,14 +528,15 @@ class ClockExecutionTest(absltest.TestCase):
 
     g_dyn = build_graph(dyn_fast_prog, timing=Timing.SYNC)
     dyn_fast = g_dyn.resolve_named_streams(('dyn_fast',))['dyn_fast']
-    orig_configure = dyn_fast.configure_eviction
+    orig_configure = SlotChannel.configure_eviction
 
-    def spy_configure(readers):
-      observed_eviction.append(len(readers))
-      orig_configure(readers)
+    def spy_configure(ch, readers):
+      if ch.stream is dyn_fast:
+        observed_eviction.append(len(readers))
+      orig_configure(ch, readers)
 
-    dyn_fast.configure_eviction = spy_configure  # type: ignore[method-assign]
-    Scheduler.run_graph(g_dyn, horizon=12)
+    with mock.patch.object(SlotChannel, 'configure_eviction', spy_configure):
+      Scheduler.run_graph(g_dyn, horizon=12)
     # Only the 4 real graph consumers (`fby`, `when`, `whennot`, `shift_reg`),
     # with zero extra lowered clock reader from `fast_aligned`.
     self.assertEqual(observed_eviction, [4])

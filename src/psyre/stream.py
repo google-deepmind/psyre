@@ -11,14 +11,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Psyre Stream channel, Stage-2 StreamPort cursor, and pointwise operators.
+"""Psyre Stream handles, per-session SlotChannel buffers, and StreamPort cursors.
 
 A `Stream` is either:
 
-* **Dynamic** (`Stream()`): an empty single-assignment channel populated at
-  Stage-2 runtime by a single producer `Node` (pushing `Absent` on inactive
-  ticks under `Timing.SYNC`). Dynamic streams carry a concrete monomorphic
-  synchronous clock (`base` or `clock(...)`).
+* **Dynamic** (`Stream()`): a Stage-1 handle populated at Stage-2 runtime via a
+  per-session `SlotChannel` by a single producer `Node` (pushing `Absent` on
+  inactive ticks under `Timing.SYNC`). Dynamic streams carry a concrete
+  monomorphic synchronous clock (`base` or `clock(...)`).
 * **Static** (`Stream(v)`, `Stream([v0, ...])`, `Stream(word)`,
   `Stream(prefix, period=p)`, or `Stream.periodic(prefix, period)`): an
   eventually periodic infinite sequence consisting of a finite `prefix` followed
@@ -33,7 +33,6 @@ fixed clock and are *never* implicitly downsampled by `match`/`automaton`.
 See `psyre.clock` for full details on polymorphic clock instantiation.
 """
 
-import asyncio
 from collections.abc import Callable, Iterator
 import functools
 import logging
@@ -132,10 +131,8 @@ def wrap_const_literals(
   """Wraps pure literal positional args as 1-periodic `Stream.constant`s."""
 
   def _wrap(arg: Any) -> Any:
-    if (
-        isinstance(arg, Stream)
-        or is_thunk(arg)
-        or contains_stream_or_thunk(arg, include_zero_arg_fn=True)
+    if isinstance(arg, Stream) or contains_stream_or_thunk(
+        arg, include_zero_arg_fn=True
     ):
       return arg
     return Stream.constant(arg)
@@ -193,7 +190,7 @@ setattr(_stream_setitem._psyre_step_func, '_psyre_side_effect', True)  # pylint:
 
 
 class Stream:
-  """Single-assignment stream channel with pointwise operators.
+  """Pure Stage-1 stream handle with pointwise operators.
 
   Note: Psyre stores references to stream values without defensively copying
   them. Mutable PyTree payloads may be updated via `__setitem__`
@@ -223,6 +220,16 @@ class Stream:
     eliminates the outer `when(Stream(True), ...)` wrapper.
   """
 
+  __slots__ = (
+      'id',
+      'name',
+      'static',
+      'static_sequence',
+      '_is_const',
+      '_const_value',
+      '__weakref__',
+  )
+
   _id: int = 0
   _psyre_is_stream: bool = True
   __array_priority__: int = 1000
@@ -234,17 +241,6 @@ class Stream:
   static_sequence: StaticSequence | None
   _is_const: bool
   _const_value: Any
-  seq: list[Any]
-  _seq_base: int
-  _head: int
-  _evict_enabled: bool
-  _readers: list[Any] | None
-  _single_reader: Any
-  _evict_stride: int
-  _evict_countdown: int
-  _waiters: dict[
-      int, list[tuple[asyncio.Future[Any], asyncio.Task[Any] | None]]
-  ]
 
   def __new__(
       cls,
@@ -267,7 +263,7 @@ class Stream:
       period: Any = UNSET,
       clock: Any = UNSET,
   ):
-    """Initializes a Stream channel and registers it if Stage 1 is active.
+    """Initializes a Stream handle and registers it if Stage 1 is active.
 
     With no positional arguments and no `period`, creates a dynamic stream
     (`static=False`). Otherwise, creates a **static** stream backed by a
@@ -320,8 +316,12 @@ class Stream:
     """
     if clock is not UNSET and not is_thunk(clock):
       clock = as_clock_expr(clock)
+    builder = active_builder.get()
     if isinstance(value, Stream) and period is UNSET:
-      builder = active_builder.get()
+      if clock is not UNSET and builder is None:
+        raise RuntimeError(
+            'Stream(clock=...) requires an active Stage-1 GraphBuilder.'
+        )
       if builder is not None:
         builder.add_stream(self)
         if name and name != self.name:
@@ -352,7 +352,7 @@ class Stream:
       )
     else:
       spec = StaticSequence.from_value(value)
-    if clock is not UNSET and active_builder.get() is None:
+    if clock is not UNSET and builder is None:
       raise RuntimeError(
           'Stream(clock=...) requires an active Stage-1 GraphBuilder.'
       )
@@ -364,7 +364,7 @@ class Stream:
   def _init_fields(
       self, *, name: str, spec: StaticSequence | None
   ) -> None:
-    """Initializes core Stream identity and backing static/dynamic storage."""
+    """Initializes core Stage-1 Stream identity and static sequence spec."""
     self.id = Stream._id
     Stream._id += 1
     self.name = name
@@ -372,15 +372,6 @@ class Stream:
     self.static = spec is not None
     self._is_const = spec is not None and spec.is_one_periodic
     self._const_value = spec.const_value if self._is_const else UNSET
-    self.seq = []
-    self._seq_base = 0
-    self._head = 0
-    self._evict_enabled = False
-    self._readers = None
-    self._single_reader = None
-    self._evict_stride = 1
-    self._evict_countdown = 0
-    self._waiters = {}
 
   def _register_in_builder(self, *, clock_polymorphic: bool = False) -> None:
     """Registers `self` with any active Stage-1 GraphBuilder."""
@@ -393,7 +384,7 @@ class Stream:
         and not spec.is_one_periodic
         and any(not _is_const_false_reset(r) for r in reset_stack.get())
     ):
-      source = Stream._from_static_sequence(spec, name=self.name)
+      source = Stream._new_detached(name=self.name, spec=spec)
       self.static = False
       self.static_sequence = None
       builder.add_static_stream_node(
@@ -403,17 +394,10 @@ class Stream:
       builder.add_stream(self, created_here=True)
 
   @classmethod
-  def _new_detached(cls, *, name: str = '') -> 'Stream':
-    """Creates an unregistered dynamic `Stream` without touching active builder."""
-    stream = super().__new__(cls)
-    stream._init_fields(name=name, spec=None)
-    return stream
-
-  @classmethod
-  def _from_static_sequence(
-      cls, spec: StaticSequence, *, name: str = ''
+  def _new_detached(
+      cls, *, name: str = '', spec: StaticSequence | None = None
   ) -> 'Stream':
-    """Creates an unregistered backing static `Stream` from `spec`."""
+    """Creates an unregistered `Stream` without touching the active builder."""
     stream = super().__new__(cls)
     stream._init_fields(name=name, spec=spec)
     return stream
@@ -438,24 +422,11 @@ class Stream:
     tag = self._debug_tag()
     if self.static_sequence is not None:
       return f'{tag}{self.static_sequence}'
-    items = ', '.join(format_tag(v) for v in self.seq[self._head :])
-    if self._seq_base or self._head:
-      return f'{tag}[@{self._seq_base + self._head}:][{items}]'
-    return f'{tag}[{items}]'
-
-  @property
-  def pushed_count(self) -> int:
-    """Total logical slots pushed onto this dynamic `Stream`."""
-    return self._seq_base + len(self.seq)
+    return tag
 
   @property
   def is_one_periodic(self) -> bool:
-    """True when this static stream repeats a single constant value (`[v]*`).
-
-    Used for Stage-1 constant checks and avoiding redundant `static_stream`
-    nodes; clock inference treats all unpinned static streams uniformly as
-    clock-polymorphic regardless of `is_one_periodic`.
-    """
+    """True when this static stream repeats a single constant value (`[v]*`)."""
     return self._is_const
 
   @property
@@ -472,214 +443,19 @@ class Stream:
     return self.static_sequence.value_at(index)
 
   def trace(self, horizon: int, *, pad_bottom: bool = False) -> list[Any]:
-    """Returns dynamic values or the unclocked dense static sequence."""
-    validate_non_negative_int(horizon, 'horizon')
-    if pad_bottom:
-      sched = active_scheduler.get()
-      if active_builder.get() is not None or (
-          sched is not None and sched.is_executing_tasks()
-      ):
-        raise RuntimeError(
-            'Stream.trace(pad_bottom=True) can only be used after a Scheduler '
-            'run completes.'
-        )
-    if self.static_sequence is not None:
-      return self.static_sequence.trace(horizon)
-    if self._seq_base or self._head:
+    """Returns `horizon` elements of a static `Stream`."""
+    del pad_bottom
+    if self.static_sequence is None:
+      validate_non_negative_int(horizon, 'horizon')
       raise RuntimeError(
-          'Full trace unavailable for evicted intermediate stream.'
+          'Dynamic Stream carries no runtime values outside a Scheduler '
+          'session; use Scheduler.run() or SlotChannel.trace().'
       )
-    if pad_bottom:
-      if horizon < len(self.seq):
-        raise ValueError(
-            f'Cannot pad trace to horizon {horizon} < pushed count '
-            f'{len(self.seq)}.'
-        )
-      if len(self.seq) < horizon:
-        return [*self.seq, *([Bottom] * (horizon - len(self.seq)))]
-    return list(self.seq)
-
-  def _sync_eviction_mode(self, readers: list[Any]) -> None:
-    """Updates cached single-reader pointer and sweep stride for `readers`."""
-    self._single_reader = readers[0] if len(readers) == 1 else None
-    self._evict_stride = min(max(8, len(readers) * 2), 64)
-
-  def configure_eviction(self, readers: list[Any]) -> None:
-    """Enables sliding-window slot eviction for an unprobed dynamic stream.
-
-    Live dynamic entries map `logical_index == _seq_base + pos` over the window
-    `[_seq_base + _head, _seq_base + len(seq))`. Cleared prefix slots in
-    `seq[:_head]` hold `None` until amortized compaction removes them. Each
-    entry in `readers` is a monotonic consumer `StreamPort`.
-
-    Args:
-      readers: Active consumer port registrations reading this stream.
-    """
-    if self.static:
-      return
-    self._evict_enabled = True
-    self._readers = list(readers)
-    self._sync_eviction_mode(self._readers)
-    self._evict_countdown = self._evict_stride
-
-  def _evict_before(self, target: int) -> None:
-    """Reclaims stored dynamic stream slots with logical index `< target`."""
-    rel = target - self._seq_base
-    head = self._head
-    if rel <= head:
-      return
-    seq = self.seq
-    seq_len = len(seq)
-    if rel >= seq_len:
-      seq.clear()
-      self._seq_base += seq_len
-      self._head = 0
-      return
-    for pos in range(head, rel):
-      seq[pos] = None
-    self._head = rel
-    # Hysteresis compaction avoids O(n) `list.pop(0)` / prefix shifts per tick.
-    if rel >= 64 and rel * 2 >= seq_len:
-      del seq[:rel]
-      self._seq_base += rel
-      self._head = 0
-
-  def evict_ready(self) -> None:
-    """Evicts dynamic stream slots already passed by every active reader."""
-    if not self._evict_enabled:
-      return
-    readers = self._readers
-    if not readers:
-      if not self._waiters and self.seq:
-        self._evict_before(self._seq_base + len(self.seq))
-      return
-    self._evict_before(min(entry.index for entry in readers))
-
-  def remove_reader(self, entry: Any) -> None:
-    """Detaches a completed reader registration and reclaims passed slots."""
-    readers = self._readers
-    if not self._evict_enabled or readers is None:
-      return
-    for pos, candidate in enumerate(readers):
-      if candidate is entry:
-        readers.pop(pos)
-        break
-    self._sync_eviction_mode(readers)
-    self.evict_ready()
-
-  def reset(self) -> None:
-    """Clears dynamic stream buffers and pending waiters for a fresh run."""
-    if not self.static:
-      self.seq.clear()
-      self._seq_base = 0
-      self._head = 0
-      self._evict_enabled = False
-      self._readers = None
-      self._single_reader = None
-      self._evict_stride = 1
-      self._evict_countdown = 0
-      self._waiters.clear()
-
-  async def pull(self, index: int) -> Any:
-    """Returns the value at the given stream index, waiting if not yet pushed."""
-    if self.static:
-      return self.static_value_at(index)
-    if index < 0:
-      raise ValueError(f'Stream index must be non-negative, got {index}.')
-    base = self._seq_base
-    if index < base + self._head:
-      raise RuntimeError(f'Stream slot {index} was already evicted.')
-    seq = self.seq
-    if index < base + len(seq):
-      value = seq[index - base]
-    else:
-      fut: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
-      waiter = (fut, asyncio.current_task())
-      self._waiters.setdefault(index, []).append(waiter)
-      try:
-        value = await fut
-      finally:
-        waiters = self._waiters.get(index)
-        if waiters is not None:
-          try:
-            waiters.remove(waiter)
-          except ValueError:
-            pass
-          if not waiters:
-            self._waiters.pop(index, None)
-    if value is Bottom:
-      raise RuntimeError('pull() must never observe Bottom.')
-    return value
-
-  def push(self, value: Any, index: int) -> None:
-    """Stores a value at the stream index and resolves any pending waiters."""
-    if self.static:
-      raise RuntimeError('Cannot push to a static stream.')
-    if value is Bottom:
-      raise TypeError(
-          'Bottom cannot be pushed; only used to pad traces to horizon.'
-      )
-    if value is not Absent and type(value) not in BUILTIN_SCALAR_TYPES:
-      reject_callable(value, label='Stream value', reject_streams=True)
-    # Note: stream payload immutability is intentionally not checked or
-    # enforced at runtime; the behavior of mutating values on streams is
-    # unspecified.
-    seq = self.seq
-    pushed = self._seq_base + len(seq)
-    if index != pushed:
-      raise RuntimeError(
-          f'Out-of-order push at slot {index}; expected {pushed}.'
-      )
-    waiters = self._waiters.pop(index, None) if self._waiters else None
-    if self._evict_enabled:
-      single = self._single_reader
-      if not waiters and (
-          single.index > pushed if single is not None else not self._readers
-      ):
-        if seq:
-          seq.clear()
-          self._head = 0
-        self._seq_base = pushed + 1
-        return
-      seq.append(value)
-      if single is None:
-        self._evict_countdown -= 1
-        if self._evict_countdown <= 0:
-          self._evict_countdown = self._evict_stride
-          self.evict_ready()
-    else:
-      seq.append(value)
-    if waiters:
-      sched = active_scheduler.get()
-      for fut, task in waiters:
-        if not fut.done():
-          fut.set_result(value)
-          # Eagerly clear `task` from `_blocked` before it resumes on the next
-          # event-loop turn so `_check_deadlock` stays O(1) and cannot mistake
-          # woken waiters for a deadlock.
-          if sched is not None and task is not None:
-            sched.unblock_task(task, self)
+    return self.static_sequence.trace(horizon)
 
   @classmethod
   def constant(cls, value: Any, *, name: str = '') -> 'Stream':
-    """Returns a 1-periodic constant `Stream` repeating `value` verbatim.
-
-    Unlike `Stream([v0, v1])` (which constructs a temporal sequence), this wraps
-    any first-order Python object verbatim—including a `list`, `StaticWord`,
-    `StaticSequence`, `np.ndarray`, or `jax.Array`—as a single constant payload
-    repeated at every active tick (`[value]*`).
-
-    Args:
-      value: First-order constant payload (must not be a `Stream`, `LazyThunk`,
-        `Absent`/`Bottom` sentinel, or callable).
-      name: Optional human-readable stream name.
-
-    Returns:
-      A 1-periodic, clock-polymorphic static `Stream`.
-
-    Raises:
-      TypeError: If `value` is a `Stream`, `LazyThunk`, sentinel, or callable.
-    """
+    """Returns a 1-periodic constant `Stream` repeating `value` verbatim."""
     if isinstance(value, Stream):
       raise TypeError(
           'Stream.constant() cannot wrap a Stream instance; use Stream(s) to '
@@ -699,44 +475,12 @@ class Stream:
 
   @classmethod
   def once(cls, k: int, *, name: str = '') -> 'Stream':
-    """Returns an `O(1)` static impulse stream emitting `True` once at `k`.
-
-    Symbolically represented as `StaticWord(False) * k + True` followed by
-    `[False]*` (independent of `k` in both memory and construction time).
-    Outside any `with reset(...)` / `automaton` state scope this yields a
-    clock-polymorphic static `Stream`; inside a reset scope it yields a
-    resettable `static_stream` node that rewinds to index `0` on reset.
-
-    Args:
-      k: Non-negative integer index of the single `True` tick (booleans are
-        rejected).
-      name: Optional human-readable stream/node name.
-
-    Returns:
-      A `Stream` yielding `True` at index `k` and `False` elsewhere.
-
-    Raises:
-      ValueError: If `k` is negative, a `bool`, or not an `int`.
-    """
+    """Returns an `O(1)` static impulse stream emitting `True` once at `k`."""
     return cls(StaticSequence.once(k), name=name)
 
   @classmethod
   def on_base(cls, value: Any, *, name: str = '') -> 'Stream':
-    """Anchors a static waveform or literal onto the global base clock `.`.
-
-    Shorthand for `when(Stream(True), value, name=name)`. Unlike unpinned
-    `Stream([...])` (which is clock-polymorphic `∀ ?a. ?a` and advances only on
-    each consumer arm's active ticks), `Stream.on_base([...])` advances once per
-    global base-clock tick.
-
-    Args:
-      value: Static `Stream`, `StaticWord`, `StaticSequence`, `list`, or scalar
-        literal to anchor on `BASE_CLOCK`.
-      name: Optional Stage-1 node/stream name.
-
-    Returns:
-      A dynamic `Stream` pinned to `BASE_CLOCK`.
-    """
+    """Anchors a static waveform or literal onto the global base clock `.`."""
     return when(cls(True), value, name=name)
 
   @classmethod
@@ -759,19 +503,7 @@ class Stream:
     )
 
   def __setitem__(self, key: Any, value: Any) -> None:
-    """Mutates `self[key] = value` in place at each active tick via `@psyre_sequ`.
-
-    Supports all Psyre mutable PyTree payloads (`list`, `dict`, `OrderedDict`,
-    `bytearray`, writable `np.ndarray`, and custom mutable PyTrees implementing
-    `__setitem__`), including dynamic `Stream`/thunk keys, slices, and values.
-    Semantics are determined by the dataflow schedule (synchronized at cycle
-    boundaries under `Timing.SYNC`) and are undefined when multiple
-    `__setitem__` nodes race within a single clock cycle.
-
-    Args:
-      key: Index, key, slice, or `Stream`/PyTree of indices for assignment.
-      value: Replacement value, `Stream`, thunk, or PyTree of values.
-    """
+    """Mutates `self[key] = value` in place at each active tick via `@psyre_sequ`."""
     reject_sentinel(key, label='Stream.__setitem__ key')
     reject_sentinel(value, label='Stream.__setitem__ value')
     if not contains_stream_or_thunk(key, include_zero_arg_fn=True):
@@ -913,88 +645,320 @@ class Stream:
 setattr(Stream, '__class_getitem__', classmethod(types.GenericAlias))
 
 
-class StreamPort:
-  """Lightweight Stage-2 per-port read/write cursor over a Stream."""
+class SlotChannel:
+  """Per-session Stage-2 slot buffer backing one dynamic `Stream`.
 
-  __slots__ = ('stream', 'index')
+  Supports two storage layouts so Stage-1 `Stream` stays immutable across
+  concurrent or repeated `Scheduler` sessions:
+
+  * **Dense mode** (`sparse=False`, default for `Domain.KAHN`): contiguous
+    sliding-window list `[_seq_base + _head, _seq_base + len(_seq))` with
+    in-order writes and optional Tier-2 sliding-window eviction across
+    monotonic readers.
+  * **Sparse mode** (`sparse=True`, used by `Domain.SCOTT`): arbitrary
+    out-of-order single-assignment `dict[int, Any]` keyed by slot index.
+  """
+
+  __slots__ = (
+      'stream',
+      '_sparse',
+      '_on_fill',
+      '_slots',
+      '_filled_prefix',
+      '_seq',
+      '_seq_base',
+      '_head',
+      '_evict_enabled',
+      '_readers',
+      '_single_reader',
+      '_evict_stride',
+      '_evict_countdown',
+  )
 
   stream: Stream
+  _sparse: bool
+  _on_fill: Callable[[Stream, int, Any], None] | None
+  _slots: dict[int, Any] | None
+  _filled_prefix: int
+  _seq: list[Any] | None
+  _seq_base: int
+  _head: int
+  _evict_enabled: bool
+  _readers: list[Any] | None
+  _single_reader: Any
+  _evict_stride: int
+  _evict_countdown: int
+
+  def __init__(
+      self,
+      stream: Stream,
+      *,
+      sparse: bool = False,
+      on_fill: Callable[[Stream, int, Any], None] | None = None,
+  ):
+    if stream.static:
+      raise RuntimeError('Cannot create a SlotChannel for a static stream.')
+    self.stream = stream
+    self._sparse = sparse
+    self._on_fill = on_fill
+    self._slots = {} if sparse else None
+    self._filled_prefix = 0
+    self._seq = None if sparse else []
+    self._seq_base = 0
+    self._head = 0
+    self._evict_enabled = False
+    self._readers = None
+    self._single_reader = None
+    self._evict_stride = 1
+    self._evict_countdown = 0
+
+  @property
+  def slots(self) -> dict[int, Any]:
+    """Returns the sparse slot mapping (sparse mode only)."""
+    if self._slots is None:
+      raise RuntimeError('SlotChannel.slots is only available in sparse mode.')
+    return self._slots
+
+  @property
+  def pushed_count(self) -> int:
+    """Total logical slots pushed onto a dense `SlotChannel`."""
+    if self._seq is None:
+      raise RuntimeError(
+          'SlotChannel.pushed_count is only available in dense mode.'
+      )
+    return self._seq_base + len(self._seq)
+
+  @property
+  def buffered_len(self) -> int:
+    """Number of currently live buffered slots retained in memory."""
+    if self._sparse:
+      assert self._slots is not None
+      return len(self._slots)
+    assert self._seq is not None
+    return len(self._seq) - self._head
+
+  @property
+  def filled_prefix(self) -> int:
+    """Length of the contiguous filled prefix `[0, k)` on this channel."""
+    return self._filled_prefix if self._sparse else self.pushed_count
+
+  def configure_eviction(self, readers: list[Any]) -> None:
+    """Enables sliding-window slot eviction for an unprobed dense channel."""
+    if self._sparse:
+      return
+    self._evict_enabled = True
+    self._readers = list(readers)
+    self._single_reader = self._readers[0] if len(self._readers) == 1 else None
+    self._evict_stride = min(max(8, len(self._readers) * 2), 64)
+    self._evict_countdown = self._evict_stride
+
+  def _evict_before(self, target: int) -> None:
+    """Reclaims stored dynamic slots with logical index `< target`."""
+    rel = target - self._seq_base
+    head = self._head
+    if rel <= head:
+      return
+    seq = self._seq
+    assert seq is not None
+    seq_len = len(seq)
+    if rel >= seq_len:
+      seq.clear()
+      self._seq_base += seq_len
+      self._head = 0
+      return
+    # Hysteresis compaction avoids O(n) `list.pop(0)` / prefix shifts per tick.
+    if rel >= 64 and rel * 2 >= seq_len:
+      del seq[:rel]
+      self._seq_base += rel
+      self._head = 0
+      return
+    for pos in range(head, rel):
+      seq[pos] = None
+    self._head = rel
+
+  def trace(
+      self,
+      horizon: int,
+      *,
+      pad_bottom: bool = False,
+  ) -> list[Any]:
+    """Materializes a trace list up to `horizon` from this channel."""
+    validate_non_negative_int(horizon, 'horizon')
+    if pad_bottom or self._sparse:
+      sched = active_scheduler.get()
+      if active_builder.get() is not None or (
+          sched is not None and sched.is_active_run()
+      ):
+        raise RuntimeError(
+            'SlotChannel.trace(pad_bottom=True) can only be used after a '
+            'Scheduler run completes.'
+        )
+    if self._sparse:
+      assert self._slots is not None
+      return [self._slots.get(k, Bottom) for k in range(horizon)]
+    if self._seq_base or self._head:
+      raise RuntimeError(
+          'Full trace unavailable for evicted intermediate stream.'
+      )
+    seq = self._seq
+    assert seq is not None
+    if pad_bottom:
+      if horizon < len(seq):
+        raise ValueError(
+            f'Cannot pad trace to horizon {horizon} < pushed count {len(seq)}.'
+        )
+      if len(seq) < horizon:
+        return [*seq, *([Bottom] * (horizon - len(seq)))]
+    return list(seq)
+
+  def push(self, value: Any, index: int) -> None:
+    """Stores a single-assignment value at `index` and notifies listeners."""
+    if type(value) not in BUILTIN_SCALAR_TYPES:
+      if value is Bottom:
+        raise TypeError(
+            'Bottom cannot be pushed; only used to pad traces to horizon.'
+        )
+      if value is not Absent:
+        reject_callable(value, label='Stream value', reject_streams=True)
+    # Reject bool (subclass of int) without two isinstance calls.
+    if type(index) is not int or index < 0:  # pylint: disable=unidiomatic-typecheck
+      validate_non_negative_int(index, 'Stream index')
+    if self._sparse:
+      slots = self._slots
+      assert slots is not None
+      if index in slots:
+        tag = self.stream._debug_tag()  # pylint: disable=protected-access
+        raise RuntimeError(f'Slot {index} of {tag} filled twice.')
+      slots[index] = value
+      if index == self._filled_prefix:
+        prefix = index + 1
+        while prefix in slots:
+          prefix += 1
+        self._filled_prefix = prefix
+    else:
+      seq = self._seq
+      assert seq is not None
+      pushed = self._seq_base + len(seq)
+      if index != pushed:
+        raise RuntimeError(
+            f'Out-of-order push at slot {index}; expected {pushed}.'
+        )
+      if self._evict_enabled:
+        single = self._single_reader
+        if single.index > pushed if single is not None else not self._readers:
+          if seq:
+            seq.clear()
+            self._head = 0
+          self._seq_base = pushed + 1
+        else:
+          seq.append(value)
+          if single is None:
+            self._evict_countdown -= 1
+            if self._evict_countdown <= 0:
+              self._evict_countdown = self._evict_stride
+              assert self._readers is not None
+              self._evict_before(min(r.index for r in self._readers))
+      else:
+        seq.append(value)
+    if self._on_fill is not None:
+      self._on_fill(self.stream, index, value)
+
+
+class StreamPort:
+  """Unified Stage-2 per-port cursor over a static `Stream` or `SlotChannel`."""
+
+  __slots__ = ('stream', '_channel', 'index')
+
+  stream: Stream
+  _channel: SlotChannel | None
   index: int
 
-  def __init__(self, stream: Stream):
+  def __init__(
+      self,
+      stream: Stream,
+      channel: SlotChannel | None = None,
+      index: int = 0,
+  ):
+    if stream.static:
+      self._channel = None
+    else:
+      if channel is None:
+        raise RuntimeError('Dynamic StreamPort requires a SlotChannel.')
+      self._channel = channel
     self.stream = stream
-    self.index = 0
+    self.index = index
 
   def __str__(self) -> str:
-    return f'{self.stream}@{self.index}'
+    return f'{self.stream._debug_tag()}@{self.index}'  # pylint: disable=protected-access
 
   def try_pull_ready(self) -> Any:
     """Synchronously reads next slot if already available, else `UNREADY`."""
-    stream = self.stream
     idx = self.index
-    if stream.static:
-      if stream._is_const:  # pylint: disable=protected-access
-        result = stream._const_value  # pylint: disable=protected-access
-      else:
-        spec = stream.static_sequence
-        assert spec is not None
-        result = spec.value_at(idx)
+    # Reject bool (subclass of int) without two isinstance calls.
+    if type(idx) is not int or idx < 0:  # pylint: disable=unidiomatic-typecheck
+      validate_non_negative_int(idx, 'Stream index')
+    ch = self._channel
+    if ch is not None:
+      if ch._sparse:  # pylint: disable=protected-access
+        slots = ch._slots  # pylint: disable=protected-access
+        assert slots is not None
+        result = slots.get(idx, UNREADY)
+        if result is UNREADY:
+          return UNREADY
+        if result is Bottom:
+          raise RuntimeError('pull() must never observe Bottom.')
+        if logger.level <= _DEBUG and logger.isEnabledFor(_DEBUG):
+          logger.debug(
+              'pull %s, %s -> %s',
+              self.stream._debug_tag(),  # pylint: disable=protected-access
+              idx,
+              format_tag(result),
+          )
+        self.index = idx + 1
+        return result
+      base = ch._seq_base  # pylint: disable=protected-access
+      head = ch._head  # pylint: disable=protected-access
+      pos = idx - base
+      if pos < head:
+        raise RuntimeError(f'Stream slot {idx} was already evicted.')
+      seq = ch._seq  # pylint: disable=protected-access
+      assert seq is not None
+      seq_len = len(seq)
+      if pos >= seq_len:
+        return UNREADY
+      result = seq[pos]
+      if result is Bottom:
+        raise RuntimeError('pull() must never observe Bottom.')
       if logger.level <= _DEBUG and logger.isEnabledFor(_DEBUG):
         logger.debug(
             'pull %s, %s -> %s',
-            stream._debug_tag(),  # pylint: disable=protected-access
+            self.stream._debug_tag(),  # pylint: disable=protected-access
             idx,
             format_tag(result),
         )
-      self.index = idx + 1
+      next_idx = idx + 1
+      self.index = next_idx
+      # O(1) non-compacting single-reader fast path; compaction delegates to
+      # `SlotChannel._evict_before` so hysteresis lives in one place.
+      if ch._single_reader is self:  # pylint: disable=protected-access
+        next_pos = pos + 1
+        if next_pos == seq_len:
+          seq.clear()
+          ch._seq_base = next_idx  # pylint: disable=protected-access
+          ch._head = 0  # pylint: disable=protected-access
+        elif pos == head and next_pos < 64:
+          seq[pos] = None
+          ch._head = next_pos  # pylint: disable=protected-access
+        else:
+          ch._evict_before(next_idx)  # pylint: disable=protected-access
       return result
-    if idx < 0:
-      raise ValueError(f'Stream index must be non-negative, got {idx}.')
-    base = stream._seq_base  # pylint: disable=protected-access
-    head = stream._head  # pylint: disable=protected-access
-    if idx < base + head:
-      raise RuntimeError(f'Stream slot {idx} was already evicted.')
-    seq = stream.seq
-    pos = idx - base
-    seq_len = len(seq)
-    if pos >= seq_len:
-      return UNREADY
-    result = seq[pos]
-    if result is Bottom:
-      raise RuntimeError('pull() must never observe Bottom.')
-    if logger.level <= _DEBUG and logger.isEnabledFor(_DEBUG):
-      logger.debug(
-          'pull %s, %s -> %s',
-          stream._debug_tag(),  # pylint: disable=protected-access
-          idx,
-          format_tag(result),
-      )
-    next_idx = idx + 1
-    self.index = next_idx
-    # Intentional hot-loop inline mirror of `Stream._evict_before` avoiding a
-    # method call per single-reader pull.
-    if stream._single_reader is self:  # pylint: disable=protected-access
-      next_pos = pos + 1
-      if next_pos == seq_len:
-        seq.clear()
-        stream._seq_base = next_idx  # pylint: disable=protected-access
-        stream._head = 0  # pylint: disable=protected-access
-      elif pos == head:
-        seq[pos] = None
-        stream._head = next_pos  # pylint: disable=protected-access
-        if next_pos >= 64 and next_pos * 2 >= seq_len:
-          del seq[:next_pos]
-          stream._seq_base = base + next_pos  # pylint: disable=protected-access
-          stream._head = 0  # pylint: disable=protected-access
-      else:
-        stream._evict_before(next_idx)  # pylint: disable=protected-access
-    return result
-
-  async def pull(self) -> Any:
-    """Pulls the next value from the stream and advances the cursor."""
-    idx = self.index
     stream = self.stream
-    result = await stream.pull(idx)
+    if stream._is_const:  # pylint: disable=protected-access
+      result = stream._const_value  # pylint: disable=protected-access
+    else:
+      spec = stream.static_sequence
+      assert spec is not None
+      result = spec.value_at(idx)
     if logger.level <= _DEBUG and logger.isEnabledFor(_DEBUG):
       logger.debug(
           'pull %s, %s -> %s',
@@ -1003,12 +967,13 @@ class StreamPort:
           format_tag(result),
       )
     self.index = idx + 1
-    if stream._single_reader is self:  # pylint: disable=protected-access
-      stream._evict_before(idx + 1)  # pylint: disable=protected-access
     return result
 
   def push(self, value: Any) -> None:
-    """Pushes a value into the stream and advances the cursor."""
+    """Pushes a value into the backing `SlotChannel` and advances the cursor."""
+    ch = self._channel
+    if ch is None:
+      raise RuntimeError('Cannot push to a static stream.')
     idx = self.index
     if logger.level <= _DEBUG and logger.isEnabledFor(_DEBUG):
       logger.debug(
@@ -1017,22 +982,24 @@ class StreamPort:
           idx,
           format_tag(value),
       )
-    self.stream.push(value, idx)
+    ch.push(value, idx)
     self.index = idx + 1
 
   def skip(self) -> None:
     """Advances the read cursor past an active-tick discarded slot."""
-    stream = self.stream
     idx = self.index
+    if type(idx) is not int or idx < 0:  # pylint: disable=unidiomatic-typecheck
+      validate_non_negative_int(idx, 'Stream index')
     if logger.level <= _DEBUG and logger.isEnabledFor(_DEBUG):
       logger.debug(
           'skip %s, %s',
-          stream._debug_tag(),  # pylint: disable=protected-access
+          self.stream._debug_tag(),  # pylint: disable=protected-access
           idx,
       )
     self.index = idx + 1
-    if stream._single_reader is self:  # pylint: disable=protected-access
-      stream._evict_before(idx + 1)  # pylint: disable=protected-access
+    ch = self._channel
+    if ch is not None and ch._single_reader is self:  # pylint: disable=protected-access
+      ch._evict_before(idx + 1)  # pylint: disable=protected-access
 
   def skip_absent(self) -> None:
     """Advances past an inactive (`Absent`) dynamic slot, preserving statics."""
@@ -1052,22 +1019,7 @@ def same_stream_or_const(a: Stream, b: Stream) -> bool:
 
 
 def resolve_stream(stream_or_thunk: Any) -> Stream:
-  """Resolves a deferred Stage-1 thunk or wraps a literal into a Stream.
-
-  Stage-1 thunks (zero-argument functions and `LazyThunk` proxies) must resolve
-  directly to a `Stream` instance (never to a callable, nested thunk, or bare
-  non-`Stream` value). Non-thunk arguments are wrapped via `Stream(...)`.
-
-  Args:
-    stream_or_thunk: A `Stream`, a Stage-1 thunk evaluating to a `Stream`, or a
-      literal/sequence wrapped via `Stream(...)`.
-
-  Returns:
-    The resolved `Stream` instance.
-
-  Raises:
-    TypeError: If a Stage-1 thunk resolves to a callable or non-`Stream` value.
-  """
+  """Resolves a deferred Stage-1 thunk or wraps a literal into a Stream."""
   if is_thunk(stream_or_thunk):
     resolved = force_thunk(stream_or_thunk)
     if not isinstance(resolved, Stream):

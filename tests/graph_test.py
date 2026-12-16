@@ -20,6 +20,7 @@ import inspect
 import logging
 import math
 from typing import Any, NamedTuple
+from unittest import mock
 import weakref
 
 from absl.testing import absltest
@@ -72,6 +73,7 @@ from psyre.match import (
     match,
 )
 from psyre.scheduler import Scheduler
+from psyre.scott import RuntimeEngine
 from psyre.static_stream import (
     ConcatWord,
     EMPTY_WORD,
@@ -83,6 +85,7 @@ from psyre.static_stream import (
     word_concat,
 )
 from psyre.stream import (
+    SlotChannel,
     Stream,
     StreamPort,
     resolve_stream,
@@ -350,7 +353,7 @@ class GraphTest(absltest.TestCase):
         and not name.startswith('__')
         and isinstance(value, bool)
     }
-    self.assertEqual(private_bool_attrs, {'_deadlocked', '_failed', '_running'})
+    self.assertEqual(private_bool_attrs, {'_deadlocked', '_running'})
 
     bad_stream: Any = 123
     with self.assertRaisesRegex(TypeError, 'Expected Stream'):
@@ -484,9 +487,11 @@ class GraphTest(absltest.TestCase):
             'block': {'a': [11, 0, 31, 0], 'b': [1, 21, 1, 41]},
         },
     )
-    # Runtime buffers are released once run_graph() finishes extracting traces:
-    self.assertEmpty(handles['mid'].seq)
-    self.assertEmpty(handles['tagged'].seq)
+    # Stage-1 Streams hold no runtime buffers and session channels are released:
+    self.assertFalse(hasattr(handles['mid'], 'seq'))
+    self.assertFalse(hasattr(handles['tagged'], 'seq'))
+    self.assertIsNone(Scheduler.current().channel_of(handles['mid']))
+    self.assertIsNone(Scheduler.current().channel_of(handles['tagged']))
 
     # Buffers are also cleared if Stage 2 raises mid-run.
     @psyre_comb
@@ -508,8 +513,8 @@ class GraphTest(absltest.TestCase):
     with self.assertRaises(ExceptionGroup):
       Scheduler.run_graph(fail_graph, horizon=4)
     self.assertFalse(Scheduler.deadlocked)
-    self.assertEmpty(fail_handles['src'].seq)
-    self.assertEmpty(fail_handles['out'].seq)
+    self.assertIsNone(Scheduler.current().channel_of(fail_handles['src']))
+    self.assertIsNone(Scheduler.current().channel_of(fail_handles['out']))
     self.assertEqual(Scheduler.run_graph(fail_graph, horizon=2), [0, 1])
 
     # Explicit streams= overrides output PyTree and captures only named streams:
@@ -1535,7 +1540,7 @@ class GraphTest(absltest.TestCase):
             [2, 3],
         )
 
-  def test_push_unblocks_waiting_task_without_quadratic_deadlock_scan(self):
+  def test_push_wakes_waiters_linearly_without_deadlock_polling(self):
     def cyclic_chain():
       n = 30
       x = counter(0)
@@ -1546,23 +1551,20 @@ class GraphTest(absltest.TestCase):
       return cur
 
     g = build_graph(cyclic_chain, timing=Timing.SYNC, optimize=False)
-    orig_check = Scheduler._check_deadlock  # pylint: disable=protected-access
-    full_scans = 0
+    orig_resume = RuntimeEngine._resume  # pylint: disable=protected-access
+    resumes = 0
 
-    def counting_check(sched: Scheduler) -> None:
-      nonlocal full_scans
-      if sched._tasks and len(sched._blocked) >= len(sched._tasks):  # pylint: disable=protected-access
-        full_scans += 1
-      orig_check(sched)
+    def counting_resume(engine, comp) -> None:
+      nonlocal resumes
+      resumes += 1
+      orig_resume(engine, comp)
 
-    Scheduler._check_deadlock = counting_check  # type: ignore[method-assign]  # pylint: disable=protected-access
-    try:
+    with mock.patch.object(RuntimeEngine, '_resume', counting_resume):
       res = Scheduler.run_graph(g, horizon=10)
-    finally:
-      Scheduler._check_deadlock = orig_check  # type: ignore[method-assign]  # pylint: disable=protected-access
     self.assertEqual(res[:4], [30, 32, 34, 36])
-    # Without unblocking woken waiters inside Stream.push, full_scans is O(N*H).
-    self.assertLessEqual(full_scans, 10)
+    # Causal tick-by-tick scheduling wakes each node linearly per tick.
+    self.assertGreaterEqual(resumes, len(g.nodes) * 10)
+    self.assertLessEqual(resumes, len(g.nodes) * 10 * 2)
 
   def test_static_stream_validation_prefix_period_and_indices(self):
     # Absent / Bottom rejected in BOTH prefix and period.
@@ -2504,7 +2506,7 @@ class GraphTest(absltest.TestCase):
             ),
         ):
           out = Stream()
-          gen = make_gen(StreamPort(out))
+          gen = make_gen(StreamPort(out, SlotChannel(out)))
           await anext(gen)
           try:
             with self.assertRaisesRegex(TypeError, 'Bottom cannot be pushed'):

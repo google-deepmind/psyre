@@ -26,6 +26,7 @@ import sys
 from psyre.common import (
     Absent,
     Timing,
+    UNREADY,
     prepare_buffer,
     prepare_merge,
     prepare_shift_reg,
@@ -34,6 +35,7 @@ from psyre.common import (
     psyre_loop,
     pull,
     pull_all,
+    pull_unready,
     register_primitives,
 )
 from psyre.common_primitives import (
@@ -92,9 +94,12 @@ __all__ = (
 @psyre_loop(prepare=prepare_when)
 async def when(o_stream, c_stream, i_stream, *, selector=None):
   """Downsamples an input stream when the condition stream matches."""
-  cond = await pull(c_stream)
-  if bool(cond) if selector is None else selector(cond):
-    o_stream.push(await pull(i_stream))
+  if (cond := c_stream.try_pull_ready()) is UNREADY:
+    cond = await pull_unready(c_stream, 'when()')
+  if cond if selector is None else selector(cond):
+    if (val := i_stream.try_pull_ready()) is UNREADY:
+      val = await pull_unready(i_stream, 'when()')
+    o_stream.push(val)
   else:
     i_stream.skip()
 
@@ -102,9 +107,12 @@ async def when(o_stream, c_stream, i_stream, *, selector=None):
 @psyre_loop(prepare=prepare_whennot)
 async def whennot(o_stream, c_stream, i_stream):
   """Downsamples an input stream when the condition stream is false."""
-  cond = await pull(c_stream)
+  if (cond := c_stream.try_pull_ready()) is UNREADY:
+    cond = await pull_unready(c_stream, 'whennot()')
   if not cond:
-    o_stream.push(await pull(i_stream))
+    if (val := i_stream.try_pull_ready()) is UNREADY:
+      val = await pull_unready(i_stream, 'whennot()')
+    o_stream.push(val)
   else:
     i_stream.skip()
 
@@ -112,8 +120,12 @@ async def whennot(o_stream, c_stream, i_stream):
 @psyre_loop(prepare=prepare_merge)
 async def merge(o_stream, s_stream, *arm_streams, lookup):
   """Merges complementary streams according to a selector stream."""
-  tag = await pull(s_stream)
-  o_stream.push(await pull(arm_streams[lookup(tag)]))
+  if (tag := s_stream.try_pull_ready()) is UNREADY:
+    tag = await pull_unready(s_stream, 'merge()')
+  arm = arm_streams[(0 if tag else 1) if lookup.is_boolean else lookup(tag)]
+  if (val := arm.try_pull_ready()) is UNREADY:
+    val = await pull_unready(arm, 'merge()')
+  o_stream.push(val)
 
 
 @psyre_loop(prepare=prepare_buffer, stateful=True)
@@ -151,22 +163,17 @@ async def shift_reg(
       yield
       o_stream.push(await pull(i_stream))
   buf = collections.deque((Absent,) * stages)
-  if present_stream is None:
-    while True:
-      if (yield):
-        buf = collections.deque((Absent,) * stages)
-      out = buf.popleft()
-      if out is not Absent:
-        o_stream.push(out)
-      buf.append(await pull(i_stream))
   while True:
     if (yield):
       buf = collections.deque((Absent,) * stages)
     out = buf.popleft()
     if out is not Absent:
       o_stream.push(out)
-    val, pres = await pull_all(i_stream, present_stream)
-    buf.append(val if pres else Absent)
+    if present_stream is None:
+      buf.append(await pull(i_stream))
+    else:
+      val, pres = await pull_all(i_stream, present_stream)
+      buf.append(val if pres else Absent)
 
 
 register_primitives(Timing.ASYNC, sys.modules[__name__])

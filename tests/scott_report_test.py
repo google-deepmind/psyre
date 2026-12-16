@@ -15,7 +15,7 @@
 
 A slot of a requested output that is still unfilled when the run ends is either
 cut by the horizon (`Scheduler.truncated`) or caught in a circular wait
-(`Scheduler.deadlocked`), as `psyre.scott.ScottEngine.unfinished` tells.
+(`Scheduler.deadlocked`), as `psyre.scott.RuntimeEngine.unfinished` tells.
 Programs run under `Timing.SYNC` and `Domain.SCOTT` with the default arguments
 of `Scheduler.run` unless stated.
 """
@@ -67,16 +67,16 @@ def _run(prog: Callable[[], Any], horizon: int, **kwargs: Any) -> Any:
 
 def _run_with_engine(
     prog: Callable[[], Any], horizon: int, **kwargs: Any
-) -> tuple[Any, scott.ScottEngine]:
+) -> tuple[Any, scott.RuntimeEngine]:
   """Runs `prog` under `Domain.SCOTT`; returns its traces and its engine."""
-  engines: list[scott.ScottEngine] = []
-  run = scott.ScottEngine.run
+  engines: list[scott.RuntimeEngine] = []
+  advance = scott.RuntimeEngine.advance
 
-  def spy(engine: scott.ScottEngine) -> None:
+  def spy(engine: scott.RuntimeEngine, target_horizon: int) -> None:
     engines.append(engine)
-    run(engine)
+    advance(engine, target_horizon)
 
-  with mock.patch.object(scott.ScottEngine, 'run', spy):
+  with mock.patch.object(scott.RuntimeEngine, 'advance', spy):
     traces = _run(prog, horizon, **kwargs)
   (engine,) = engines
   return traces, engine
@@ -465,9 +465,8 @@ class VerdictTest(absltest.TestCase):
     (post_node,) = (node for node in nodes if node.is_primitive('post'))
     other = build_graph(lambda: counter(name='c'), domain=Domain.SCOTT)
     cond = other.resolve_stream(other.output)
-    engine = scott.ScottEngine(
+    engine = scott.RuntimeEngine(
         nodes,
-        3,
         is_standard_reader=lambda node: True,
         clock_conditions={
             post_node.output.id: (scott.ClockCondition(cond, bool),)
@@ -475,10 +474,11 @@ class VerdictTest(absltest.TestCase):
     )
     # The step functions reach the engine through the active Scheduler.
     sched = Scheduler(Timing.SYNC, 3, graph, domain=Domain.SCOTT)
-    sched._scott = engine  # pylint: disable=protected-access
+    sched._engine = engine  # pylint: disable=protected-access
     token = active_scheduler.set(sched)
     try:
-      engine.run()
+      engine.advance(3)
+      engine.close()
     finally:
       active_scheduler.reset(token)
     whys = engine.unfinished(post_node.output)
@@ -524,14 +524,15 @@ class FlagsTest(absltest.TestCase):
       Scheduler.current().truncated = False
     self.assertTrue(Scheduler.truncated)
 
-  def test_kahn_run_never_sets_truncated(self):
+  def test_kahn_and_scott_share_deadlocked_and_truncated_flags(self):
     self.assertEqual(
         Scheduler.run(lambda: post(counter()), horizon=4), [1, 2, 3, Bottom]
     )
-    self.assertFalse(Scheduler.truncated)
+    self.assertTrue(Scheduler.truncated)
     self.assertFalse(Scheduler.deadlocked)
     for timing in Timing:
       with self.subTest(timing=timing):
+        expected = [Bottom, Bottom, Bottom] if timing is Timing.SYNC else []
         self.assertEqual(
             Scheduler.run(
                 _cyclic_sync_or_kahn,
@@ -539,12 +540,13 @@ class FlagsTest(absltest.TestCase):
                 timing=timing,
                 causality_analysis=False,
             ),
-            [],
+            expected,
         )
         self.assertTrue(Scheduler.deadlocked)
         self.assertFalse(Scheduler.truncated)
         Scheduler.run(_look_ahead, horizon=4, timing=timing)
-        self.assertFalse(Scheduler.truncated)
+        self.assertTrue(Scheduler.truncated)
+        self.assertFalse(Scheduler.deadlocked)
 
 
 class CrossDomainGraphExecutionTest(absltest.TestCase):
@@ -559,7 +561,7 @@ class CrossDomainGraphExecutionTest(absltest.TestCase):
           self.assertEqual(res['x'], [0, 1, 2, 3])
           self.assertEqual(res['p'], [1, 2, 3, Bottom])
           self.assertIs(Scheduler.domain, exec_domain)
-          self.assertEqual(Scheduler.truncated, exec_domain is Domain.SCOTT)
+          self.assertTrue(Scheduler.truncated)
           self.assertFalse(Scheduler.deadlocked)
     # A `Domain.KAHN`-built `backfill` graph runs cleanly under `Domain.SCOTT`.
     kahn_backfill = build_graph(_paper_backfill, domain=Domain.KAHN)

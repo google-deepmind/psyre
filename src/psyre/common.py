@@ -48,6 +48,7 @@ from typing import Any, Protocol
 
 # pylint: disable=g-importing-member,g-multiple-import
 from psyre.payload import (
+    BUILTIN_SCALAR_TYPES,
     CALL_PLAN_KWARG,
     PlanNode,
     is_array_object,
@@ -245,12 +246,13 @@ def require_timing_and_domain(
     return
   members = ' or '.join(str(member) for member in enum_cls)
   or_none = ' or None' if enum_cls is Timing and timing_may_be_none else ''
-  note = (
-      f' timing= and domain= are arguments of {caller}() itself: they are '
-      'not passed on to the program.'
-      if forwards_kwargs
-      else ''
-  )
+  if forwards_kwargs:
+    note = (
+        f' timing= and domain= are arguments of {caller}() itself: they are '
+        'not passed on to the program.'
+    )
+  else:
+    note = ''
   raise TypeError(
       f'{caller}({arg}=...) must be a {enum_cls.__name__} value ({members})'
       f'{or_none}, got {type(value).__name__}.{note}'
@@ -290,6 +292,11 @@ def _normalize_bool_tag(value: Any) -> Any:
 
 def tag_key(tag: Any) -> TagKey:
   """Returns a type-disambiguated key separating bools from ints."""
+  cls = type(tag)
+  if cls is bool:
+    return (True, tag)
+  if cls in BUILTIN_SCALAR_TYPES or cls.__module__ != 'numpy':
+    return (False, tag)
   norm = _normalize_bool_tag(tag)
   return (isinstance(norm, bool), norm)
 
@@ -942,12 +949,18 @@ active_scheduler: contextvars.ContextVar[Any] = contextvars.ContextVar(
 )
 
 
-def _require_scheduler(caller: str = 'pull()') -> Any:
-  """Returns the active Stage-2 Scheduler or raises RuntimeError."""
+def _require_engine(caller: str) -> Any:
+  """Returns the active Stage-2 RuntimeEngine or raises RuntimeError."""
   sched = active_scheduler.get()
-  if sched is None:
+  engine = None if sched is None else sched._engine  # pylint: disable=protected-access
+  if engine is None:
     raise RuntimeError(f'{caller} requires an active Scheduler run.')
-  return sched
+  return engine
+
+
+def pull_unready(stream: _StreamPort, caller: str = 'pull()') -> Any:
+  """Returns an awaitable pulling an unready port directly from the engine."""
+  return _require_engine(caller).pull(stream, _checked=True)
 
 
 async def pull(stream: _StreamPort) -> Any:
@@ -955,21 +968,21 @@ async def pull(stream: _StreamPort) -> Any:
   val = stream.try_pull_ready()
   if val is not UNREADY:
     return val
-  return await _require_scheduler('pull()').pull(stream)
+  return await pull_unready(stream, 'pull()')
 
 
 async def pull_all(*args: _StreamPort) -> tuple[Any, ...]:
   """Pulls one value from each input stream via the active Scheduler."""
   if not args:
     return ()
-  sched = None
+  engine = None
   out: list[Any] = []
   for port in args:
     val = port.try_pull_ready()
     if val is UNREADY:
-      if sched is None:
-        sched = _require_scheduler('pull_all()')
-      val = await sched.pull(port)
+      if engine is None:
+        engine = _require_engine('pull_all()')
+      val = await engine.pull(port, _checked=True)
     out.append(val)
   return tuple(out)
 
@@ -997,8 +1010,8 @@ async def nth_active_tick(port: _StreamPort, n: int) -> int:
       function.
     ValueError: In a `Domain.SCOTT` run, if `n` is not an integer >= 1.
   """
-  return await _require_scheduler('nth_active_tick()').nth_active_tick(
-      port, n
+  return await _require_engine('nth_active_tick()').nth_active_tick(
+      port.stream, port.index, n
   )
 
 
@@ -1017,40 +1030,9 @@ async def wait_horizon(index: int) -> None:
     ValueError: If `index` is not a non-negative integer.
   """
   validate_non_negative_int(index, 'index')
-  await _require_scheduler('wait_horizon()').wait_horizon(index)
-
-
-def next_start_flag(
-    pending: bool, reset_values: Iterable[Any]
-) -> tuple[bool | object, bool]:
-  """Derives the `start` flag of one tick of a stateful operator.
-
-  Shared by both execution engines, which read the reset values of the tick
-  themselves. All non-1-periodic resets are already lowered onto the node's
-  clock by `lower_resets()`, so a reset is `Absent` exactly on the node's
-  inactive ticks. On such a tick the flag is `Absent` and any pending start is
-  kept (preserving the tick-0 start, or an unlowered constant `True` sibling
-  reset) until the next active tick.
-
-  Args:
-    pending: True when a start is pending: before the first active tick, and
-      after a true reset seen on an inactive tick.
-    reset_values: Values of the operator's reset ports at this tick.
-
-  Returns:
-    `(flag, pending)`: the flag handed to the operator (`True` to restart,
-    `False` to continue, `Absent` when inactive) and the pending start for the
-    next tick.
-  """
-  has_absent = False
-  for r in reset_values:
-    if r is Absent:
-      has_absent = True
-    elif r:
-      pending = True
-  if has_absent:
-    return Absent, pending
-  return pending, False
+  engine = _require_engine('wait_horizon()')
+  if index >= engine.horizon:
+    await engine.wait_horizon(index, _checked=True)
 
 
 reset_stack: contextvars.ContextVar[tuple[Any, ...]] = contextvars.ContextVar(
@@ -1302,7 +1284,7 @@ async def _comb(
   # and `any(...)` allocations on hot operators (including `CombCallPlan` nodes
   # such as `stream[k]`, `relu`, `axpy`, and `pack_stream`). Under
   # `Timing.SYNC`, every port is pulled before checking `Absent` so port
-  # cursors and EOF barriers stay aligned.
+  # cursors stay aligned.
   i_vals: tuple[Any, ...] = ()
   if n == 0:
     if plan is None:
@@ -1310,7 +1292,7 @@ async def _comb(
   elif n == 1:
     v0 = args[0].try_pull_ready()
     if v0 is UNREADY:
-      v0 = await _require_scheduler('_comb()').pull(args[0])
+      v0 = await pull_unready(args[0], '_comb()')
     if v0 is Absent:
       o_stream.push(Absent)
       return
@@ -1322,10 +1304,10 @@ async def _comb(
     p0, p1 = args
     v0 = p0.try_pull_ready()
     if v0 is UNREADY:
-      v0 = await _require_scheduler('_comb()').pull(p0)
+      v0 = await pull_unready(p0, '_comb()')
     v1 = p1.try_pull_ready()
     if v1 is UNREADY:
-      v1 = await _require_scheduler('_comb()').pull(p1)
+      v1 = await pull_unready(p1, '_comb()')
     if v0 is Absent or v1 is Absent:
       o_stream.push(Absent)
       return
@@ -1396,6 +1378,7 @@ async def _sequ(
   # `call_args[0]` for 1 positional arg or `call_args` otherwise. Inactive
   # `SYNC` ticks deliver `start is Absent`, skipping inputs and pausing `gen`.
   plan = kwargs.get(CALL_PLAN_KWARG) if kwargs else None
+  n = len(args)
   gen = None
   try:
     while True:
@@ -1404,7 +1387,7 @@ async def _sequ(
         logger.debug(
             'sequ %s, arity=%d, kwargs=%s',
             callable_name(inst_func),
-            len(args),
+            n,
             tuple(kwargs),
         )
       if start is Absent:
@@ -1412,7 +1395,20 @@ async def _sequ(
           stream.skip_absent()
         o_stream.push(Absent)
         continue
-      i_vals = await pull_all(*args) if args else ()
+      if n == 0:
+        i_vals: tuple[Any, ...] = ()
+      elif n == 1:
+        if (v0 := args[0].try_pull_ready()) is UNREADY:
+          v0 = await pull_unready(args[0], '_sequ()')
+        i_vals = (v0,)
+      elif n == 2:
+        if (v0 := args[0].try_pull_ready()) is UNREADY:
+          v0 = await pull_unready(args[0], '_sequ()')
+        if (v1 := args[1].try_pull_ready()) is UNREADY:
+          v1 = await pull_unready(args[1], '_sequ()')
+        i_vals = (v0, v1)
+      else:
+        i_vals = await pull_all(*args)
       if start or gen is None:
         if gen is not None:
           gen.close()

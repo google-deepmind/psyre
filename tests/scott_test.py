@@ -538,7 +538,7 @@ class ScottEngineTest(absltest.TestCase):
 
   def test_error_before_the_engine_runs_leaves_scheduler_reusable(self):
     with mock.patch(
-        'psyre.scheduler.ScottEngine', side_effect=ValueError('no engine')
+        'psyre.scheduler.RuntimeEngine', side_effect=ValueError('no engine')
     ):
       with self.assertRaisesRegex(ValueError, 'no engine'):
         Scheduler.run(_lustre_basics, horizon=8, domain=Domain.SCOTT)
@@ -553,15 +553,16 @@ class ScottEngineTest(absltest.TestCase):
       await asyncio.sleep(0)
       o_port.push(await pull(i_port))
 
-    self.assertEqual(
-        Scheduler.run(lambda: sleepy(counter()), horizon=3), [0, 1, 2]
-    )
-    with self.assertRaises(ExceptionGroup) as ctx:
-      Scheduler.run(lambda: sleepy(counter()), horizon=3, domain=Domain.SCOTT)
-    self.assertIsInstance(ctx.exception.exceptions[0], RuntimeError)
-    self.assertRegex(
-        str(ctx.exception.exceptions[0]), 'sleepy.*may only await'
-    )
+    for domain in Domain:
+      with self.subTest(domain=domain):
+        with self.assertRaises(ExceptionGroup) as ctx:
+          Scheduler.run(
+              lambda: sleepy(counter()), horizon=3, domain=domain
+          )
+        self.assertIsInstance(ctx.exception.exceptions[0], RuntimeError)
+        self.assertRegex(
+            str(ctx.exception.exceptions[0]), 'sleepy.*may only await'
+        )
 
   def test_plain_step_func_with_unknown_cursor_rules_runs_in_order(self):
     # A plain `@psyre_loop` step function that rewinds its input cursor between
@@ -578,14 +579,14 @@ class ScottEngineTest(absltest.TestCase):
     )
 
   def test_post_cycle_runs_and_run_terminates(self):
-    engines: list[scott.ScottEngine] = []
-    run = scott.ScottEngine.run
+    engines: list[scott.RuntimeEngine] = []
+    advance = scott.RuntimeEngine.advance
 
-    def spy(engine: scott.ScottEngine) -> None:
+    def spy(engine: scott.RuntimeEngine, target_horizon: int) -> None:
       engines.append(engine)
-      run(engine)
+      advance(engine, target_horizon)
 
-    with mock.patch.object(scott.ScottEngine, 'run', spy):
+    with mock.patch.object(scott.RuntimeEngine, 'advance', spy):
       trace = Scheduler.run(_post_cycle, horizon=3, domain=Domain.SCOTT)
     self.assertEqual(trace, [3, 3, 3])
     self.assertFalse(Scheduler.deadlocked)
@@ -640,12 +641,12 @@ class ScottEngineTest(absltest.TestCase):
           await wait_horizon(i_port.index)
         o_port.push(await pull(i_port))
 
-    engines: list[scott.ScottEngine] = []
-    run = scott.ScottEngine.run
+    engines: list[scott.RuntimeEngine] = []
+    advance = scott.RuntimeEngine.advance
 
-    def spy(engine: scott.ScottEngine) -> None:
+    def spy(engine: scott.RuntimeEngine, target_horizon: int) -> None:
       engines.append(engine)
-      run(engine)
+      advance(engine, target_horizon)
 
     def prog(op: Callable[..., Stream]) -> dict[str, Stream]:
       p = op(5, n=2)
@@ -658,12 +659,12 @@ class ScottEngineTest(absltest.TestCase):
         (Domain.SCOTT, static_lookahead),
     ):
       with self.subTest(domain=domain, op=op.__name__):
-        with mock.patch.object(scott.ScottEngine, 'run', spy):
+        with mock.patch.object(scott.RuntimeEngine, 'advance', spy):
           traces = Scheduler.run(prog, horizon=6, domain=domain, op=op)
         self.assertEqual(traces['p'], [5, 5, 5, 5, Bottom, Bottom])
         self.assertEqual(traces['q'], [6, 6, 6, 6, Bottom, Bottom])
         self.assertFalse(Scheduler.deadlocked)
-    _, engine = engines
+    engine = engines[-1]
     suspended = engine.suspended()
     # The driver suspends at tick 4 waiting for horizon > 6, while downstream
     # `p + 1` per-tick computations at ticks 4 and 5 wait for `p@4` and `p@5`.

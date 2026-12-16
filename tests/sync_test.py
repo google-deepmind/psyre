@@ -76,7 +76,7 @@ from psyre.math import (
 )
 from psyre.payload import register_pytree_node, unregister_pytree_node
 from psyre.scheduler import Scheduler
-from psyre.stream import Stream, StreamPort
+from psyre.stream import SlotChannel, Stream, StreamPort
 from tests import test_utils
 from psyre.trace import (
     is_absent,
@@ -758,8 +758,8 @@ class SyncTest(absltest.TestCase):
         causality_analysis=False,
     )
     self.assertTrue(Scheduler.deadlocked)
-    self.assertEqual(a_out, [])
-    self.assertEqual(b_out, [])
+    self.assertEqual(a_out, [Bottom] * 5)
+    self.assertEqual(b_out, [Bottom] * 5)
     self.assertEqual(healthy_out, [1, 3, 6, 10, 15])
 
     def delayed_cycle():
@@ -778,7 +778,7 @@ class SyncTest(absltest.TestCase):
         causality_analysis=False,
     )
     self.assertTrue(Scheduler.deadlocked)
-    self.assertEqual(x_out, [10, 11])
+    self.assertEqual(x_out, [10, 11, Bottom, Bottom, Bottom])
 
   def test_math_primitives_and_stream_sum(self):
     def prog():
@@ -822,53 +822,59 @@ class SyncTest(absltest.TestCase):
     static_s = Stream([1, 2])
     self.assertEqual(static_s.trace(4, pad_bottom=True), [1, 2, 2, 2])
 
-    async def check_stream_guards() -> None:
-      dyn = Stream()
-      with self.assertRaisesRegex(TypeError, 'Bottom cannot be pushed'):
-        dyn.push(Bottom, 0)
-      with self.assertRaisesRegex(RuntimeError, 'Out-of-order push'):
-        dyn.push(1, 1)
-      dyn.push(10, 0)
-      with self.assertRaisesRegex(ValueError, 'pushed count 1'):
-        dyn.trace(0, pad_bottom=True)
-      # Bottom padding happens only on the returned trace; seq stays unmutated.
-      padded = dyn.trace(3, pad_bottom=True)
-      self.assertEqual(padded[0], 10)
-      self.assertTrue(is_bottom(padded, 1))
-      self.assertTrue(is_bottom(padded, 2))
-      self.assertEqual(dyn.trace(3), [10])
-      self.assertEqual(await dyn.pull(0), 10)
+    dyn_s = Stream()
+    with self.assertRaisesRegex(RuntimeError, 'Dynamic Stream carries no'):
+      dyn_s.trace(2)
+    # Static Stream rejects SlotChannel; dynamic StreamPort requires a channel.
+    with self.assertRaisesRegex(RuntimeError, 'static stream'):
+      SlotChannel(static_s)
+    with self.assertRaisesRegex(RuntimeError, 'requires a SlotChannel'):
+      StreamPort(dyn_s)
+    # Failed clock guard in Stream(existing, name=..., clock=...) leaves `name`
+    # untouched on the wrapped stream.
+    unnamed = Stream()
+    with self.assertRaisesRegex(TypeError, 'ClockExpr or PeriodicWord'):
+      Stream(unnamed, name='should_not_stick', clock=Stream(True))
+    self.assertEqual(unnamed.name, '')
 
-      # Per-pull waiter isolation: cancelling one waiter never cancels or blocks
-      # a sibling waiter on the same slot (even if push races before unwinding).
-      shared = Stream()
-      with self.assertRaisesRegex(ValueError, 'non-negative'):
-        await shared.pull(-1)
-      w1 = asyncio.create_task(shared.pull(0))
-      w2 = asyncio.create_task(shared.pull(0))
-      await asyncio.sleep(0)
-      w1.cancel()
-      with self.assertRaises(asyncio.CancelledError):
-        await w1
-      shared.push(42, 0)
-      self.assertEqual(await w2, 42)
-      # Synchronous push right after cancel (before cancelled task unwinds).
-      r1 = asyncio.create_task(shared.pull(1))
-      r2 = asyncio.create_task(shared.pull(1))
-      await asyncio.sleep(0)
-      r1.cancel()
-      shared.push(99, 1)
-      with self.assertRaises(asyncio.CancelledError):
-        await r1
-      self.assertEqual(await r2, 99)
+    dyn = SlotChannel(dyn_s)
+    with self.assertRaisesRegex(TypeError, 'Bottom cannot be pushed'):
+      dyn.push(Bottom, 0)
+    with self.assertRaisesRegex(RuntimeError, 'Out-of-order push'):
+      dyn.push(1, 1)
+    dyn.push(10, 0)
+    with self.assertRaisesRegex(ValueError, 'pushed count 1'):
+      dyn.trace(0, pad_bottom=True)
+    # Bottom padding happens only on the returned trace; channel stays intact.
+    padded = dyn.trace(3, pad_bottom=True)
+    self.assertEqual(padded[0], 10)
+    self.assertTrue(is_bottom(padded, 1))
+    self.assertTrue(is_bottom(padded, 2))
+    self.assertEqual(dyn.trace(3), [10])
+    self.assertEqual(StreamPort(dyn_s, dyn).try_pull_ready(), 10)
 
-      # Defense-in-depth: pull() rejects a manually injected Bottom value.
-      injected = Stream()
-      injected.seq.append(Bottom)
-      with self.assertRaisesRegex(RuntimeError, 'must never observe Bottom'):
-        await injected.pull(0)
+    # Negative port index, invalid skip(), and injected Bottom are rejected.
+    neg_port = StreamPort(dyn_s, dyn, -1)
+    with self.assertRaisesRegex(ValueError, 'non-negative'):
+      neg_port.try_pull_ready()
+    with self.assertRaisesRegex(ValueError, 'non-negative'):
+      neg_port.skip()
+    injected_s = Stream()
+    injected = SlotChannel(injected_s)
+    injected._seq.append(Bottom)  # pylint: disable=protected-access
+    with self.assertRaisesRegex(RuntimeError, 'must never observe Bottom'):
+      StreamPort(injected_s, injected).try_pull_ready()
 
-    asyncio.run(check_stream_guards())
+    # Two channels on the same Stage-1 Stream are completely isolated.
+    s_shared = Stream(name='shared')
+    ch_dense = SlotChannel(s_shared)
+    ch_sparse = SlotChannel(s_shared, sparse=True)
+    ch_dense.push(1, 0)
+    ch_sparse.push(20, 2)
+    self.assertEqual(ch_dense.trace(2), [1])
+    self.assertEqual(ch_sparse.trace(3), [Bottom, Bottom, 20])
+    with self.assertRaisesRegex(RuntimeError, 'filled twice'):
+      ch_sparse.push(99, 2)
 
     # Primitives must never push Bottom during Stage 2.
     @psyre_comb
@@ -1280,12 +1286,16 @@ class SyncTest(absltest.TestCase):
         )
 
   def test_bottom_guards_on_trace_and_selectors(self):
-    # `pad_bottom=True` must not be observable during Stage 1 or Stage 2 tasks.
-    dyn = Stream()
+    # `pad_bottom=True` and sparse `trace()` must not be observable during
+    # Stage 1 or Stage 2 tasks.
+    dyn = SlotChannel(Stream())
+    sparse_dyn = SlotChannel(Stream(), sparse=True)
 
     def stage1_trace_probe():
       with self.assertRaisesRegex(RuntimeError, 'after a Scheduler run'):
         dyn.trace(2, pad_bottom=True)
+      with self.assertRaisesRegex(RuntimeError, 'after a Scheduler run'):
+        sparse_dyn.trace(2)
       return Stream(1)
 
     Scheduler.run(stage1_trace_probe, horizon=2, timing=Timing.SYNC)
@@ -1294,6 +1304,8 @@ class SyncTest(absltest.TestCase):
     def stage2_trace_probe(x):
       with self.assertRaisesRegex(RuntimeError, 'after a Scheduler run'):
         dyn.trace(2, pad_bottom=True)
+      with self.assertRaisesRegex(RuntimeError, 'after a Scheduler run'):
+        sparse_dyn.trace(2)
       with self.assertRaisesRegex(RuntimeError, 'after a Scheduler run'):
         Scheduler.current().extract_traces(pad_bottom=True)
       return x
@@ -1355,14 +1367,17 @@ class SyncTest(absltest.TestCase):
           # Direct O(1) multi-stage fby_step.
           i_dir = Stream()
           j_dir = Stream()
+          i_ch = SlotChannel(i_dir)
+          j_ch = SlotChannel(j_dir)
           for k, (iv, jv) in enumerate(zip(init_seq, j_seq)):
-            i_dir.push(iv, k)
-            j_dir.push(jv, k)
+            i_ch.push(iv, k)
+            j_ch.push(jv, k)
           o_dir = Stream()
+          o_ch = SlotChannel(o_dir)
           gen_dir = sync_primitives.fby_step(
-              StreamPort(o_dir),
-              None if is_pre else StreamPort(i_dir),
-              StreamPort(j_dir),
+              StreamPort(o_dir, o_ch),
+              None if is_pre else StreamPort(i_dir, i_ch),
+              StreamPort(j_dir, j_ch),
               n=n,
           )
           await anext(gen_dir)
@@ -1371,20 +1386,21 @@ class SyncTest(absltest.TestCase):
           await gen_dir.aclose()
 
           # Reference chain of `n` synchronous 1-stage `fby_step_1` delays.
-          stage_out = j_dir
+          stage_s, stage_ch = j_dir, j_ch
           for _ in range(n):
-            next_out = Stream()
+            next_s = Stream()
+            next_ch = SlotChannel(next_s)
             ref_gen = sync_primitives.fby_step_1(
-                StreamPort(next_out),
-                None if is_pre else StreamPort(i_dir),
-                StreamPort(stage_out),
+                StreamPort(next_s, next_ch),
+                None if is_pre else StreamPort(i_dir, i_ch),
+                StreamPort(stage_s, stage_ch),
             )
             await anext(ref_gen)
             for st in start_seq:
               await ref_gen.asend(st)
             await ref_gen.aclose()
-            stage_out = next_out
-          return list(o_dir.seq), list(stage_out.seq)
+            stage_s, stage_ch = next_s, next_ch
+          return o_ch.trace(h), stage_ch.trace(h)
         finally:
           common.active_scheduler.reset(tok)
 
@@ -1483,10 +1499,15 @@ class SyncTest(absltest.TestCase):
 
     @psyre_comb
     def probe_step(x):
+      sched = Scheduler.current()
       if 'mid' in tracked:
-        observed_mid_lens.append(len(tracked['mid'].seq))
+        ch = sched.channel_of(tracked['mid'])
+        assert ch is not None
+        observed_mid_lens.append(ch.buffered_len)
       if 'dead' in tracked:
-        observed_dead_lens.append(len(tracked['dead'].seq))
+        ch = sched.channel_of(tracked['dead'])
+        assert ch is not None
+        observed_dead_lens.append(ch.buffered_len)
       return x + 1
 
     def evict_prog():
@@ -1582,50 +1603,34 @@ class SyncTest(absltest.TestCase):
         [10, 11, 12, 13, 10, 11, 12, 13, 10, 11],
     )
 
-    # 5. Direct evicted stream checks: `trace()` and `pull()` raise cleanly.
-    ev = Stream()
-    ev_port = StreamPort(ev)
+    # 5. Direct evicted channel checks: `trace()` and `try_pull_ready()` raise.
+    ev_s = Stream()
+    ev = SlotChannel(ev_s)
+    ev_port = StreamPort(ev_s, ev)
     ev.configure_eviction([ev_port])
     ev.push(10, 0)
     ev.push(20, 1)
     self.assertEqual(ev_port.try_pull_ready(), 10)
     with self.assertRaisesRegex(RuntimeError, 'evicted intermediate stream'):
       ev.trace(2)
-    with self.assertRaisesRegex(RuntimeError, 'already evicted'):
-      asyncio.run(ev.pull(0))
     ev_port.index = 0
     with self.assertRaisesRegex(RuntimeError, 'already evicted'):
       ev_port.try_pull_ready()
 
     # 6. `skip_absent` ahead of push drops skipped slots without stalling GC.
-    sa_stream = Stream()
-    sa_port = StreamPort(sa_stream)
-    sa_stream.configure_eviction([sa_port])
+    sa_s = Stream()
+    sa_ch = SlotChannel(sa_s)
+    sa_port = StreamPort(sa_s, sa_ch)
+    sa_ch.configure_eviction([sa_port])
     sa_port.skip_absent()
     sa_port.skip_absent()
-    sa_stream.push(Absent, 0)
-    sa_stream.push(Absent, 1)
-    self.assertEqual(sa_stream.seq, [])
-    self.assertEqual(sa_stream.pushed_count, 2)
-    sa_stream.push(42, 2)
+    sa_ch.push(Absent, 0)
+    sa_ch.push(Absent, 1)
+    self.assertEqual(sa_ch.buffered_len, 0)
+    self.assertEqual(sa_ch.pushed_count, 2)
+    sa_ch.push(42, 2)
     self.assertEqual(sa_port.try_pull_ready(), 42)
-    self.assertEqual(sa_stream.seq, [])
-
-    # 7. Port-matched `unblock_task(task, stream)` preserves unrelated blocks.
-    async def check_unblock_matching() -> None:
-      sched = Scheduler(timing=Timing.SYNC, horizon=1)
-      task = asyncio.current_task()
-      assert task is not None
-      s_a = Stream()
-      s_b = Stream()
-      p_b = StreamPort(s_b)
-      sched._blocked[task] = p_b  # pylint: disable=protected-access
-      sched.unblock_task(task, s_a)
-      self.assertIn(task, sched._blocked)  # pylint: disable=protected-access
-      sched.unblock_task(task, s_b)
-      self.assertNotIn(task, sched._blocked)  # pylint: disable=protected-access
-
-    asyncio.run(check_unblock_matching())
+    self.assertEqual(sa_ch.buffered_len, 0)
 
     # 8. INFO-level trace dump was removed from Scheduler; DEBUG still logs.
     records: list[logging.LogRecord] = []
@@ -1943,7 +1948,8 @@ class SyncTest(absltest.TestCase):
     async def _pull_outside_scheduler() -> None:
       tok = common.active_scheduler.set(None)
       try:
-        port = StreamPort(Stream())
+        s = Stream()
+        port = StreamPort(s, SlotChannel(s))
         with self.assertRaisesRegex(RuntimeError, 'active Scheduler'):
           await pull(port)
         with self.assertRaisesRegex(RuntimeError, 'active Scheduler'):
@@ -2353,7 +2359,9 @@ class SyncTest(absltest.TestCase):
     # `resolve_stream` rather than `Stream.constant`.
     en_seq = Stream.periodic([], [True, False]).static_sequence
     assert en_seq is not None
-    en_word_seq = Stream.periodic([], [True, False, True, False]).static_sequence
+    en_word_seq = Stream.periodic(
+        [], [True, False, True, False]
+    ).static_sequence
     assert en_word_seq is not None
     en_word = en_word_seq.period
     val_seq = Stream.periodic([], [10, 20, 30, 40]).static_sequence

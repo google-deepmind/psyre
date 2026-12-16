@@ -31,6 +31,7 @@ from typing import Any
 from psyre.common import (
     Absent,
     Bottom,
+    UNREADY,
     UNSET,
     emit_comb_node,
     fby as _dispatch_fby,
@@ -53,6 +54,7 @@ from psyre.common import (
     psyre_sequ,
     pull,
     pull_all,
+    pull_unready,
     reject_sentinel,
     require_builder,
     wait_horizon,
@@ -339,11 +341,15 @@ async def fby_step_1(
       j_stream.skip_absent()
       continue
     if start:
-      state = None if i_stream is None else await pull(i_stream)
+      if i_stream is None:
+        state = None
+      elif (state := i_stream.try_pull_ready()) is UNREADY:
+        state = await pull_unready(i_stream, 'fby()')
     elif i_stream is not None:
       i_stream.skip()
     o_stream.push(state)
-    state = await pull(j_stream)
+    if (state := j_stream.try_pull_ready()) is UNREADY:
+      state = await pull_unready(j_stream, 'fby()')
 
 
 async def fby_step(
