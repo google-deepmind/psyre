@@ -35,6 +35,7 @@ from psyre.analysis import CausalityError, causal_node_order
 from psyre.builder import build_graph, lower_resets
 from psyre.clock import check_clocks
 from psyre.common import (
+    Absent,
     Bottom,
     Domain,
     Timing,
@@ -49,6 +50,7 @@ from psyre.common import (
     psyre_comb,
     psyre_loop,
     pull,
+    wait_horizon,
     when,
     whennot,
 )
@@ -261,20 +263,65 @@ class VerdictTest(absltest.TestCase):
     self.assertTrue(Scheduler.truncated)
     self.assertFalse(Scheduler.deadlocked)
 
-  def test_recursive_backfill_leaves_one_internal_slot(self):
+  def test_recursive_backfill_avoids_unselected_final_post(self):
     traces, engine = _run_with_engine(_paper_backfill, 6)
     self.assertEqual(traces, [8, 8, 8, 5, 4, 4])
     self.assertFalse(Scheduler.deadlocked)
     self.assertFalse(Scheduler.truncated)
-    # `post` at the last tick has its next active tick at the horizon, and
-    # waits for its own slot there: its slot is unfilled, but it is not an
-    # output.
-    (comp,) = engine.suspended()
-    self.assertEqual((comp.node.op, comp.tick), ('post', 5))
-    (why,) = engine.unfinished(comp.node.output).values()
-    self.assertIs(why.verdict, Verdict.HORIZON)
-    self.assertEqual(why.end, (comp.node.output.id, 6))
+    # At tick 5, `c[5]` is True, so `merge@5` never demands the `False` arm's
+    # `post@5` under pull-on-demand per-slot evaluation.
+    self.assertEqual(engine.suspended(), [])
     self.assertEqual(engine.unfinished(_output_stream()), {})
+
+  def test_demanded_internal_post_suspended_does_not_set_truncated(self):
+    # `fby(0, post(counter()))` fills all 4 requested output slots (`[0, 1, 2,
+    # 3]`) before pulling `post@3` for next tick's state; the suspended
+    # internal `post@3` waits at the horizon without setting `truncated`.
+    traces, engine = _run_with_engine(lambda: fby(0, post(counter())), 4)
+    self.assertEqual(traces, [0, 1, 2, 3])
+    self.assertFalse(Scheduler.deadlocked)
+    self.assertFalse(Scheduler.truncated)
+    self.assertEqual(engine.unfinished(_output_stream()), {})
+    (post_comp,) = [
+        comp for comp in engine.suspended() if comp.node.op == 'post'
+    ]
+    self.assertEqual(post_comp.tick, 3)
+    whys = engine.unfinished(post_comp.node.output)
+    self.assertEqual(list(whys), [3])
+    self.assertIs(whys[3].verdict, Verdict.HORIZON)
+    self.assertEqual(whys[3].end, (post_comp.node.output.id, 4))
+
+    # Same contract under `Domain.KAHN`: requesting only `'x'` ignores the
+    # truncated unrequested `'p'` output.
+    self.assertEqual(
+        Scheduler.run(
+            _look_ahead, horizon=4, domain=Domain.KAHN, streams=('x',)
+        ),
+        {'x': [0, 1, 2, 3]},
+    )
+    self.assertFalse(Scheduler.truncated)
+    self.assertFalse(Scheduler.deadlocked)
+
+  def test_in_order_wait_horizon_driver_reports_horizon_verdict(self):
+    @psyre_loop
+    async def wait_next_tick(o_port, i_port):
+      while True:
+        if (yield) is Absent:
+          o_port.push(Absent)
+          continue
+        await wait_horizon(o_port.index + 1)
+        o_port.push((await pull(i_port)) + 10)
+
+    traces, engine = _run_with_engine(lambda: wait_next_tick(counter()), 3)
+    self.assertEqual(traces, [10, 11, Bottom])
+    self.assertTrue(Scheduler.truncated)
+    self.assertFalse(Scheduler.deadlocked)
+    out = _output_stream()
+    whys = engine.unfinished(out)
+    self.assertEqual(list(whys), [2])
+    self.assertIs(whys[2].verdict, Verdict.HORIZON)
+    self.assertEqual(whys[2].end, (out.id, 3))
+    self.assertIn('at or beyond the horizon', engine.describe(whys[2]))
 
   def test_look_ahead_counts_on_requested_outputs_only(self):
     traces = _run(_look_ahead, 4)

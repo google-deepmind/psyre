@@ -872,5 +872,354 @@ class SessionApiAndLifecycleTest(absltest.TestCase):
           self.assertFalse(sched.truncated)
 
 
+class PullOnDemandScottTest(absltest.TestCase):
+  """Pull-on-demand per-slot evaluation of atomic slots in `Domain.SCOTT`."""
+
+  def test_unselected_match_and_automaton_arms_never_run(self):
+    calls: list[tuple[str, int]] = []
+
+    @psyre_comb
+    def record_a(v: int) -> int:
+      calls.append(('a', v))
+      return v + 10
+
+    @psyre_comb
+    def record_b(v: int) -> int:
+      calls.append(('b', v))
+      return v + 100
+
+    def prog_match() -> Stream:
+      # `b` is never selected on ticks 0..5.
+      sel = Stream([True, True, True, True, True, True])
+      x = counter(0)
+      with match(sel) as m:
+        with case(True):
+          m.out = record_a(x)
+        with case(False):
+          m.out = record_b(x)
+      return m.out
+
+    with Scheduler.open(
+        prog_match, timing=Timing.SYNC, domain=Domain.SCOTT
+    ) as sched:
+      self.assertEqual(sched.resume(horizon=3), [10, 11, 12])
+      self.assertEqual(calls, [('a', 0), ('a', 1), ('a', 2)])
+      self.assertEqual(sched.resume(horizon=6), [10, 11, 12, 13, 14, 15])
+      self.assertEqual(
+          calls,
+          [('a', 0), ('a', 1), ('a', 2), ('a', 3), ('a', 4), ('a', 5)],
+      )
+
+    # Alternating selection: each pure arm runs only on its selected ticks.
+    calls.clear()
+
+    def prog_alternating() -> Stream:
+      sel = Stream([True, False, True, False, True, False])
+      x = counter(0)
+      return merge(sel, record_a(when(sel, x)), record_b(whennot(sel, x)))
+
+    with Scheduler.open(
+        prog_alternating, timing=Timing.SYNC, domain=Domain.SCOTT
+    ) as sched:
+      self.assertEqual(sched.resume(horizon=4), [10, 101, 12, 103])
+      self.assertEqual(calls, [('a', 0), ('b', 1), ('a', 2), ('b', 3)])
+      self.assertEqual(sched.resume(horizon=6), [10, 101, 12, 103, 14, 105])
+      self.assertEqual(
+          calls,
+          [('a', 0), ('b', 1), ('a', 2), ('b', 3), ('a', 4), ('b', 5)],
+      )
+
+    # Automaton: the unreached state's pure computations never execute.
+    calls.clear()
+
+    def prog_automaton() -> Stream:
+      with automaton(init='stay') as auto:
+        with state('stay'):
+          auto.out = record_a(counter(0))
+          until(Stream(False), 'unreachable')
+        with state('unreachable'):
+          auto.out = record_b(counter(0))
+      return auto.out
+
+    self.assertEqual(
+        Scheduler.run(
+            prog_automaton, horizon=4, timing=Timing.SYNC, domain=Domain.SCOTT
+        ),
+        [10, 11, 12, 13],
+    )
+    self.assertEqual(calls, [('a', 0), ('a', 1), ('a', 2), ('a', 3)])
+
+  def test_atomic_tuple_slots_refine_and_skip_unselected_arms(self):
+    pair_calls: list[int] = []
+
+    @psyre_comb
+    def make_pair(v: int) -> tuple[int, int]:
+      pair_calls.append(v)
+      return (v, v * 10)
+
+    def prog() -> dict[str, Stream]:
+      sel = Stream([True, False, True, False])
+      x = counter(1)
+      # Each slot of `selected_pair` is an atomic tuple; on False ticks,
+      # `make_pair` is never demanded, and `post` slots transition atomically
+      # from `Bottom` to the full tuple when the horizon advances.
+      selected = merge(
+          sel,
+          make_pair(when(sel, x)),
+          whennot(sel, Stream((-1, -1))),
+      )
+      return {'cur': selected, 'nxt': post(selected)}
+
+    with Scheduler.open(prog, timing=Timing.SYNC, domain=Domain.SCOTT) as sched:
+      t2 = sched.resume(horizon=2)
+      self.assertEqual(t2['cur'], [(1, 10), (-1, -1)])
+      self.assertEqual(t2['nxt'], [(-1, -1), Bottom])
+      self.assertEqual(pair_calls, [1])
+
+      t4 = sched.resume(horizon=4)
+      self.assertEqual(t4['cur'], [(1, 10), (-1, -1), (3, 30), (-1, -1)])
+      self.assertEqual(t4['nxt'], [(-1, -1), (3, 30), (-1, -1), Bottom])
+      self.assertEqual(pair_calls, [1, 3])
+
+  def test_custom_any_order_wait_past_horizon_resumes_cleanly(self):
+    @psyre_loop(any_order=True)
+    async def lookahead_one(o_port, i_port):
+      if (yield) is Absent:
+        o_port.push(Absent)
+        return
+      i_port.index = o_port.index + 1
+      o_port.push(await pull(i_port))
+
+    def prog() -> Stream:
+      # `src` is a stateless per-tick node not returned directly; tick 2 of
+      # `lookahead_one` awaits `src@3` past horizon 3 and must trigger demand
+      # for `src@3` when the session resumes to horizon 4.
+      src = counter(10) + 1
+      return lookahead_one(src)
+
+    with Scheduler.open(prog, timing=Timing.SYNC, domain=Domain.SCOTT) as sched:
+      self.assertEqual(sched.resume(horizon=3), [12, 13, Bottom])
+      self.assertTrue(sched.truncated)
+      self.assertFalse(sched.deadlocked)
+      self.assertEqual(sched.resume(horizon=4), [12, 13, 14, Bottom])
+      self.assertTrue(sched.truncated)
+      self.assertFalse(sched.deadlocked)
+
+  def test_stateful_match_arms_never_and_late_selected(self):
+    calls: list[tuple[str, int]] = []
+
+    @psyre_sequ
+    def acc_sequ(x: int):
+      total = 0
+      while True:
+        calls.append(('sequ', x))
+        total += x
+        x = yield total
+
+    @psyre_loop
+    async def acc_loop(o_port, i_port):
+      total = 0
+      while True:
+        if (yield) is Absent:
+          i_port.skip_absent()
+          o_port.push(Absent)
+          continue
+        v = await pull(i_port)
+        calls.append(('loop', v))
+        total += v
+        o_port.push(total)
+
+    def make_prog(sel_val: Any) -> Callable[[], Stream]:
+      def prog() -> Stream:
+        sel = Stream(sel_val)
+        x = counter(1)
+        with match(sel) as m:
+          with case(True):
+            m.out = x * 10
+          with case(False):
+            m.out = acc_loop(acc_sequ(x))
+        return m.out
+
+      return prog
+
+    self.assertEqual(
+        Scheduler.run(
+            make_prog(True),
+            horizon=4,
+            timing=Timing.SYNC,
+            domain=Domain.SCOTT,
+        ),
+        [10, 20, 30, 40],
+    )
+    self.assertEqual(calls, [])
+
+    calls.clear()
+    with Scheduler.open(
+        make_prog([True, True, True, False, False, False]),
+        timing=Timing.SYNC,
+        domain=Domain.SCOTT,
+    ) as sched:
+      self.assertEqual(sched.resume(horizon=3), [10, 20, 30])
+      self.assertEqual(calls, [])
+      self.assertEqual(sched.resume(horizon=6), [10, 20, 30, 4, 13, 28])
+      self.assertEqual(
+          calls,
+          [
+              ('sequ', 4),
+              ('loop', 4),
+              ('sequ', 5),
+              ('loop', 9),
+              ('sequ', 6),
+              ('loop', 15),
+          ],
+      )
+
+  def test_side_effect_setitem_preserves_rbw_wbr_post_and_subclock_order(self):
+    @psyre_comb
+    def read_slot(buf: list[int]) -> int:
+      return buf[0]
+
+    def make_buf() -> Stream:
+      shared = [0]
+
+      @psyre_comb
+      def get_buf(_: int) -> list[int]:
+        return shared
+
+      return get_buf(counter(0))
+
+    # RBW: `r_before` reads `buf[0]` before `buf[0] = c`, while output comes
+    # after `buf[0] = c` in causal order.
+    def prog_rbw() -> Stream:
+      buf = make_buf()
+      r_before = read_slot(buf)
+      buf[0] = counter(1)
+      return (r_before + 10) + 1
+
+    # WBR + `post`: `post(read_slot(buf))` at tick 0 must observe tick 1's
+    # write rather than pulling `read_slot@1` before `buf[0] = c@1`.
+    def prog_wbr_post() -> Stream:
+      buf = make_buf()
+      buf[0] = counter(10)
+      return post(read_slot(buf))
+
+    # Subclocked `Stream.__setitem__` inside a `match` arm.
+    def prog_match_setitem() -> Stream:
+      sel = Stream([True, False, True, False])
+      buf = make_buf()
+      c = counter(1)
+      with match(sel) as m:
+        with case(True):
+          buf[0] = c
+          m.out = read_slot(buf)
+        with case(False):
+          m.out = read_slot(buf) + 100
+      return m.out
+
+    for name, prog, h2, h4 in (
+        ('rbw', prog_rbw, [11, 12], [11, 12, 13, 14]),
+        ('wbr_post', prog_wbr_post, [11, Bottom], [11, 12, 13, Bottom]),
+        ('match_setitem', prog_match_setitem, [1, 101], [1, 101, 3, 103]),
+    ):
+      with self.subTest(case=name):
+        with Scheduler.open(
+            prog, timing=Timing.SYNC, domain=Domain.SCOTT
+        ) as sched:
+          self.assertEqual(sched.resume(horizon=2), h2)
+          self.assertEqual(sched.resume(horizon=4), h4)
+
+  def test_subclocked_post_in_match_arm_resumes_incrementally(self):
+    def prog() -> Stream:
+      sel = Stream([False, False, True, False, True, False, True])
+      x = counter(10)
+      with match(sel) as m:
+        with case(True):
+          m.out = post(x)
+        with case(False):
+          m.out = -1
+      return m.out
+
+    with Scheduler.open(prog, timing=Timing.SYNC, domain=Domain.SCOTT) as sched:
+      for h, exp, trunc in (
+          (2, [-1, -1], False),
+          (4, [-1, -1, Bottom, -1], True),
+          (5, [-1, -1, 14, -1, Bottom], True),
+          (7, [-1, -1, 14, -1, 16, -1, Bottom], True),
+      ):
+        self.assertEqual(sched.resume(horizon=h), exp)
+        self.assertEqual(sched.truncated, trunc)
+        self.assertFalse(sched.deadlocked)
+
+  def test_traces_internal_streams_with_and_without_retain_all_and_unfinished(
+      self,
+  ):
+    unused_calls: list[int] = []
+    handles: dict[str, Stream] = {}
+
+    @psyre_comb
+    def track_unused(v: int) -> int:
+      unused_calls.append(v)
+      return v * 100
+
+    def prog() -> dict[str, Stream]:
+      sel = Stream([True, False, True, False])
+      x = counter(1)
+      arm_a = when(sel, x) + 10
+      arm_a.name = 'arm_a'
+      unused = track_unused(x)
+      unused.name = 'unused'
+      out = merge(sel, arm_a, whennot(sel, x))
+      out.name = 'out'
+      handles['arm_a'] = arm_a
+      handles['unused'] = unused
+      return {'out': out, 'unused': unused}
+
+    # One-shot `Scheduler.run(..., streams=('out',))` skips unrequested output.
+    self.assertEqual(
+        Scheduler.run(
+            prog,
+            horizon=4,
+            timing=Timing.SYNC,
+            domain=Domain.SCOTT,
+            streams=('out',),
+        ),
+        {'out': [11, 2, 13, 4]},
+    )
+    self.assertEqual(unused_calls, [])
+
+    # Default `retain_all=False` uses pull-on-demand: undemanded internal slots
+    # remain `Bottom`, `traces(streams=...)` does not trigger demand, and
+    # `unfinished()` does not misclassify undemanded slots as circular.
+    with Scheduler.open(
+        prog, timing=Timing.SYNC, domain=Domain.SCOTT, streams=('out',)
+    ) as sched:
+      self.assertEqual(sched.resume(horizon=4), {'out': [11, 2, 13, 4]})
+      snap = sched.traces(streams=('unused', 'arm_a'))
+      self.assertEqual(snap['unused'], [Bottom, Bottom, Bottom, Bottom])
+      self.assertEqual(snap['arm_a'], [11, Bottom, 13, Bottom])
+      self.assertEqual(unused_calls, [])
+      engine = sched._engine  # pylint: disable=protected-access
+      self.assertIsNotNone(engine)
+      assert engine is not None
+      self.assertEqual(engine.unfinished(handles['unused']), {})
+      self.assertEqual(engine.unfinished(handles['arm_a']), {})
+
+    # `retain_all=True` disables pull-on-demand so arbitrary internal streams
+    # are eagerly evaluated and inspectable via `traces(streams=...)`.
+    unused_calls.clear()
+    with Scheduler.open(
+        prog,
+        timing=Timing.SYNC,
+        domain=Domain.SCOTT,
+        streams=('out',),
+        retain_all=True,
+    ) as sched:
+      self.assertEqual(sched.resume(horizon=4), {'out': [11, 2, 13, 4]})
+      snap = sched.traces(streams=('unused', 'arm_a'))
+      self.assertEqual(snap['unused'], [100, 200, 300, 400])
+      self.assertEqual(snap['arm_a'], [11, Absent, 13, Absent])
+      self.assertEqual(unused_calls, [1, 2, 3, 4])
+
+
 if __name__ == '__main__':
   absltest.main()

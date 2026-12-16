@@ -769,6 +769,7 @@ class Scheduler:
         clock_conditions=clock_conditions,
         fused_by_spawn_id=fused_by_spawn_id,
         retained_ids=retained_ids,
+        demand_streams=None if self._retain_all else requested,
     )
     self._exec_graph = exec_graph
     self._named = named

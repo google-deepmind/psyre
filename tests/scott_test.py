@@ -588,11 +588,10 @@ class ScottEngineTest(absltest.TestCase):
     self.assertEqual(trace, [3, 3, 3])
     self.assertFalse(Scheduler.deadlocked)
     (engine,) = engines
-    # Only `post` at the last tick is left: its next active tick is the
-    # horizon, so it waits for its own slot there.
-    (comp,) = engine.suspended()
-    self.assertEqual((comp.node.op, comp.tick), ('post', 2))
-    self.assertEqual(comp.waiting, (comp.node.output.id, 3))
+    # Under pull-on-demand per-slot evaluation, `merge@2` selects the `True`
+    # arm (`when(c, i)`) and never demands `whennot(c, post(o))@2`, so no
+    # computation remains suspended at the end of the run.
+    self.assertEqual(engine.suspended(), [])
     # Without the causality check, the same run.
     self.assertEqual(
         Scheduler.run(
@@ -1699,7 +1698,7 @@ class AnyOrderTest(absltest.TestCase):
     closed: list[int] = []
 
     @psyre_loop(any_order=True)
-    async def lookahead(o_port, i_port):
+    async def lookahead(o_port, i_port, *, offset: int = 1):
       tick = o_port.index
       created.append(tick)
       try:
@@ -1707,7 +1706,7 @@ class AnyOrderTest(absltest.TestCase):
           if (yield) is Absent:
             o_port.push(Absent)
             continue
-          i_port.index = o_port.index + 1
+          i_port.index = o_port.index + offset
           o_port.push(await pull(i_port))
       finally:
         closed.append(tick)
@@ -1718,6 +1717,8 @@ class AnyOrderTest(absltest.TestCase):
         raise ValueError('boom')
       return v
 
+    # Under pull-on-demand, `fail_at_three` fails at tick 2 before tick 3 of
+    # `lookahead` is demanded; every created generator is closed.
     with self.assertRaises(ExceptionGroup) as ctx:
       Scheduler.run(
           lambda: fail_at_three(lookahead(counter())),
@@ -1725,8 +1726,21 @@ class AnyOrderTest(absltest.TestCase):
           domain=Domain.SCOTT,
       )
     self.assertIsInstance(ctx.exception.exceptions[0], ValueError)
-    # `fail_at_three` fails at tick 2, when tick 3 of `lookahead` waits for
-    # `counter` at 4: that generator is closed with the others.
+    self.assertEqual(created, [0, 1, 2])
+    self.assertCountEqual(closed, created)
+
+    # Suspended per-tick generators waiting past the horizon are also unwound
+    # when a sibling output fails.
+    created.clear()
+    closed.clear()
+
+    def prog_with_suspended() -> dict[str, Stream]:
+      c = counter()
+      return {'stuck': lookahead(c, offset=5), 'fail': fail_at_three(c)}
+
+    with self.assertRaises(ExceptionGroup) as ctx:
+      Scheduler.run(prog_with_suspended, horizon=5, domain=Domain.SCOTT)
+    self.assertIsInstance(ctx.exception.exceptions[0], ValueError)
     self.assertEqual(created, [0, 1, 2, 3])
     self.assertCountEqual(closed, created)
 

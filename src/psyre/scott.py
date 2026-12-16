@@ -59,6 +59,7 @@ from psyre.common import (
     Timing,
     UNREADY,
     is_any_order_step_func,
+    is_side_effect_step_func,
     nth_active_tick,
     pull,
     require_timing_and_domain,
@@ -243,6 +244,7 @@ class RuntimeEngine:
       clock_conditions: Mapping[int, tuple[ClockCondition, ...]] | None = None,
       fused_by_spawn_id: Mapping[int, tuple[Node, ...]] | None = None,
       retained_ids: AbstractSet[int] | None = None,
+      demand_streams: Iterable[Stream] | None = None,
   ):
     """Initializes a Stage-2 runtime engine across `(Timing, Domain)` modes."""
     require_timing_and_domain('RuntimeEngine', timing, domain)
@@ -267,12 +269,21 @@ class RuntimeEngine:
         if domain is Domain.SCOTT and timing is Timing.SYNC
         else {}
     )
+    self._demand_driven: bool = (
+        domain is Domain.SCOTT
+        and timing is Timing.SYNC
+        and demand_streams is not None
+        and not any(
+            is_side_effect_step_func(node.step_func) for node in self._nodes
+        )
+    )
     self._producers: dict[int, Node] = {}
     self._channels: dict[int, SlotChannel] = {}
     split_nodes: set[int] = set()
     per_tick: set[int] = set()
     any_order_streams: set[int] = set()
     open_plan: list[tuple[Node, bool]] = []
+    build_open_plan = not self._demand_driven
     for node in self._nodes:
       out_s = node.output
       self._producers[out_s.id] = node
@@ -304,12 +315,44 @@ class RuntimeEngine:
                 raise ValueError(
                     f'No clock conditions given for {node}, run per tick.'
                 )
-      if node.id not in fused_skip:
+      if build_open_plan and node.id not in fused_skip:
         open_plan.append((node, is_per_tick))
     self._split_nodes: frozenset[int] = frozenset(split_nodes)
     self._per_tick: frozenset[int] = frozenset(per_tick)
     self._any_order_streams: frozenset[int] = frozenset(any_order_streams)
     self._open_plan: tuple[tuple[Node, bool], ...] = tuple(open_plan)
+    self._deferred_demands: dict[int, dict[int, None]] = {}
+    self._root_demand_ids: tuple[int, ...] = ()
+    self._spawned: dict[int, set[int]] = {}
+    self._driver_demand: dict[int, int] = {}
+    self._first_dep: dict[int, int] = {}
+    if self._demand_driven:
+      assert demand_streams is not None
+      demand_ids = {s.id for s in demand_streams if not s.static}
+      self._root_demand_ids = tuple(
+          node.output.id
+          for node in self._nodes
+          if node.output.id in demand_ids
+      )
+      for node in self._nodes:
+        if node.id in self._per_tick:
+          self._spawned[node.output.id] = set()
+          if not node.is_stateful and (
+              hasattr(node.step_func, '_psyre_inst_func')
+              or node.is_primitive('switch')
+          ):
+            for inp in node.inputs:
+              if not inp.static:
+                self._first_dep[node.output.id] = inp.id
+                break
+          elif (
+              node.is_primitive('when', 'whennot', 'merge')
+              and node.inputs
+              and not node.inputs[0].static
+          ):
+            self._first_dep[node.output.id] = node.inputs[0].id
+        else:
+          self._driver_demand[node.id] = -1
     self._per_tick_specs: dict[
         int,
         tuple[
@@ -515,20 +558,36 @@ class RuntimeEngine:
         and self._is_standard_reader(producer)
     ):
       return {}
-    owners = self._ensure_owners()
-    limit = (
-        self._active_counts.get(stream.id, self._horizon)
-        if self._active_counts is not None
-        else self._horizon
-    )
-    start = ch.filled_prefix if ch is not None else 0
-    if ch is not None and self._sparse:
-      slots = ch.slots
-      unfilled = [tick for tick in range(start, limit) if tick not in slots]
+    if self._timing is Timing.ASYNC:
+      owners = self._ensure_owners()
+      limit = (
+          self._active_counts.get(stream.id, self._horizon)
+          if self._active_counts is not None
+          else self._horizon
+      )
     else:
-      unfilled = range(start, limit)
+      owners = None
+      limit = self._horizon
+    unfilled: Sequence[int] | None = None
+    if self._demand_driven and producer is not None:
+      if producer.id in self._per_tick:
+        spawned = self._spawned.get(stream.id)
+        if not spawned:
+          return {}
+        unfilled = sorted(tick for tick in spawned if tick < limit)
+      else:
+        limit = min(limit, self._driver_demand[producer.id] + 1)
+    if unfilled is None:
+      start = ch.filled_prefix if ch is not None else 0
+      if ch is not None and self._sparse:
+        slots = ch.slots
+        unfilled = [tick for tick in range(start, limit) if tick not in slots]
+      else:
+        unfilled = range(start, limit)
     if not unfilled:
       return {}
+    if owners is None:
+      owners = self._ensure_owners()
     owners.streams.setdefault(stream.id, stream)
     return {tick: self._explain((stream.id, tick)) for tick in unfilled}
 
@@ -742,16 +801,58 @@ class RuntimeEngine:
       self._explained[slot] = why
     return why
 
+  def _demand_slot(self, stream_id: int, index: int) -> None:
+    """Schedules computation of atomic slot `(stream_id, index)` if needed."""
+    if self._closed:
+      return
+    if index >= self._horizon:
+      if stream_id in self._producers:
+        self._deferred_demands.setdefault(index, {})[stream_id] = None
+      return
+    channels = self._channels
+    producers = self._producers
+    per_tick = self._per_tick
+    spawned_map = self._spawned
+    first_dep = self._first_dep
+    stack: list[Node] = []
+    cur: int | None = stream_id
+    while cur is not None:
+      ch = channels.get(cur)
+      if ch is not None and index in ch.slots:
+        break
+      producer = producers.get(cur)
+      if producer is None:
+        break
+      if producer.id not in per_tick:
+        if index > self._driver_demand[producer.id]:
+          self._driver_demand[producer.id] = index
+          driver = self._parked.pop(producer.id, None)
+          if driver is not None:
+            self._ready.append(driver)
+        break
+      spawned = spawned_map[cur]
+      if index in spawned:
+        break
+      spawned.add(index)
+      stack.append(producer)
+      cur = first_dep.get(cur)
+    if stack:
+      ready_append = self._ready.append
+      for producer in reversed(stack):
+        ready_append(
+            Computation(producer, index, self._compute(producer, index))
+        )
+
   async def pull(self, port: StreamPort, *, _checked: bool = False) -> Any:
-    """Reads the slot under `port`, suspending until it is filled."""
-    if _checked:
-      while True:
-        await _Wait((port.stream.id, port.index))
-        if (value := port.try_pull_ready()) is not UNREADY:
-          return value
-    while (value := port.try_pull_ready()) is UNREADY:
+    """Reads the slot under `port`, demanding and suspending until filled."""
+    if not _checked and (value := port.try_pull_ready()) is not UNREADY:
+      return value
+    while True:
+      if self._demand_driven:
+        self._demand_slot(port.stream.id, port.index)
       await _Wait((port.stream.id, port.index))
-    return value
+      if (value := port.try_pull_ready()) is not UNREADY:
+        return value
 
   async def wait_horizon(self, target: int, *, _checked: bool = False) -> None:
     """Suspends until `self._horizon > target`."""
@@ -804,6 +905,10 @@ class RuntimeEngine:
   def _wake_slot(self, stream: Stream, index: int, value: Any) -> None:
     """Schedules computations waiting on filled slot `(stream, index)`."""
     del value
+    if self._demand_driven:
+      spawned = self._spawned.get(stream.id)
+      if spawned is not None:
+        spawned.discard(index)
     if self._waiters:
       woken = self._waiters.pop((stream.id, index), None)
       if woken:
@@ -814,6 +919,7 @@ class RuntimeEngine:
     if self._closed:
       return []
     self._closed = True
+    self._deferred_demands.clear()
     errors: list[Exception] = []
     base_exc: BaseException | None = None
     for comp in (*self._ready, *self._parked.values(), *self.suspended()):
@@ -870,10 +976,23 @@ class RuntimeEngine:
             t for t in self._horizon_waiters if t < target_horizon
         ):
           self._ready.extend(self._horizon_waiters.pop(t))
+      if self._demand_driven and self._deferred_demands:
+        for idx in sorted(
+            idx for idx in self._deferred_demands if idx < target_horizon
+        ):
+          for stream_id in self._deferred_demands.pop(idx):
+            self._demand_slot(stream_id, idx)
+      if self._ready:
         self._drain_ready()
-      for tick in range(prev_horizon, target_horizon):
-        self._open(tick)
-        self._drain_ready()
+      if self._demand_driven:
+        for tick in range(prev_horizon, target_horizon):
+          for root_id in self._root_demand_ids:
+            self._demand_slot(root_id, tick)
+            self._drain_ready()
+      else:
+        for tick in range(prev_horizon, target_horizon):
+          self._open(tick)
+          self._drain_ready()
     except Exception as exc:  # pylint: disable=broad-exception-caught
       close_errors = self._close_internal()
       raise ExceptionGroup(
@@ -966,14 +1085,16 @@ class RuntimeEngine:
   ) -> None:
     """Runs the ticks of `driver.node` in order across arbitrary horizons."""
     node = driver.node
+    node_id = node.id
+    demand = self._driver_demand if self._demand_driven else None
     step_func = step_func_for(node) if self._sparse else node.step_func
     kwargs = node.kwargs
     if self._timing is Timing.ASYNC:
-      self._driver_ports[node.id] = (o_port, in_ports)
+      self._driver_ports[node_id] = (o_port, in_ports)
     if not node.is_stateful:
       for tick in itertools.count():
         driver.tick = tick
-        while tick > self._opened:
+        while tick > (self._opened if demand is None else demand[node_id]):
           await _NEXT_TICK
         await step_func(o_port, *in_ports, **kwargs)
     track_in_step = self._timing is Timing.ASYNC and node.is_primitive(
@@ -985,7 +1106,7 @@ class RuntimeEngine:
       start = True
       for tick in itertools.count():
         driver.tick = tick
-        while tick > self._opened:
+        while tick > (self._opened if demand is None else demand[node_id]):
           await _NEXT_TICK
         if rst_ports:
           if len(rst_ports) == 1:
