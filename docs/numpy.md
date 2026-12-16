@@ -22,17 +22,18 @@ traces = Scheduler.run(prog, horizon=2)
 ```
 
 Importing `psyre.numpy` when NumPy is not installed raises an actionable
-`ImportError` directing to `pip install "psyre[numpy]"`. All pure-Python lifting
-and batching plumbing (`LiftedNamespace`, `partition_comb_args`, mutation/purity
-guards, `make_stack_streams`, `make_unstack_stream`, `make_batch_streams`) lives
-in [`psyre.payload`](payload.md).
+`ImportError` directing to `pip install "psyre[numpy]"`. Pure-Python payload
+validation and mutation/purity guards live in [`psyre.payload`](payload.md),
+and shared backend lifting and batching factories (`LiftedNamespace`,
+`make_batch_ops`) live in
+[`psyre.lifting`](lifting.md).
 
 ## Design & Key Invariants
 
 ### Lazy Proxy & Eager Zero-Stream Constants vs. `numpy.random`
 
 - `psyre.numpy` implements module-level PEP 562 `__getattr__` and `__dir__`
-  backed by a [`LiftedNamespace`](payload.md#shared-backend-lifting--batching-helpers)
+  backed by a [`LiftedNamespace`](lifting.md#public-api-reference)
   over `numpy`, alongside eager submodule proxies `linalg`, `fft`, and `random`:
   - `np.ufunc` attributes wrap in `LiftedUfunc`;
   - non-type callables wrap via `lift(attr)`;
@@ -103,7 +104,7 @@ resolved `numpy` attribute via `__getattr__` / `__dir__`).
 
 ### Classes & Submodules
 
-- `LiftedNamespace` *(re-exported from `psyre.payload`)*: Lazy caching module
+- `LiftedNamespace` *(re-exported from `psyre.lifting`)*: Lazy caching module
   proxy.
 - `LiftedUfunc(ufunc: np.ufunc)`: Stream-lifted proxy exposing `__call__`,
   `reduce`, `accumulate`, `reduceat`, `outer`, forwarding ufunc metadata

@@ -1,8 +1,9 @@
 # `psyre.match`
 
 Clocked combinational pattern matching (`match`, `case`, `default`), shared
-inter-arm memory (`last`), arm-confinement verification, and multi-pass arm
-lowering to primitive `when`/`merge` equations.
+inter-arm memory (`last`), and the unified block/arm output infrastructure
+(`BlockContext`, `BlockHandle`, `MatchArm`, `ArmRecord`, `active_block`) shared
+with [`psyre.automaton`](automaton.md).
 
 ## Overview & Role
 
@@ -34,12 +35,26 @@ out = m.y
 > ```
 
 In addition to user-facing pattern matching, `psyre.match` supplies the shared
-arm-validation, `last()`, and output-merging machinery reused by
-[`psyre.automaton`](automaton.md), and registers the Stage-1 finalization hook
-`GraphBuilder.on_finalize` that verifies arm confinement and lowers all
-`ArmScope`s into primitive `when`/`whennot`/`merge` nodes.
+block/arm context (`BlockContext`, `BlockHandle`, `active_block`), arm
+validation, `last()`, and output-merging machinery reused by
+[`psyre.automaton`](automaton.md). Stage-1 arm confinement checking and
+multi-pass lowering live in [`psyre.arm_lowering`](arm_lowering.md) and are
+invoked directly by `GraphBuilder.finalize()`.
 
 ## Design & Key Invariants
+
+### Block Context & `BlockHandle`
+
+- `active_block` (`ContextVar[BlockContext | None]`) + `BlockHandle(Mapping)`
+  collect optional block-level default outputs (assigned before the first arm)
+  and per-arm named outputs during `match`/`automaton` construction.
+- `BlockHandle` rejects reads before finalization, post-arm top-level writes,
+  reserved `Mapping` names, and writes to `'state'` on `automaton()` handles;
+  once finalized, it exposes read-only merged `Stream` outputs (plus read-only
+  `handle.state` on `automaton()` handles).
+- `block_active_arm_outputs(handle)` and `block_merged_outputs(handle)` provide
+  read-only views for instrumentation and tracers without raising before
+  finalization.
 
 ### Memoized Selector & Exhaustiveness
 
@@ -57,56 +72,23 @@ arm-validation, `last()`, and output-merging machinery reused by
 - **Structured arm outputs & block-level defaults (`finalize_named_outputs`)**:
   Outputs assigned on the yielded `BlockHandle` *before* the first
   `case()`/`state()` act as block-level defaults inherited by any arm that
-  omits them (assigning outside an arm *after* the first arm still raises
-  `RuntimeError`). Every arm's effective output set (defaults union explicit
+  omits them. Every arm's effective output set (defaults union explicit
   assignments) must match identically. Matching nested `tuple`, `NamedTuple`,
-  and registered custom PyTree structures merge recursively leaf-by-leaf; mixed
-  scalar/container shapes raise `ValueError` (naming arm 0's description), and
-  raw `Stream`/thunk leaves inside non-tuple `list`/`set`/`frozenset`/`Mapping`
-  outputs raise `TypeError`.
+  and registered custom PyTree structures merge recursively via
+  `payload.decompose_container` and `payload.aux_equal`; mixed scalar/container
+  shapes raise `ValueError`, and raw `Stream`/thunk leaves inside non-tuple
+  `list`/`set`/`frozenset`/`Mapping` outputs raise `TypeError`.
 
-### Inter-Arm Memory (`last`) & Arm Confinement
+### Inter-Arm Memory (`last`)
 
 - `last(source, init=None, n=1, *, handle=None, name='last')` emits
   `fby(init, source, n=n)` in the target block's **enclosing** clock and reset
   environment (`ctx.enclosing_env`), defaulting to the innermost open
   `match`/`automaton` block (or `handle` when specified inside nested blocks),
   allowing arms or automaton states to read the previous enclosing-clock value
-  of a shared merged output.
-- **Confinement checking (`_check_arm_confinement`)**: Runs inside
-  `GraphBuilder.on_finalize` before arm lowering. Every stream produced inside
-  an arm (`node.arms` non-empty) and every `last()` created inside an arm
-  (`builder.scoped_lasts`) is confined to that arm scope: leaking it into
-  `graph.output`, consuming it from a node outside that arm prefix, or using it
-  in an outer reset raises `RuntimeError`.
-
-### Multi-Pass Arm Lowering (`_lower_arms`)
-
-During `GraphBuilder.on_finalize`, `_lower_arms(graph)` compiles lexical
-`ArmScope` stacks into explicit `when`/`whennot` sampling nodes:
-
-- **Pass 0 (Fixed-point `rate_inputs()` propagation)**: Iterates over initial
-  nodes (up to `len + 2` passes) propagating symbolic clock-step tuples
-  canonicalized via [`Graph.resolve_clock_selector_step`](graph.md#coinductive-boolean-classification--shared-selector-unwrapping)
-  across `node.rate_inputs()` (including delayed `fby`/`pre` edges and
-  stateful `resets`). This ensures forward-thunk subclocked state
-  nodes constructed before their producers already know their exact subclock
-  steps before Pass 1 begins.
-- **Pass 1 (Instantaneous DFS lowering)**: Visits instantaneous inputs before
-  consumers, inserting memoized chained `when`/`whennot` nodes (`emit_when`)
-  whenever an outer concrete stream enters a deeper arm scope (skipping
-  clock-polymorphic static streams!). Places synthetic `when` nodes inside the
-  narrowest shared visualization prefix, rewires `merge` arm ports against
-  `node.merge_arms`, and appends a base-clock-pinned `Stream(False)` carrier
-  reset downsampled onto `node.arms` for any arm-scoped stateful node lacking a
-  full-depth activation reset.
-- **Pass 2 (Delayed back-edges)**: Lowers delayed `pre` port `0` and `fby` port
-  `1` of arm-scoped nodes once Pass 1 has recorded all producer steps.
-- **Pass 3 (Nested `ArmScope` alignment)**: For nodes nested inside 2+ arms,
-  replaces inner dynamic `ArmScope.cond` references with their lowered `when`
-  streams so `node.arms` stays aligned with inner `merge` selectors even after
-  `optimize_graph` folds outer `when(Stream(True), seq)`.
-- Clears transient `node.merge_arms = None` on every node upon completion.
+  of a shared merged output. Arm-local `last()` streams are registered on
+  `builder.scoped_lasts` for confinement validation in
+  [`psyre.arm_lowering`](arm_lowering.md).
 
 ## Public API Reference
 
@@ -124,10 +106,9 @@ def match(selector: Any) -> Iterator[BlockHandle]
 ```
 
 Opens a clocked combinational pattern-matching block keyed on `selector`,
-yielding a [`BlockHandle`](common.md#stage-1-contexts-scopes--control-records)
-used to bind named outputs inside each `case()`/`default()` arm and read merged
-output `Stream`s after the `with` block exits. Requires at least one arm
-(`ValueError`).
+yielding a `BlockHandle` used to bind named outputs inside each
+`case()`/`default()` arm and read merged output `Stream`s after the `with`
+block exits. Requires at least one arm (`ValueError`).
 
 #### `case`
 
@@ -150,13 +131,16 @@ def default() -> Iterator[Stream]
 
 Trailing wildcard arm shorthand equivalent to `case()`.
 
-### Shared Inter-Arm & Lowering Helpers
+### Shared Block, Arm & Merging Helpers
 
 - `last(source: Any, init: Any = None, n: int = 1, *, handle: BlockHandle | None
   = None, name: str = 'last') -> Stream`:
-  Returns the `n`-th previous enclosing-clock value of `source` (raises
-  `RuntimeError` outside `match()`/`automaton()` or if `handle` is not an active
-  enclosing block, `ValueError` if `n` is not a positive plain `int`).
+  Returns the `n`-th previous enclosing-clock value of `source`.
+- `class MatchArm`, `class ArmRecord`, `class BlockContext`,
+  `class BlockHandle(Mapping)`, `active_block: ContextVar[BlockContext | None]`
+- `block_active_arm_outputs(handle: BlockHandle) -> Mapping[str, Any] | None`,
+  `block_merged_outputs(handle: BlockHandle) -> Mapping[str, Any]`
+- `activate_block_context(ctx)`, `require_open_arm_context(expected_kind, caller)`
 - `validate_discrete_tag(tag: Any, caller: str) -> None`
 - `validate_exhaustiveness(arms: Sequence[MatchArm], *, construct: str) -> None`
 - `make_arm_selector(arm: MatchArm, excluded_for_wildcard: tuple[Any, ...] = ()) -> WhenSelector`
@@ -166,6 +150,7 @@ Trailing wildcard arm shorthand equivalent to `case()`.
 
 ## See Also
 
+- [`psyre.arm_lowering`](arm_lowering.md) — Stage-1 arm confinement and multi-pass arm lowering
 - [`psyre.automaton`](automaton.md) — Hierarchical mode automata built on `psyre.match`
 - [`psyre.clock`](clock.md) — Subclock inference over lowered `when`/`merge` graphs
-- [`psyre.builder`](builder.md) — Stage-1 `GraphBuilder.on_finalize` lifecycle
+- [`psyre.builder`](builder.md) — Stage-1 `GraphBuilder.finalize()` lifecycle

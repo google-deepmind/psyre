@@ -2,9 +2,9 @@
 
 Shared runtime infrastructure bridging Stage-1 graph elaboration and Stage-2
 execution: sentinels, `Timing` and `Domain` enums, tag/selector algebra, Stage-1
-scope stacks, node decorators, `RingBuffer`, structural step equivalence, the
-start-flag rule of stateful nodes, the request for later active ticks, and the
-22 core primitive dispatchers.
+scope stacks, node decorators, structural step equivalence, suspension helpers
+(`pull`, `pull_all`, `nth_active_tick`, `wait_horizon`), and the 22 core
+primitive dispatchers.
 
 ## Overview & Role
 
@@ -27,10 +27,10 @@ first-class payload value on every stream:
 | Value | Role & Contract |
 |---|---|
 | `Absent` | Synchronous clock-absence marker emitted on inactive subclock ticks under `Timing.SYNC` (never emitted under `Timing.ASYNC`). Forbidden in static streams, `RingBuffer`, and as a return/yield value from `@psyre_comb`/`@psyre_sequ` (`TypeError`). |
-| `Bottom` | Undefined/uninitialized slot marker (empty `RingBuffer` slots, uninitialized internal primitive state, post-horizon EOF trace padding, and slots a [`Domain.SCOTT`](scott.md) run leaves unfilled). Never written to `Stream.seq` (`Stream.push(Bottom)` raises `TypeError`; observing `Bottom` on `pull()` raises `RuntimeError`). |
+| `Bottom` | Undefined/uninitialized slot marker (empty `RingBuffer` slots, uninitialized internal primitive state, and unfilled `Timing.SYNC` trace slots below `horizon` that may refine to concrete values or `Absent` on `resume()`). Never written to a [`SlotChannel`](stream.md#slotchannel) (`push(Bottom)` raises `TypeError`; observing `Bottom` on `pull()` raises `RuntimeError`). |
 | `None` | Ordinary valid stream payload value (e.g., `pre` initial values, `current` default, valid buffered element). |
 | `UNSET` | Internal marker distinguishing omitted optional arguments (such as `default=UNSET` in `merge`/`switch`) from explicit `default=None`. |
-| `UNREADY` | Returned synchronously by `StreamPort.try_pull_ready()` when a dynamic slot has not been pushed yet (and by [`ScottPort.try_pull_ready()`](scott.md#scottport) when it has not been filled yet). |
+| `UNREADY` | Returned synchronously by [`StreamPort.try_pull_ready()`](stream.md#streamport) when a dynamic slot has not been filled yet. |
 
 `Absent` and `Bottom` are singleton instances of `_Sentinel` (`__bool__ ->
 False`, `__eq__ -> False` even for `x == x`, `__hash__ = None`). Always test
@@ -64,46 +64,21 @@ Two independent enums configure graph construction and execution. A
   in-place rewrites to `switch` / `ifthenelse` look the name up by timing
   (`_registered_primitive` / `get_primitive_step_func`).
   `require_sync_semantics` likewise tests the timing.
-- **`Domain.SCOTT` under `Timing.SYNC` only**:
-  `require_implemented_domain(timing, domain)` raises `NotImplementedError` for
-  `Domain.SCOTT` under `Timing.ASYNC`; under `Timing.SYNC` (or an unspecified
-  timing), a `Domain.SCOTT` graph runs on the
-  [Scott-domain engine](scott.md). It is called by `GraphBuilder.__init__` (on
-  the `Graph` it builds or extends, hence by `build_graph`, `Scheduler.run`, and
-  standalone `psyre_equations`) and by `Scheduler.__init__` (hence by
-  `Scheduler.run_graph`). A `Graph` itself may hold `Domain.SCOTT` under either
-  timing.
+- **All four `(Timing, Domain)` combinations implemented**: Both `Domain.KAHN`
+  and `Domain.SCOTT` run under both `Timing.SYNC` and `Timing.ASYNC` on the
+  unified event-loop-free [`RuntimeEngine`](scott.md#runtimeengine).
 - **Type checks on entry**: `require_timing_and_domain(caller, timing, domain,
   ...)` raises `TypeError` (naming `caller`, the argument, and the enum's
   members) unless `timing` is a `Timing` and `domain` a `Domain`. `Graph`,
-  `GraphBuilder`, `build_graph`, `Scheduler`, and `Scheduler.run` call it on
-  entry; all of them but `Scheduler` accept `timing=None` (an unspecified
-  timing, which runs as `Timing.SYNC`). For `build_graph` and `Scheduler.run`
+  `GraphBuilder`, `build_graph`, `Scheduler`, `Scheduler.open`,
+  `Scheduler.run`, `Scheduler.run_graph`, and `RuntimeEngine` call it on entry;
+  `Graph`, `GraphBuilder`, `build_graph`, `Scheduler.open`, and `Scheduler.run`
+  accept `timing=None` (an unspecified timing, which runs as `Timing.SYNC`),
+  while `Scheduler`, `Scheduler.run_graph`, and `RuntimeEngine` require an
+  explicit `Timing`. For `build_graph`, `Scheduler.open`, and `Scheduler.run`
   (`forwards_kwargs=True`), the message adds that `timing=` and `domain=` are
   arguments of the entry point itself and are not passed on to the program's
   `**kwargs`.
-
-### Strict Lossless `RingBuffer`
-
-`RingBuffer(size)` backs the `buffer` primitive in both `SYNC` and `ASYNC`:
-
-- Initializes `slots = [Bottom] * size` with write cursor `pull_idx = 0` and
-  read cursor `push_idx = 0`.
-- Using `Bottom` for empty/drained slots allows `None` to be buffered safely and
-  distinguishes full (`slots[pull_idx] is not Bottom`) from empty
-  (`slots[push_idx] is Bottom`) in `O(1)` time without a length counter.
-- `enqueue(val)` (compatibility alias `pull(val)`, pulling from `i_stream`)
-  rejects `Absent`/`Bottom` (`TypeError`) and raises `BufferError` on overflow
-  without mutating indices or slots.
-- `dequeue()` (compatibility alias `push()`, pushing to `o_stream`) raises
-  `BufferError` on underflow without advancing `push_idx`, and resets each
-  popped slot back to `Bottom`.
-- Concrete `buffer` supports both `ordering='mealy'` (default: executes
-  `enqueue` before `dequeue`, bypassing instantaneously on simultaneous write
-  and read when empty, and raising `BufferError` on simultaneous write/read
-  when full) and `ordering='moore'` (executes `dequeue` before `enqueue`,
-  breaking combinational cycles while requiring at least one buffered element
-  before a simultaneous read).
 
 ### Type-Disambiguated Tag & Selector Algebra
 
@@ -122,7 +97,7 @@ dispatch when `bool` and `int` tags mix. `psyre.common` prevents collisions via:
   Raises `KeyError` on unhandled discrete tags when `default_index is None`, and
   derives each arm's `WhenSelector` via `arm_selector(arm_index)`.
 
-### Stage-1 Scope Stacks & `BlockHandle`
+### Stage-1 Scope Stacks
 
 Stage-1 constructs track lexical nesting via `ContextVar` tuples:
 
@@ -138,12 +113,6 @@ Stage-1 constructs track lexical nesting via `ContextVar` tuples:
   `node_scopes`).
 - `CapturedEnv.capture()` / `.restore()` snapshots and restores all four stacks
   around deferred Stage-1 thunks and `match`/`automaton` arm outputs.
-- `active_block` + `BlockHandle(Mapping)`: collects optional block-level
-  default outputs (before the first arm) and per-arm named outputs during
-  `match`/`automaton` construction (rejecting reads before finalization,
-  post-arm top-level writes, reserved `Mapping` names, and writes to `'state'`
-  on `automaton()` handles), and exposes read-only merged `Stream` outputs
-  (plus read-only `handle.state` on `automaton()` handles) once finalized.
 
 ### Single-Step `LazyThunk` & `force_thunk`
 
@@ -162,7 +131,7 @@ enforcing first-order streams and preventing double-thunk escape bugs.
   `any_order=True` (read by `is_any_order_step_func`) declares that the step
   function keeps nothing between ticks, neither in variables nor in the
   cursors of its ports. Under `Domain.SCOTT` it runs
-  [per tick](scott.md#two-ways-to-run-a-node-_runs_per_tick); under
+  [per tick](scott.md#two-ways-to-run-a-node); under
   `Domain.KAHN` the mark is ignored. Only the Scott-domain engine and
   `Scheduler` read it: a marked async generator stays stateful
   (`Node.is_stateful`) for the clock checker, `lower_resets`, and the
@@ -193,41 +162,20 @@ enforcing first-order streams and preventing double-thunk escape bugs.
 - **Logging hygiene**: `logger = logging.getLogger('psyre')` sets
   `propagate = False` and attaches a handler without mutating the root logger.
 
-### Start Flag of Stateful Nodes (`next_start_flag`)
-
-`next_start_flag(pending, reset_values)` derives the `start` flag that a
-stateful step function receives at each tick (see
-[`sync_primitives`](sync_primitives.md#inactive-tick--reset-protocol)). Both
-`Scheduler._run_node` and the [Scott-domain engine](scott.md) read the values
-of the node's reset ports at the tick themselves and call it with them,
-starting from `pending = True`:
-
-- If any reset value is `Absent`, it returns `(Absent, pending)`: the tick is
-  inactive, and a pending start (the tick-0 start, or a true reset seen on an
-  inactive tick, such as an unlowered constant `True` sibling reset) is kept
-  until the next active tick. Since `lower_resets()` lowers every
-  non-1-periodic reset onto the node's clock, a reset is `Absent` exactly on
-  the node's inactive ticks.
-- Otherwise, any truthy reset value sets `pending`, and it returns
-  `(pending, False)`: `True` restarts the step function, `False` continues
-  it, and the pending start is consumed. With no reset ports, the flag is
-  `True` at tick `0` and `False` afterwards.
-
 ### Later Active Ticks (`nth_active_tick`)
 
 `await nth_active_tick(port, n)` returns the `n`-th tick after the cursor of
-`port` at which `port`'s node is active. Like `pull`, it reaches the engine
-through the active scheduler (`Scheduler.nth_active_tick`), but only the
-[Scott-domain engine](scott.md#active-ticks-nth_active_tick) answers it, from
-the node's clock, and only for the output port of an async generator marked
-`any_order`. It raises
-`RuntimeError` otherwise: `'nth_active_tick() requires an active Scheduler
-run.'` when there is no active scheduler, `'nth_active_tick() requires a
-Domain.SCOTT run.'` when it runs no Scott engine, and a message naming
-`@psyre_loop(any_order=True)` for any other port. In a `Domain.SCOTT` run, an
-`n` that is not an integer >= 1 raises `ValueError`
-(`'n must be an integer >= 1, got <n>.'`). `post` calls it when executed by
-[`psyre.scott`](scott.md).
+`port` at which `port`'s node is active. Like `pull` and `wait_horizon`, it
+reaches the active [`RuntimeEngine`](scott.md#active-ticks-nth_active_tick)
+directly through the ambient scheduler, which answers it only under
+`Domain.SCOTT` and only for the output port of an async generator marked
+`any_order`. It raises `RuntimeError` otherwise:
+`'nth_active_tick() requires an active Scheduler run.'` when there is no active
+scheduler, `'nth_active_tick() requires a Domain.SCOTT run.'` under
+`Domain.KAHN`, and a message naming `@psyre_loop(any_order=True)` for any other
+port. In a `Domain.SCOTT` run, an `n` that is not an integer >= 1 raises
+`ValueError` (`'n must be an integer >= 1, got <n>.'`). `post` calls it when
+executed under `Domain.SCOTT` in [`psyre.scott`](scott.md).
 
 ## Public API Reference
 
@@ -238,8 +186,7 @@ Domain.SCOTT run.'` when it runs no Scott engine, and a message naming
 - `Timing`: `Enum` with members `Timing.SYNC` and `Timing.ASYNC`; `Domain`:
   `Enum` with members `Domain.KAHN` and `Domain.SCOTT` *(both re-exported from
   `psyre`; see [Execution Settings](#execution-settings-timing--domain))*.
-- `require_implemented_domain(timing: Timing | None, domain: Domain) -> None`,
-  `require_timing_and_domain(caller: str, timing: Any, domain: Any, *, timing_may_be_none: bool = False, forwards_kwargs: bool = False) -> None`.
+- `require_timing_and_domain(caller: str, timing: Any, domain: Any, *, timing_may_be_none: bool = False, forwards_kwargs: bool = False) -> None`.
 - `logger`: Module logger `'psyre'` *(re-exported from `psyre`)*.
 - `BOOL_PRODUCER_OPS`, `BOOL_BINARY_OPS`, `BOOL_DOMAIN`, `TagKey`, `PrepareFn`,
   `primitives_registry: dict[Timing, dict[str, Any]]`.
@@ -254,7 +201,10 @@ Domain.SCOTT run.'` when it runs no Scott engine, and a message naming
 - `is_thunk(val: Any) -> bool`, `force_thunk(val: Any) -> Any` *(re-exported
   from `psyre`)*.
 - `reject_sentinel(value: Any, *, label: str = 'Stream value') -> None`.
-- `tag_key(tag: Any) -> TagKey`, `matches_tag(selector_value: Any, target_tag: Any) -> bool`,
+- `tag_key(tag: Any) -> TagKey`,
+  `normalize_tag_keys(values: Any, label: str) -> tuple[tuple[Any, ...],
+  frozenset[TagKey]]`,
+  `matches_tag(selector_value: Any, target_tag: Any) -> bool`,
   `format_tag(value: Any, max_len: int | None = None) -> str` (balances open
   delimiters/quotes on truncation),
   `tag_sort_key(item: TagKey) -> tuple[str, str]`.
@@ -274,22 +224,18 @@ Domain.SCOTT run.'` when it runs no Scott engine, and a message naming
 ### Stage-1 Contexts, Scopes & Control Records
 
 - `ContextVar`s: `active_builder`, `active_scheduler`, `reset_stack`,
-  `prefix_stack`, `node_scope_stack`, `arm_stack`, `active_block`.
+  `prefix_stack`, `node_scope_stack`, `arm_stack`.
 - Scope managers: `push_reset(r_stream)` (aliased as `reset`, *re-exported from
   `psyre`*), `push_prefix(prefix)`, `push_node_scope(scope_id)`,
-  `push_arm(arm)`, `activate_block_context(ctx)`,
-  `require_open_arm_context(expected_kind, caller)`.
+  `push_arm(arm)`.
 - Data classes & helpers: `ArmScope`, `remap_arm_scopes`, `CapturedEnv`
-  (`.capture()`, `.restore()`), `MatchArm`, `ArmRecord`, `BlockContext`,
-  `BlockHandle(Mapping)`.
+  (`.capture()`, `.restore()`).
 - Phase/semantics guards: `is_building() -> bool`, `require_builder()`,
   `require_sync_semantics(construct: str = '') -> None` *(re-exported from
   `psyre`)*.
 
 ### Runtime Execution & Decorators
 
-- `class RingBuffer(size: int = 1)` with `enqueue(val)` and `dequeue() -> Any`
-  (plus backwards-compatible aliases `pull = enqueue` and `push = dequeue`).
 - `async def pull(stream: StreamPort) -> Any`,
   `async def pull_all(*args: StreamPort) -> tuple[Any, ...]`.
 - `async def nth_active_tick(port: StreamPort, n: int) -> int`: The `n`-th
@@ -298,9 +244,6 @@ Domain.SCOTT run.'` when it runs no Scott engine, and a message naming
   [Later Active Ticks](#later-active-ticks-nth_active_tick)).
 - `async def wait_horizon(index: int) -> None`: Suspends until the active
   scheduler's horizon exceeds `index`.
-- `next_start_flag(pending: bool, reset_values: Iterable[Any]) -> tuple[bool | object, bool]`:
-  Returns `(flag, pending)` for one tick of a stateful node (see
-  [Start Flag](#start-flag-of-stateful-nodes-next_start_flag)).
 - Decorators *(re-exported from `psyre`)*:
   - `psyre_loop(step_func=None, *, prepare=None, stateful=False, any_order=False)`
   - `psyre_comb(func=None, *, prepare=None, nout=None, static_argnums=(), static_argnames=(), static_literals=True)`
@@ -333,4 +276,4 @@ or `async_primitives`):
 - [`psyre.payload`](payload.md) — First-order payload validation and `CombCallPlan`
 - [`psyre.sync_primitives`](sync_primitives.md) and [`psyre.async_primitives`](async_primitives.md) — Stage-2 kernel implementations
 - [`psyre.builder`](builder.md) — Stage-1 `GraphBuilder` and `lower_resets`
-- [`psyre.scott`](scott.md) — Scott-domain engine, which dispatches per-tick `post` and answers `nth_active_tick`
+- [`psyre.scott`](scott.md) — Unified `RuntimeEngine` dispatching per-tick `post` and answering `nth_active_tick` and `wait_horizon`

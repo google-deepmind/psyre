@@ -5,16 +5,18 @@ bottom padding on materialized trace sequences.
 
 ## Overview & Role
 
-After Stage-2 execution completes, [`Scheduler.run`](scheduler.md#scheduler) and
-[`Scheduler.run_graph`](scheduler.md#scheduler) return Python lists (or nested
-containers of lists) representing per-tick stream traces. Under `Timing.SYNC`, a
-trace entry can be:
+After a Stage-2 run or incremental step, [`Scheduler.run`](scheduler.md#scheduler),
+[`Scheduler.run_graph`](scheduler.md#scheduler), `Scheduler.resume`, and
+`Scheduler.traces` return Python lists (or nested containers of lists)
+representing per-tick stream traces. Under `Timing.SYNC` (in both `Domain.KAHN`
+and `Domain.SCOTT`), every returned trace has length `horizon` and each entry
+can be:
 
 - a **present payload value** (including `None`, `False`, `0`, or `''`),
 - **`Absent`** (an inactive subclock tick), or
-- **`Bottom`** (a trailing slot past early finite-horizon EOF caused by `post`
-  lookahead, or, in a [`Domain.SCOTT`](scott.md) run, any slot left unfilled,
-  not necessarily trailing).
+- **`Bottom`** (any slot left unfilled at the current horizon—such as lookahead
+  past the horizon or a deadlocked tick—which may monotonically refine to a
+  value or `Absent` on a subsequent `resume()`).
 
 `psyre.trace` provides identity-safe inspection and chronogram formatting
 helpers that never confuse `None` or falsy payloads with `Absent` or `Bottom`,
@@ -127,4 +129,4 @@ is non-empty.
 
 - [`psyre.common`](common.md#sentinels-absent-bottom-none-unset-and-unready) — `Absent` and `Bottom` sentinel semantics
 - [`psyre.scheduler`](scheduler.md) — Stage-2 execution and trace extraction
-- [`psyre.stream`](stream.md) — `Stream.trace(horizon, *, pad_bottom=False)`
+- [`psyre.stream`](stream.md#slotchannel) — `SlotChannel.trace(...)` and static `Stream.trace(horizon)`

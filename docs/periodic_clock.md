@@ -210,13 +210,13 @@ base `?b` and two boolean control symbols `(usup, vsup)`:
 
 ### Stage-2 Simulation
 
-`Scheduler.run` and `Scheduler.run_graph` do **not** require calling
-`materialize_unifiers` or `lower_buffers` manually: `Scheduler._execute`
-invokes `materialize_unifiers`, `lower_buffers`, and `lower_resets`
-automatically on an internal clone when unifiers or abstract `buffer` nodes are
-present, keeping the caller's Stage-1 `Graph` intact while guaranteeing
-bit-for-bit identical traces across `Timing.SYNC` (`Domain.KAHN` and
-`Domain.SCOTT`) and `Timing.ASYNC`.
+`Scheduler.open`, `Scheduler.run`, and `Scheduler.run_graph` do **not** require
+calling `materialize_unifiers` or `lower_buffers` manually:
+`Scheduler._ensure_open()` invokes `materialize_unifiers`, `lower_buffers`, and
+`lower_resets` automatically on an internal clone when unifiers or abstract
+`buffer` nodes are present, keeping the caller's Stage-1 `Graph` intact while
+guaranteeing bit-for-bit identical traces across `Timing.SYNC` (`Domain.KAHN`
+and `Domain.SCOTT`) and `Timing.ASYNC`.
 
 ## See Also
 

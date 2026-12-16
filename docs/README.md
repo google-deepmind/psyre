@@ -24,8 +24,8 @@ Finalized Graph IR (Nodes + single-assignment Streams)  [graph.py]
   │
   ▼  Pre-execution lowering: lower_resets(graph, clocks)  [builder.py]
   │
-  ▼  Stage 2: Scheduler.run_graph()  [scheduler.py, scott.py, sync_primitives.py, async_primitives.py]
-Post-run traces (list[Any] / PyTree) + trace helpers     [trace.py]
+  ▼  Stage 2: Scheduler.run_graph() / open() + resume()  [scheduler.py, scott.py, sync_primitives.py, async_primitives.py]
+Post-run / paused traces (list[Any] / PyTree) + trace helpers [trace.py]
 ```
 
 ## Core Design Principles
@@ -48,20 +48,24 @@ Post-run traces (list[Any] / PyTree) + trace helpers     [trace.py]
   periodic sequences backed by symbolic [`StaticWord`](static_stream.md)s)
   instantiate independently at each consumer's clock unless explicitly anchored
   with `Stream.on_base(seq)`.
-- **Mandatory `SYNC` clock calculus & `SYNC`/`ASYNC` parity**: Static clock
-  unification and `lower_resets()` are mandatory under `Timing.SYNC` (and
-  automatically enforced under `Timing.ASYNC` whenever subclocked resets,
-  static ports, or `current()` inputs require lowering), guaranteeing matching
-  traces under `Absent`/`Bottom` elision (`present_values`).
-- **`Domain.KAHN`/`Domain.SCOTT` agreement**: A `Timing.SYNC` program also
-  runs in the Scott domain (`domain=Domain.SCOTT`, [`psyre.scott`](scott.md)),
-  which computes each value of a stream once, in any order. Over the same
-  horizon, every value its `Domain.KAHN` run computes is computed, and equal,
-  by its `Domain.SCOTT` run, provided the program has no impure operator,
-  every step function awaits only `pull`, `pull_all`, `nth_active_tick`, or
-  `wait_horizon`, and no operator raises on a value that only the Scott run
-  computes. Recurrences through `post` run in the Scott domain only, whose
-  causality check accepts them ([`psyre.scott`](scott.md)).
+- **Mandatory `SYNC` clock calculus & `Domain.KAHN` `SYNC`/`ASYNC` parity**:
+  Static clock unification and `lower_resets()` are mandatory under
+  `Timing.SYNC` (and automatically enforced under `Timing.ASYNC` whenever
+  subclocked resets, static ports, or `current()` inputs require lowering),
+  guaranteeing matching traces under `Absent`/`Bottom` elision
+  (`present_values`) under `Domain.KAHN`. Under `Domain.SCOTT`, `Timing.ASYNC`
+  remains strictly weaker than `Timing.SYNC` on mutually recursive control/data
+  cycles (see [`psyre.scott`](scott.md#asynchronous-scott-runs-timingasync--domainscott)).
+- **`Domain.KAHN`/`Domain.SCOTT` agreement**: Both `Timing.SYNC` and
+  `Timing.ASYNC` programs run in the Scott domain (`domain=Domain.SCOTT`,
+  [`psyre.scott`](scott.md)), which computes each value of a stream once, in
+  any order. Over the same timing and horizon, every value a `Domain.KAHN` run
+  computes is computed, and equal, by its `Domain.SCOTT` run, provided the
+  program has no impure operator, every step function awaits only `pull`,
+  `pull_all`, `nth_active_tick`, or `wait_horizon`, and no operator raises on
+  a value that only the Scott run computes. Recurrences through `post` run in
+  the Scott domain only, whose causality check accepts them
+  ([`psyre.scott`](scott.md)).
 - **Step-function identity over string matching**: Primitives and pure
   combinational operators are identified by step-function identity and metadata
   (`Node.is_primitive`, `common.same_step_func`) rather than `node.op` strings,
@@ -148,25 +152,27 @@ their respective submodules.)*
 
 | Module | Document | Summary |
 |---|---|---|
-| `psyre.payload` | [payload.md](payload.md) | Zero-dep payload validation, array inspection, PyTrees, `CombCallPlan`, and lifting factories |
-| `psyre.common` | [common.md](common.md) | Sentinels, `Timing`/`Domain`, selectors, Stage-1 stacks, `RingBuffer`, decorators, `same_step_func`, primitive dispatchers |
-| `psyre.common_primitives` | [common_primitives.md](common_primitives.md) | Timing-independent pure combinational & PyTree-packing primitives (`ifthenelse`, `is_`, `is_not`, casts, `pack_stream`/`unpack_stream`) |
+| `psyre.payload` | [payload.md](payload.md) | Zero-dep payload validation, array inspection, PyTrees, and `CombCallPlan` |
+| `psyre.lifting` | [lifting.md](lifting.md) | Stdlib-only shared backend lifting, `LiftedNamespace`, arities, and `make_batch_ops` |
+| `psyre.common` | [common.md](common.md) | Sentinels, `Timing`/`Domain`, selectors, Stage-1 stacks, decorators, `same_step_func`, primitive dispatchers |
+| `psyre.common_primitives` | [common_primitives.md](common_primitives.md) | Timing-independent primitives (`ifthenelse`, `is_`/`is_not`, casts, `pack_stream`/`unpack_stream`, `RingBuffer`, `buffer_step`, shared stateful kernels, `fby_pytree`, `mux_pytree`, `tree_reduce`) |
 | `psyre.static_stream` | [static_stream.md](static_stream.md) | Symbolic `StaticWord` grammar, `StaticSequence`, `same_const_value`, resettable `static_stream` kernel |
-| `psyre.stream` | [stream.md](stream.md) | Unified `Stream` channel (`Stream.on_base`), operators, NEP-13/NEP-18 hooks, `StreamPort`, sliding-window eviction |
+| `psyre.stream` | [stream.md](stream.md) | Pure Stage-1 `Stream` handles (`Stream.on_base`), operators, NEP-13/NEP-18 hooks, per-session `SlotChannel`, unified `StreamPort`, sliding-window eviction |
 | `psyre.math` | [math.md](math.md) | Scalar/tuple `axpy`, `exp`, `sumprod`, `tanh`, impure `random_stream`, sparse `top2_softmax`, and `grad_top2_softmax` |
 | `psyre.trace` | [trace.md](trace.md) | Post-run `is_present`, `is_absent`, `is_bottom`, `present_values`, `format_cell`, `format_chronogram`, `print_chronogram` |
-| `psyre.sync_primitives` | [sync_primitives.md](sync_primitives.md) | Synchronous `Absent`-propagating primitive kernels (`Timing.SYNC`) |
-| `psyre.async_primitives` | [async_primitives.md](async_primitives.md) | Asynchronous KPN primitive kernels (`Timing.ASYNC`) |
+| `psyre.sync_primitives` | [sync_primitives.md](sync_primitives.md) | Synchronous `Absent`-propagating rate-changing kernels (`when`, `whennot`, `merge`, `buffer`, `shift_reg`) and `Timing.SYNC` registration |
+| `psyre.async_primitives` | [async_primitives.md](async_primitives.md) | Asynchronous KPN rate-changing kernels (`when`, `whennot`, `merge`, `buffer`, `shift_reg`) and `Timing.ASYNC` registration |
 | `psyre.graph` | [graph.md](graph.md) | Pure Stage-1 `Graph`, `Node`, and `NodeScope` IR, alias compression, selector canonicalization, subgraph dumps, cloning |
 | `psyre.analysis` | [analysis.md](analysis.md) | Static instantaneous causality checking and topological ordering |
 | `psyre.clock` | [clock.md](clock.md) | Colaço-Pouzet & extended dependent/periodic clock unification, `Clock`, `ClockStep`, `ClockAnalysis`, `@psyre_node` signature & subgraph dumps |
 | `psyre.periodic_clock`, `clock_expr`, `clock_solver`, `clock_lowering` | [periodic_clock.md](periodic_clock.md) | RLE periodic boolean words (`P`), `ClockExpr` combinators & constraints, 4-priority unification & stream unifiers, abstract `buffer` sizing, `materialize_unifiers`, `lower_buffers` |
 | `psyre.optimization` | [optimization.md](optimization.md) | Fixed-point algebraic/boolean/mux folding, `merge`→`switch` demotion, guard factoring, reset pruning, pure CSE, and DCE |
+| `psyre.arm_lowering` | [arm_lowering.md](arm_lowering.md) | Stage-1 arm confinement validation and multi-pass `ArmScope` lowering pass |
 | `psyre.builder` | [builder.md](builder.md) | Stage-1 `GraphBuilder`, `build_graph`, `lower_resets`, `requires_clock_analysis` |
-| `psyre.match` | [match.md](match.md) | Clocked pattern matching (`match`/`case`/`default`), `last`, arm confinement & lowering |
+| `psyre.match` | [match.md](match.md) | Clocked pattern matching (`match`/`case`/`default`), `last`, and shared `BlockContext`/`BlockHandle` |
 | `psyre.automaton` | [automaton.md](automaton.md) | Hierarchical mode automata (`automaton`/`state`/`until`/`unless`) |
-| `psyre.scheduler` | [scheduler.md](scheduler.md) | Stage-2 `asyncio` `Scheduler`, sibling-`merge` fusion, EOF/deadlock handling, eviction, trace extraction, `Domain.SCOTT` dispatch |
-| `psyre.scott` | [scott.md](scott.md) | Stage-2 Scott-domain engine for `Timing.SYNC`: slot table, per-tick and tick-order computations, `ScottPort`, active ticks from clocks, verdicts on unfinished values |
+| `psyre.scheduler` | [scheduler.md](scheduler.md) | Resumable Stage-2 `Scheduler` (`open`, `resume`, `traces`, `close`), sibling-`merge` fusion, eviction, and unified `deadlocked`/`truncated` verdicts |
+| `psyre.scott` | [scott.md](scott.md) | Unified event-loop-free Stage-2 `RuntimeEngine` for all `(Timing, Domain)` modes: incremental `advance()`, pull-on-demand `Domain.SCOTT` slot evaluation, and wait-graph verdicts |
 
 ### Visualization & Experimental Equations
 

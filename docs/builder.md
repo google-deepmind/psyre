@@ -18,9 +18,9 @@ Its two primary responsibilities are:
    under an active `active_builder` `ContextVar`, records unresolved nodes along
    with their lexical `arm_stack`, `prefix_stack`, and `reset_stack`, forces
    deferred `lambda:` / `LazyThunk` references inside their captured scopes,
-   invokes `GraphBuilder.on_finalize` (arm confinement and lowering from
-   [`psyre.match`](match.md)), finalizes the `Graph`, and optionally runs
-   [`optimize_graph`](optimization.md).
+   invokes [`psyre.arm_lowering.finalize_arms`](arm_lowering.md) for arm
+   confinement checking and subclock lowering, finalizes the `Graph`, and
+   optionally runs [`optimize_graph`](optimization.md).
 2. **Reset & subclock lowering (`lower_resets`)**: Non-destructively compiles
    ancestor modular resets, subclocked polymorphic static ports, and (under
    `ASYNC`) subclocked `current()` inputs into standard Psyre primitives so
@@ -124,7 +124,6 @@ producing wrong token counts.
 
 ```python
 class GraphBuilder:
-    on_finalize: Callable[[GraphBuilder], None] | None = None
     scoped_lasts: list[tuple[Stream, tuple[ArmScope, ...]]]
 
     def __init__(
@@ -139,9 +138,7 @@ class GraphBuilder:
 - Construction: Builds a new `Graph(timing=timing, domain=domain)`, or extends
   `graph`, whose own `timing` and `domain` then apply (the two arguments are
   ignored). Raises `TypeError` unless `timing` is a `Timing` or `None` and
-  `domain` a `Domain`, and `NotImplementedError` when the graph's domain is
-  [not implemented](common.md#execution-settings-timing--domain) under its
-  timing (`Domain.SCOTT` with `Timing.ASYNC`).
+  `domain` a `Domain`.
 - Classmethods: `current() -> GraphBuilder | None`, `is_building() -> bool`.
 - Properties (read-only): `graph -> Graph`, `timing -> Timing | None`, and
   `domain -> Domain` (both read from `graph`).
@@ -188,8 +185,8 @@ timing unspecified; set `cross_scope_cse=False` to disable cross-scope CSE
 hoisting while keeping algebraic folding, intra-scope CSE, and DCE active).
 `timing` and `domain` are type-checked (`TypeError`) and never forwarded to
 `main_func`, so a program parameter named `timing` or `domain` cannot be passed
-through `**kwargs`. `Domain.SCOTT` raises `NotImplementedError` under
-`Timing.ASYNC`.
+through `**kwargs`. Both `Domain.KAHN` and `Domain.SCOTT` are supported under
+either timing.
 
 ### `lower_resets`
 
@@ -212,5 +209,6 @@ clock analysis and `lower_resets()` before Stage-2 execution.
 ## See Also
 
 - [`psyre.graph`](graph.md) — Pure `Graph` and `Node` IR
-- [`psyre.match`](match.md) — `GraphBuilder.on_finalize` arm confinement & lowering
+- [`psyre.arm_lowering`](arm_lowering.md) — Stage-1 arm confinement & lowering invoked by `finalize()`
+- [`psyre.match`](match.md) — Pattern matching (`match`/`case`/`default`) and `BlockHandle`
 - [`psyre.scheduler`](scheduler.md) — Stage-2 execution calling `lower_resets`

@@ -124,7 +124,7 @@ bridge raises `TypeError` instead of recursing infinitely.
 - **From `psyre.jax.ops`**: `get_primitive`, `is_jax_step_func`, `lift`,
   `make_hijax_namespace`, `numpy` (and alias `jnp`), `nn`, `random`, `scipy`,
   `register_jax_pytree`, `to_jax`, `to_numpy`.
-- **From `psyre.payload`**: `LiftedNamespace`.
+- **From [`psyre.lifting`](lifting.md)**: `LiftedNamespace`.
 - **From [`psyre.jax.hijax`](jax_hijax.md)**: `hijax` submodule, `HAS_HIJAX`,
   `HiTypeAdapter`, `is_hitype`, `is_hiprim`, `is_hival`,
   `register_hitype_adapter`, `unregister_hitype_adapter`, `get_hitype_adapter`,
@@ -142,7 +142,7 @@ bridge raises `TypeError` instead of recursing infinitely.
 - **Constants**: `BACKEND_ATTR = '_psyre_jax_backend'`,
   `PRIMITIVE_ATTR = '_psyre_jax_primitive'`, `PRIMITIVE_TYPE: type[Any]`.
 - **Namespaces**:
-  - `numpy` / `jnp`: `LiftedNamespace` over `jax.numpy` with `ARRAY_ELEMWISE_NOUT`
+  - `numpy` / `jnp`: `LiftedNamespace` over `jax.numpy` with elementwise
     multi-output unpacking (`divmod`, `frexp`, `modf`) and submodules `linalg`
     (`ARRAY_LINALG_NOUT`) and `fft`.
   - `nn`: `LiftedNamespace` over `jax.nn`.

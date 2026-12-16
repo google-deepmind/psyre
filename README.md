@@ -51,13 +51,20 @@ in [docs/README.md](docs/README.md).
   `Timing.ASYNC` (Kahn Process Network streams of present values only), and the
   domain, `Domain.KAHN` (the values of a stream are computed in index order; the
   default) or `Domain.SCOTT` (each value is computed on its own, in any order).
-- **Recurrences Backward in Time**: Under `Timing.SYNC` with `Domain.SCOTT`, a
-  second execution engine computes each value once, in any order, so a stream
-  may be defined through `post` of itself: the recursive `backfill` of
-  Potop-Butucaru et al. (2023),
-  `o = merge(bp, when(bp, i), whennot(bp, post(lambda: o)))`, or an RNN cell
-  with its reverse pass. Under `Domain.KAHN` such a recurrence is a
-  `CausalityError`. `Timing.ASYNC` with `Domain.SCOTT` is not implemented.
+- **Recurrences Backward in Time & Incremental Resumption**: Under
+  `Domain.SCOTT` (both `Timing.SYNC` and `Timing.ASYNC`), the unified
+  event-loop-free Stage-2 runtime evaluates each atomic stream slot once, in
+  any order (and lazily on demand under `Timing.SYNC`), so a stream may be
+  defined through `post` of itself: the recursive `backfill` of Potop-Butucaru
+  et al. (2023), `o = merge(bp, when(bp, i), whennot(bp, post(lambda: o)))`, or
+  an RNN cell with its reverse pass. Under `Domain.KAHN` such a recurrence is a
+  `CausalityError`. In all modes, `Scheduler.open()` / `Scheduler(graph=...)`
+  sessions keep live operator coroutines suspended across `resume()` calls so
+  previously unfilled `Bottom` slots refine monotonically as the horizon grows.
+  Note that `Timing.ASYNC` + `Domain.SCOTT` is strictly weaker than
+  `Timing.SYNC` + `Domain.SCOTT` on mutually recursive control/data cycles
+  because `Absent` elision makes clock selectors prefix-strict (see
+  [docs/scott.md](docs/scott.md#asynchronous-scott-runs-timingasync--domainscott)).
 - **Hierarchical Automata, Pattern Matching & Subgraphs**: Write nested state
   machines with weak and strong transitions, scoped resets, inter-state memory,
   clocked pattern matching, and modular subgraph hierarchies that lower cleanly
@@ -88,11 +95,11 @@ in [docs/README.md](docs/README.md).
   covering the core language, visualization, experimental `psyre.equations`, and
   optional `psyre.numpy` / `psyre.jax` packages—start at
   [docs/README.md](docs/README.md).
-- **Core package**: Stream representation, Stage-1 graph construction and pure
-  dataflow IR, synchronous and asynchronous primitives, pattern matching and
-  hierarchical automata lowering, static causality and clock analyses,
-  whole-program graph optimization, Stage-2 runtime scheduler and Scott-domain
-  engine, post-run trace inspection, and interactive SVG visualization.
+- **Core package**: Pure Stage-1 stream handles and dataflow IR, synchronous
+  and asynchronous primitives, pattern matching and hierarchical automata
+  lowering, static causality and clock analyses, whole-program graph
+  optimization, resumable Stage-2 scheduler and unified event-loop-free runtime
+  engine, trace inspection, and interactive SVG visualization.
 - **Examples** (`examples/src/`):
   - *Systolic Array*: Decoupled hardware/software 4x4 weight- and
     output-stationary (`WS` / `OS`) tiled matrix multiplication in pure Psyre: a

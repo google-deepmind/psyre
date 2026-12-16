@@ -204,8 +204,7 @@ Context manager hosting lambda-free `Equations` blocks in Stage 1.
   `.output`, `.graph`, and `.last` fields update as equation classes complete.
 - **Raises**: `TypeError` on invalid argument types; `ValueError` on conflicting
   nested options; `RuntimeError` if entered during an active Stage-2 `Scheduler`
-  run; `NotImplementedError` for a standalone `Timing.ASYNC` + `Domain.SCOTT`
-  session.
+  run.
 
 ### Classes
 
@@ -294,9 +293,9 @@ two phases, applies automatic naming when `auto_name=True`, resolves
 
 ## See Also
 
-- [`psyre.common`](common.md) — `LazyThunk`, `CapturedEnv`, `BlockHandle`
+- [`psyre.common`](common.md) — `LazyThunk`, `CapturedEnv`
 - [`psyre.builder`](builder.md) — Stage-1 `GraphBuilder` and `build_graph`
 - [`psyre.match`](match.md) and [`psyre.automaton`](automaton.md) — Pattern
-  matching and hierarchical state machines with `last()`
+  matching, `BlockHandle`, and hierarchical state machines with `last()`
 - [Dependent & Polymorphic Periodic Clocks](periodic_clock.md) — `ClockExpr`,
   `P(...)`, and `with_clock` stream annotations

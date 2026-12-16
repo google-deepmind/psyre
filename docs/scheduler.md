@@ -1,25 +1,23 @@
 # `psyre.scheduler`
 
-Stage-2 demand-driven `asyncio` coroutine scheduler executing finalized Psyre
-graphs under both `Timing.SYNC` and `Timing.ASYNC` with sliding-window eviction,
-deadlock/EOF distinction, and post-run trace extraction. `Domain.SCOTT` runs go
-to the [Scott-domain engine](scott.md).
+Stage-2 demand-driven, resumable coroutine scheduler executing finalized Psyre
+graphs across all four `(Timing, Domain)` modes (`Timing.SYNC` / `Timing.ASYNC`
+× `Domain.KAHN` / `Domain.SCOTT`) on the unified event-loop-free
+[`RuntimeEngine`](scott.md#runtimeengine).
 
 ## Overview & Role
 
 `psyre.scheduler` owns Stage 2 of Psyre's two-stage architecture. Given a
-finalized [`Graph`](graph.md) (either passed to `Scheduler.run_graph` or built
-end-to-end by `Scheduler.run`), `Scheduler` verifies and lowers the graph,
-spawns one `asyncio.Task` per node inside an `asyncio.TaskGroup`, coordinates
-blocking pulls and deadlock/EOF termination up to `horizon` ticks, reclaims
-consumed intermediate stream buffers online, extracts requested traces, and
-cleans up dynamic runtime buffers in a `finally:` block.
-
-Under `Domain.SCOTT` (implemented under `Timing.SYNC` only), the lowered graph
-runs instead on a [`ScottEngine`](scott.md#scottengine), without `asyncio`
-(see [Scott-Domain Runs](#scott-domain-runs-domainscott)); the subsections on
-tasks, sibling-`merge` fusion, deadlocks, and eviction concern `Domain.KAHN`
-runs.
+finalized [`Graph`](graph.md) (either passed to `Scheduler(...)` /
+`Scheduler.run_graph` or built end-to-end by `Scheduler.open` /
+`Scheduler.run`), `Scheduler` verifies and lowers the graph once per session,
+drives operator coroutines incrementally on
+[`psyre.scott.RuntimeEngine`](scott.md#runtimeengine) without an `asyncio`
+event loop, reclaims consumed intermediate stream slots online under
+`Domain.KAHN` (unless `retain_all=True`), evaluates atomic stream slots on
+demand under `(Timing.SYNC, Domain.SCOTT)`, classifies unfilled slots into
+`deadlocked` and `truncated`, extracts traces, and unwinds live operator
+generators deterministically on `close()`.
 
 ## Design & Key Invariants
 
@@ -27,156 +25,127 @@ runs.
 
 - **`Timing.SYNC` (default)**: Static clock analysis (`check_clocks`) and
   [`lower_resets`](builder.md#lower_resets) are **mandatory**. Passing
-  `clock_calculus=False` to `Scheduler.run(..., timing=Timing.SYNC)` raises
-  `ValueError`, and calling `Scheduler.run_graph(graph, clocks=None)`
-  automatically invokes `check_clocks(graph)` and `lower_resets(graph, clocks)`.
+  `clock_calculus=False` to `Scheduler.run(..., timing=Timing.SYNC)` or
+  `Scheduler.open(..., timing=Timing.SYNC)` raises `ValueError`, and opening a
+  session from a built `Graph` with `clocks=None` automatically invokes
+  `check_clocks(graph)` and `lower_resets(graph, clocks)`.
 - **`Timing.ASYNC`**: `clock_calculus=False` (or `clocks=None`) is permitted
   when [`requires_clock_analysis(graph)`](builder.md#conservative-async-lowering-gate-requires_clock_analysis)
-  is `False`; otherwise `run_graph` raises `ClockError` requesting clock
-  analysis so subclocked resets, static ports, or `current()` inputs are lowered
-  soundly.
+  is `False`; otherwise opening the session raises `ClockError` requesting
+  clock analysis so subclocked resets, static ports, or `current()` inputs are
+  lowered soundly.
+- **Cross-domain execution**: Stage-1 `Graph`s are decoupled from execution
+  domain. `Scheduler.run_graph(graph, domain=...)` and
+  `Scheduler(graph=graph, domain=...)` default to `graph.domain` and allow
+  overriding to either `Domain.KAHN` or `Domain.SCOTT`.
 
-### Causal Task Spawning, Sibling-`merge` Fusion & Fast Paths
+### Resumable Incremental Sessions (`open`, `resume`, `traces`, `close`)
 
-- Node tasks are spawned in [`causal_node_order(exec_graph)`](analysis.md#causal_node_order)
-  so producers run ahead of consumers, maximizing synchronous
-  `StreamPort.try_pull_ready()` hits without suspending onto the `asyncio`
-  event loop. On acyclic DAGs, because `try_pull_ready()` never yields, each
-  upstream producer runs through all `horizon` ticks before its downstream
-  consumers begin tick 0; feedback cycles suspend and resume tick-by-tick.
-- **Stage-2 sibling-`merge` fusion (`_group_sibling_merges`,
-  `_run_fused_merges`)**: When clock analysis is active (always under `SYNC`,
-  and under `ASYNC` unless `clock_calculus=False`, so unchecked ASYNC deadlock
-  graphs stay unaltered), causally independent primitive `merge` nodes sharing
-  `(selector_id, arity, lookup, bool(arms))` and free of `post`-truncated arms
-  are grouped into a single `asyncio.Task` without modifying the Stage-1
-  `Graph` IR. Grouping runs greedily in `causal_node_order`, requiring that no
-  earlier group member instantaneously reaches a candidate (necessary and
-  sufficient for acyclic supernode contraction) and spawning each fused task at
-  its last member `grp[-1]` so upstream producers run first. Each fused task
-  performs one selector pull (and registers one selector eviction reader) plus
-  one `lookup(tag)` per tick across all member outputs, preserving `Absent`
-  skipping, `KeyError`, EOF cancellation, and sliding-window eviction while
-  cutting task-switching overhead on multi-output `match()` and `automaton()`
-  blocks.
-- `_run_node` drives stateless coroutines and stateful async generators up to
-  `self._horizon` iterations:
-  - Stateful nodes pull all enclosing `rst_ports` synchronously when ready,
-    latching `start = True` across any `Absent` tick and forwarding
-    `step_start = Absent` on inactive ticks so internal state stays untouched
-    (the rule is
-    [`common.next_start_flag`](common.md#start-flag-of-stateful-nodes-next_start_flag),
-    shared with the Scott-domain engine).
-  - Async generators are always closed via `await agen.aclose()` in `finally:`.
+A `Scheduler` session lowers its graph once (at `_ensure_open()`) and keeps all
+per-session [`SlotChannel`](stream.md#slotchannel)s,
+[`StreamPort`](stream.md#streamport) cursors, persistent drivers, and stateful
+operator generators alive across pauses until closed:
 
-### `O(1)` Deadlock Detection & Clean EOF Cancellation
+- **One-shot execution (`close=True`, default)**: `Scheduler.run(...)` and
+  `Scheduler.run_graph(...)` advance to `horizon`, extract traces, and close
+  the session in `finally:`, unwinding all operator `finally:` blocks
+  deterministically (preserving existing one-shot semantics).
+- **Explicit context-managed sessions**: `with Scheduler(graph=g) as s:` and
+  `with Scheduler.open(prog, *args, **kwargs) as s:` open a session at
+  `s.horizon == 0` (`s.is_open is True`), let callers step incrementally via
+  `s.resume(horizon=...)` or `s.resume(steps=...)` (default `steps=1` when both
+  are omitted), inspect read-only snapshots via
+  `s.traces(since=0, streams=None)`, and unwind cleanly on context exit or
+  explicit `s.close()`.
+- **Ambient resumable sessions (`close=False`)**: Passing `close=False` to
+  `Scheduler.run(...)` or `Scheduler.run_graph(...)` leaves the session open on
+  `Scheduler.current()`, allowing class-level `Scheduler.resume(...)`,
+  `Scheduler.traces(...)`, and `Scheduler.close()`.
+- **Monotonic `Bottom` refinement**: Under `Timing.SYNC`, every trace returned
+  at `horizon` has length `horizon`, padding unfilled slots with
+  [`Bottom`](common.md#sentinels-absent-bottom-none-unset-and-unready). As
+  `resume()` advances the horizon, previously unfilled `Bottom` slots may
+  monotonically refine to concrete values or `Absent`, while already-filled
+  slots never change.
+- **Lifecycle & error guarantees**: Moving `horizon` backwards, passing both
+  `horizon` and `steps`, or passing negative `steps`/`since` raises
+  `ValueError`. Calling `resume()`, `traces()`, or re-entering a closed session
+  raises `RuntimeError`. `close()` is idempotent. If any operator raises an
+  unhandled error during `resume()`, all live computations are unwound
+  immediately, `is_open` becomes `False`, and `ExceptionGroup` is raised.
 
-- **Port-matched waiter eviction**: Whenever a task blocks in `Scheduler.pull`,
-  it registers `self._blocked[task] = port`. When a producer writes to that
-  stream, `Stream.push` calls `Scheduler.unblock_task(task, stream)` (checking
-  `blocked_port.stream is stream`) before the next event-loop turn, avoiding
-  quadratic deadlock scans.
-- **EOF vs. true deadlock (`_check_deadlock`, `_handle_eof_cancel`)**:
-  When every active task is blocked and no blocked port is ready (and no prior
-  EOF cancellation is mid-unwind):
-  - Tasks blocked on a **completed producer** are classified as clean horizon
-    EOF (always under `SYNC`; under `ASYNC`, when the producer exited via clean
-    EOF in `_eof_streams` or the consumer is arm-scoped, resettable, a `post`
-    node, or has already consumed `>= 1` token, separating benign
-    finite-horizon truncation—including 0-token `post` when `n >= horizon`—from
-    `index == 0` starvation like `when(False, counter()) + 1`). Those tasks
-    receive a targeted EOF
-    cancellation; `_handle_eof_cancel()` uses Python 3.12+ `task.uncancel() == 0`
-    so concurrent sibling-exception cancellations from `asyncio.TaskGroup` are
-    never swallowed.
-  - If *no* task is waiting on a completed producer, `self._deadlocked = True`
-    is set, a compact `DEBUG` summary is logged, and remaining tasks are
-    cancelled.
-- **Post-horizon `Bottom` padding**: After `TaskGroup` exits, under
-  `Timing.SYNC` when `not self._deadlocked`, `extract_traces` passes
-  `pad_bottom=True` so producer-backed streams truncated early by `post`
-  lookahead are padded with trailing [`Bottom`](common.md#sentinels-absent-bottom-none-unset-and-unready)
-  entries up to `horizon` without mutating `Stream.seq`.
+### Unified Event-Loop-Free Engine, Fusion & Eviction
 
-### Tier-2 Sliding-Window Slot Eviction
-
-Before launching tasks, `Scheduler._execute` identifies all probed streams
-(`retained_ids`: either `streams` or `graph.output_streams()`, plus any input of
-a non-standard custom `@psyre_loop` node). Every other intermediate dynamic
-stream receives `out_s.configure_eviction(readers)`:
-
-- Every active consumer registers its monotonic `StreamPort` (including `post`,
-  which primes once without rewinding on reset).
-- Completed tasks unregister their reader entries in `finally:` via
-  `stream.remove_reader(entry)`, allowing upstream buffers to reclaim slots as
-  soon as downstream consumers finish.
+- **Unified `RuntimeEngine`**: All four `(Timing, Domain)` modes execute on
+  [`psyre.scott.RuntimeEngine`](scott.md#runtimeengine) by driving coroutines
+  directly via `send(None)` without an `asyncio` event loop. Nodes are ordered
+  in [`causal_node_order(exec_graph, domain=...)`](analysis.md#causal_node_order).
+- **Stage-2 sibling-`merge` fusion (`_group_sibling_merges`)**: Under
+  `Domain.KAHN`, when the graph is free of side-effect mutations
+  (`is_side_effect_step_func`) and backed by clock analysis (`Timing.SYNC`, or
+  `Timing.ASYNC` with `clocks` provided), causally independent primitive
+  `merge` nodes sharing `(selector_id, arity, lookup, bool(arms))` and free of
+  `post`-truncated arms are fused into a single persistent driver without
+  modifying the Stage-1 `Graph` IR.
+- **Tier-2 sliding-window eviction (`Domain.KAHN`) & `retain_all`**: Unless
+  `retain_all=True`, every unrequested dynamic stream in `Domain.KAHN` whose
+  readers are all standard monotonic readers gets
+  `SlotChannel.configure_eviction(readers)` enabled across repeated `resume()`
+  calls, bounding intermediate memory to `O(1)` slots. Pass `retain_all=True`
+  to disable both `Domain.KAHN` Tier-2 eviction and `(Timing.SYNC,
+  Domain.SCOTT)` pull-on-demand so arbitrary internal streams are evaluated and
+  inspectable via `traces(streams=...)` while paused.
+- **Unified `deadlocked` and `truncated` verdicts (`_report_unfinished`)**:
+  After every step in **both** `Domain.KAHN` and `Domain.SCOTT`, `Scheduler`
+  queries [`RuntimeEngine.unfinished`](scott.md#verdicts-on-unfinished-values-unfinished)
+  on each requested output (`_requested_outputs`). `deadlocked` is set when any
+  unfilled slot of the requested outputs has `Verdict.CIRCULAR` (circular wait,
+  unproduced stream, or constant-false starvation), and `truncated` (read-only)
+  is set when any has `Verdict.HORIZON` (waiting at or past the horizon, or
+  past a finished rate-changing producer under `Timing.ASYNC`). Both may hold
+  simultaneously when a graph has separate deadlocked and truncated outputs.
+- **Debug log lines**: When the `psyre` logger is enabled for `DEBUG`,
+  `_report_unfinished` logs one line per distinct `Verdict.CIRCULAR`
+  description (`'Deadlock detected: <count> unfilled slot(s) of the requested
+  outputs: <description>'`) and, if truncated, `'Truncated by the horizon:
+  <count> unfilled slot(s) of the requested outputs wait for ticks at or beyond
+  the horizon (<horizon>)'`.
 
 ### Scott-Domain Runs (`Domain.SCOTT`)
 
-- **Engine selection**: `_execute` checks clocks and lowers resets as for any
-  `Timing.SYNC` run and orders the lowered nodes with `causal_node_order`. When
-  `self._domain is Domain.SCOTT`, `_execute_scott` then runs them on a
-  [`ScottEngine`](scott.md#scottengine), passing `_is_standard_reader` as its
-  `is_standard_reader` and the clock conditions below as its
-  `clock_conditions`, and extracts traces, instead of spawning tasks: no
-  event loop, no sibling-`merge` fusion, no `Stream` buffer, no eviction, and
-  no deadlock detection (`deadlocked` and `truncated` come from the verdicts
-  below).
-- **Clock conditions (`_clock_conditions`)**: The stateful nodes whose step
-  function is marked `@psyre_loop(any_order=True)` (such as `post` under
-  `Domain.SCOTT`) [run per tick](scott.md#two-ways-to-run-a-node-_runs_per_tick)
-  and may ask for their later active ticks. Only when the lowered graph has such
-  a node, `_clock_conditions` runs one more `check_clocks` on it and gives, by
-  the id of each such node's output stream, the condition of every step of its
-  clock, outermost first, as a tuple of
-  [`ClockCondition`](scott.md#clockcondition) (`ClockStep.selector` and
-  `ClockStep.to_when_selector()`): an empty tuple on the base clock
-  ([Active Ticks](scott.md#active-ticks-nth_active_tick)).
-- **`pull`**: `Scheduler.pull(port)` first tries `port.try_pull_ready()`;
-  during a Scott run, an unfilled slot is forwarded to
-  `ScottEngine.pull`, which suspends the computation until the slot is filled.
-- **`nth_active_tick`**: `Scheduler.nth_active_tick(port, n)`, reached from
-  [`common.nth_active_tick`](common.md#later-active-ticks-nth_active_tick),
-  forwards to `ScottEngine.nth_active_tick(port.stream, port.index, n)`, and
-  raises `RuntimeError('nth_active_tick() requires a Domain.SCOTT run.')` when
-  no Scott engine runs (in a `Domain.KAHN` run, inside the `TaskGroup`'s
-  `ExceptionGroup`).
-- **Traces**: While the engine exists, `extract_traces` reads
-  `ScottEngine.trace`: exactly `horizon` entries per stream, `Bottom` wherever
-  a slot was left unfilled, and `pad_bottom` plays no role. Streams requested
-  through `streams` are read the same way.
-- **Verdicts on unfinished values (`_report_unfinished`)**: Once the engine
-  has run, and before traces are extracted, `_execute_scott` reads
-  [`ScottEngine.unfinished`](scott.md#verdicts-on-unfinished-values-unfinished)
-  on each requested output (`_requested_outputs`: the streams named by
-  `streams`, or else the leaves of `graph.output`, resolved, each once). It
-  sets `deadlocked` when one of their unfilled slots has the verdict
-  `Verdict.CIRCULAR`, and `truncated` when one has `Verdict.HORIZON`; both
-  may hold. Both are reset when the run starts, and stay `False` if it
-  raises. Only the slots of the requested outputs count.
-- **Debug log lines**: Only when the `psyre` logger is enabled for `DEBUG`: one
-  line per distinct description of a `Verdict.CIRCULAR` slot, `'Deadlock
-  detected: <count> unfilled slot(s) of the requested outputs:
-  <description>'`, then, if a slot is cut by the horizon, `'Truncated by the
-  horizon: <count> unfilled slot(s) of the requested outputs wait for ticks at
-  or beyond the horizon (<horizon>)'`.
-- **Phase guard**: `is_executing_tasks()` is also `True` while the engine
-  exists (during its run and the final `extract_traces()`), so
-  `extract_traces(pad_bottom=True)` raises `RuntimeError` then, as during a
-  task loop.
+- **Pull-on-demand per-slot evaluation (`Timing.SYNC`)**: When
+  `retain_all=False`, `Scheduler` passes `demand_streams=requested` to
+  `RuntimeEngine`, so under `(Timing.SYNC, Domain.SCOTT)` only slots needed to
+  compute the requested outputs are evaluated within `[0, horizon)` (see
+  [Pull-On-Demand Per-Slot Evaluation](scott.md#pull-on-demand-per-slot-evaluation)).
+  Graphs containing side-effect nodes (`Stream.__setitem__`) or sessions with
+  `retain_all=True` automatically fall back to causal tick-by-tick opening to
+  preserve mutation ordering and allow inspecting arbitrary internal streams.
+- **Clock conditions (`_clock_conditions`, `Timing.SYNC` only)**: Only when the
+  lowered `Timing.SYNC` graph contains a stateful node marked
+  `@psyre_loop(any_order=True)` (such as built-in `post`), `_clock_conditions`
+  runs `check_clocks` on the lowered graph and builds its
+  [`ClockCondition`](scott.md#clockcondition) tuple outermost first (coalescing
+  leading unreset `PeriodicStep`s into one static boolean stream). Under
+  `Timing.ASYNC`, `post` indexes dense token streams directly without
+  `ClockCondition`s.
+- **Direct engine dispatch**: `common.pull(port)`, `common.pull_all(*ports)`,
+  `common.nth_active_tick(port, n)`, and `common.wait_horizon(index)` dispatch
+  directly to the active scheduler's `RuntimeEngine`. `nth_active_tick` raises
+  `RuntimeError` outside `Domain.SCOTT`.
 
 ### Re-Entrancy & Phase Guards
 
-- Both `Scheduler.run` and `Scheduler.run_graph` reject re-entrant calls during
-  an active Stage-1 `GraphBuilder` build or an active Stage-2 run
-  (`RuntimeError`).
-- `is_active_run()` remains `True` across the entire `_execute()` lifecycle
-  (lowering, task loop, and `extract_traces()`), whereas `is_executing_tasks()`
-  is `True` only while node tasks are live—allowing `extract_traces(pad_bottom=True)`
-  right after `TaskGroup` exits while rejecting calls from inside running node
-  tasks.
-- `streams` rejects bare `str` (`TypeError`) and materializes iterables once to
-  a `tuple` so single-use iterators are not exhausted before `run_graph`.
+- `Scheduler.run`, `Scheduler.run_graph`, `Scheduler.open`, and `resume()`
+  reject re-entrant calls during an active Stage-1 `GraphBuilder` build or an
+  active Stage-2 step (`RuntimeError`).
+- `close()` and `traces()` also raise `RuntimeError` if invoked from inside a
+  running Stage-2 step. Between `resume()` calls on a paused session
+  (`is_open == True`, `is_active_run() == False`), `psyre.trace` helpers,
+  `build_graph()`, and independent concurrent `Scheduler` sessions all work
+  freely.
+- `streams` rejects bare `str` (`TypeError`) and copies iterables once to a
+  `tuple` so single-use iterators are not exhausted early.
 
 ## Public API Reference
 
@@ -186,73 +155,77 @@ stream receives `out_s.configure_eviction(readers)`:
 
 ```python
 class Scheduler:
-    deadlocked: bool      # descriptor delegating to active instance on class access
-    truncated: bool       # read-only, delegating like deadlocked
-    graph: Graph          # descriptor delegating to active instance on class access
-    timing: Timing        # descriptor delegating to active instance on class access
-    domain: Domain        # descriptor delegating to active instance on class access
+    deadlocked: bool  # read-only; delegates to active instance on class access
+    truncated: bool   # read-only; delegates to active instance on class access
+    graph: Graph      # read-only; delegates to active instance on class access
+    timing: Timing    # read-only; delegates to active instance on class access
+    domain: Domain    # read-only; delegates to active instance on class access
+    horizon: int      # read-only live tick frontier; delegates on class access
+    is_open: bool     # read-only open session state; delegates on class access
 
     def __init__(
         self,
-        timing: Timing = Timing.SYNC,
-        horizon: int = 4,
+        timing: Timing | Any = UNSET,
         graph: Graph | None = None,
         *,
-        domain: Domain = Domain.KAHN,
+        domain: Domain | Any = UNSET,
+        streams: Iterable[str] | None = None,
+        clocks: ClockAnalysis | None = None,
+        retain_all: bool = False,
     ) -> None
 ```
 
-- **Construction**: Raises `TypeError` unless `timing` is a `Timing` (`None` is
-  rejected here) and `domain` a `Domain`, and `NotImplementedError` for
-  [`Domain.SCOTT`](common.md#execution-settings-timing--domain) under
-  `Timing.ASYNC`, and `ValueError` when `graph` was built for another domain
-  than `domain` (`run_graph` passes the graph's domain).
-- **Flags of a run**: `deadlocked` is `True` after a `Domain.KAHN` run that
-  ends in a [true deadlock](#o1-deadlock-detection--clean-eof-cancellation),
-  or a `Domain.SCOTT` run that leaves a slot of the requested outputs
-  unfilled with the verdict `Verdict.CIRCULAR`; `truncated` (read-only,
-  always `False` under `Domain.KAHN`) after a `Domain.SCOTT` run that leaves
-  one with the verdict `Verdict.HORIZON` (see
-  [Scott-Domain Runs](#scott-domain-runs-domainscott)).
+- **Construction**: When `graph` is provided and `timing` or `domain` is
+  omitted, defaults to `graph.timing or Timing.SYNC` and `graph.domain`.
+  `self.horizon` always starts at `0` until `resume()` advances it. Raises
+  `TypeError` if `timing` is not a `Timing`, `domain` is not a `Domain`, or
+  `streams` is a bare `str`/`bytes`, and `ValueError` if an explicit `timing`
+  conflicts with `graph.timing`. All class-delegating attributes above are
+  read-only.
+- **Context manager**: `__enter__()` opens the session at `horizon == 0`
+  (`RuntimeError` if already closed) and returns `self`; `__exit__()` calls
+  `close()`.
 - **Class methods**:
   - `Scheduler.current() -> Scheduler`: Returns (or lazily initializes) the
     ambient `active_scheduler` `ContextVar` instance.
-  - `Scheduler.run(main_func, *args, horizon=4, timing=Timing.SYNC, domain=Domain.KAHN, causality_analysis=True, clock_calculus=True, streams=None, optimize=True, **kwargs) -> Any`:
-    End-to-end Stage-1 (`build_graph`, optional
-    [`check_causality`](analysis.md#which-edges-break-cycles) in the graph's
-    domain, `check_clocks`) + Stage-2 (`run_graph`) execution returning
-    materialized traces matching `graph.output` or `dict[str, list[Any]]` when
-    `streams` is specified. `timing` and `domain` are type-checked (`TypeError`)
-    and never forwarded to `main_func`: a program parameter named `timing` or
-    `domain` cannot be passed through `**kwargs`.
-  - `Scheduler.run_graph(graph=None, *, horizon=4, streams=None, clocks=None) -> Any`:
-    Executes Stage 2 on a finalized `Graph` (defaulting to `cls.current().graph`)
-    using a fresh `Scheduler` instance with the graph's `timing` (`Timing.SYNC`
-    when unspecified) and `domain`.
-- **Instance methods**:
-  - `is_active_run() -> bool`, `is_executing_tasks() -> bool` (the latter
-    also `True` while a Scott-domain engine exists)
-  - `unblock_task(task: asyncio.Task[Any], stream: Stream) -> None`
-  - `reset_runtime_state() -> None`: Clears dynamic stream buffers on
-    `self._graph`.
-  - `extract_traces(named: dict[str, Stream] | None = None, *, pad_bottom: bool
-    = False) -> Any`:
-    Called internally by `_execute()` right after `TaskGroup` exits and
-    *before* the `finally:` block calls `reset_runtime_state()` (which clears
-    dynamic `Stream.seq` buffers after `run`/`run_graph` returns). Reads the
-    engine's slots during a `Domain.SCOTT` run.
-  - `async def pull(port: StreamPort) -> Any`: Deadlock-tracked pull used by
-    [`common.pull`](common.md#runtime-execution--decorators); during a
-    `Domain.SCOTT` run, forwards a slot not filled yet to
-    [`ScottEngine.pull`](scott.md#scottengine).
-  - `async def nth_active_tick(port: StreamPort, n: int) -> int`: Forwards
-    [`common.nth_active_tick`](common.md#later-active-ticks-nth_active_tick)
-    to the `ScottEngine` of the run (`RuntimeError` outside a `Domain.SCOTT`
-    run).
+  - `Scheduler.open(main_func, *args, timing=Timing.SYNC, domain=Domain.KAHN,
+    causality_analysis=True, clock_calculus=True, streams=None, optimize=True,
+    retain_all=False, **kwargs) -> Scheduler`:
+    Builds and checks the Stage-1 graph and returns an open `Scheduler` at
+    `horizon == 0` ready for `resume()` / `traces()` / `close()`.
+  - `Scheduler.run(main_func, *args, horizon=4, timing=Timing.SYNC,
+    domain=Domain.KAHN, causality_analysis=True, clock_calculus=True,
+    streams=None, optimize=True, close=True, retain_all=False, **kwargs)
+    -> Any`:
+    End-to-end Stage-1 + Stage-2 execution returning materialized traces. Pass
+    `close=False` to keep the session open on `Scheduler.current()`. `timing`
+    and `domain` are never forwarded to `main_func`.
+  - `Scheduler.run_graph(graph=None, *, horizon=4, domain=None, streams=None,
+    clocks=None, close=True, retain_all=False) -> Any`:
+    Executes Stage 2 on a finalized `Graph` (defaulting to
+    `cls.current().graph`) under `graph.timing or Timing.SYNC` and
+    `graph.domain` (or explicit `domain=`).
+- **Session methods** (usable on an instance or on `Scheduler`, delegating to
+  `Scheduler.current()`):
+  - `resume(horizon: int | None = None, *, steps: int | None = None) -> Any`:
+    Advances incrementally to `horizon` (or by `steps`; default `steps=1`) and
+    returns traces up to the new horizon.
+  - `traces(*, since: int = 0, streams: Iterable[str] | None = None) -> Any`:
+    Returns a read-only trace snapshot at the current horizon sliced from
+    `since`, without advancing the engine.
+  - `close() -> None`: Idempotently unwinds all live operator generators and
+    closes the session.
+- **Inspection & runtime helpers**:
+  - `is_active_run() -> bool`: True while `engine.advance()` or `engine.close()`
+    is executing on the stack.
+  - `channel_of(stream: Stream) -> SlotChannel | None`: Returns the active
+    per-session `SlotChannel` for `stream` (or `None` when closed).
+  - `reset_runtime_state() -> None`: Closes any active engine and resets the
+    session back to `horizon == 0` so it can be restarted.
 
 ## See Also
 
 - [`psyre.builder`](builder.md) — `build_graph`, `lower_resets`, `requires_clock_analysis`
-- [`psyre.scott`](scott.md) — Scott-domain engine running `Domain.SCOTT` graphs
-- [`psyre.stream`](stream.md#stage-2-storage-waiters--sliding-window-eviction) — `StreamPort` and eviction mechanics
-- [`psyre.trace`](trace.md) — Post-run `is_present`, `is_absent`, `is_bottom`, `present_values`
+- [`psyre.scott`](scott.md) — Unified event-loop-free `RuntimeEngine`
+- [`psyre.stream`](stream.md#stage-2-storage-slotchannel--sliding-window-eviction) — `SlotChannel`, `StreamPort`, and eviction mechanics
+- [`psyre.trace`](trace.md) — Post-run and paused-session trace inspection helpers

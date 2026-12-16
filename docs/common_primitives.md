@@ -1,20 +1,34 @@
 # `psyre.common_primitives`
 
-Timing-independent pure combinational and PyTree-packing stream primitives
-shared verbatim between [`psyre.sync_primitives`](sync_primitives.md)
+Timing-independent Psyre stream primitives, `RingBuffer`, `buffer_step`,
+shared stateful/same-clock Stage-2 kernels, and Stage-1 structural PyTree
+combinators shared verbatim between [`psyre.sync_primitives`](sync_primitives.md)
 (`Timing.SYNC`) and [`psyre.async_primitives`](async_primitives.md)
 (`Timing.ASYNC`).
 
 ## Overview & Role
 
-All 8 primitives in `psyre.common_primitives` are stateless, length-preserving
-`@psyre_comb` (or PyTree projection) operators whose Stage-2 behavior
-is identical under both synchronous and Kahn Process Network execution. The
-modules of both timings re-export them directly, and top-level `psyre` exposes
-them through its dynamic primitive dispatchers with attached `inspect.Signature`
-metadata.
+`psyre.common_primitives` is the single definition site for every Psyre
+primitive whose Stage-2 implementation does not depend on whether inactive
+ticks carry `Absent` tokens:
+
+- **8 stateless `@psyre_comb` / PyTree-packing primitives**: `ifthenelse`,
+  `is_`, `is_not`, `to_float`, `to_int`, `to_bool`, `pack_stream`, and
+  `unpack_stream`.
+- **11 shared stateful / same-clock kernels + `RingBuffer` / `buffer_step`**:
+  `switch`, `fby`, `fby_step`, `fby_step_1`, `pre`, `morph`, `current`,
+  `counter`, `prefix_sum`, `scan`, `post`, `RingBuffer`, and `buffer_step`.
+- **3 Stage-1 structural PyTree combinators**: `fby_pytree`, `mux_pytree`, and
+  `tree_reduce`.
+
+Both `psyre.sync_primitives` and `psyre.async_primitives` import directly from
+`psyre.common_primitives` and define only their 5 timing-specific kernels
+(`when`, `whennot`, `merge`, `buffer`, `shift_reg`), keeping the two timing
+modules symmetric with zero cross-dependency.
 
 ## Design & Key Invariants
+
+### Stateless & Scalar Classification
 
 - **Fixed positional `node.inputs` arity with `static_literals=True`
   semantics**: `ifthenelse`, `is_`, `is_not`, `to_float`, `to_int`, and
@@ -37,33 +51,74 @@ metadata.
   `pack_stream`, `unpack_stream`, and their static integer projections when
   connected to JAX-tagged nodes.
 
+### Strict Lossless `RingBuffer`
+
+`RingBuffer(size)` backs `buffer_step` (and therefore `buffer` in both `SYNC`
+and `ASYNC`):
+
+- Initializes `slots = [Bottom] * size` with write cursor `pull_idx = 0` and
+  read cursor `push_idx = 0`.
+- Using `Bottom` for empty/drained slots allows `None` to be buffered safely and
+  distinguishes full (`slots[pull_idx] is not Bottom`) from empty
+  (`slots[push_idx] is Bottom`) in `O(1)` time without a length counter.
+- `enqueue(val)` (compatibility alias `pull(val)`) rejects `Absent`/`Bottom`
+  (`TypeError`) and raises `BufferError` on overflow without mutating indices or
+  slots.
+- `dequeue()` (compatibility alias `push()`) raises `BufferError` on underflow
+  without advancing `push_idx`, and resets each popped slot back to `Bottom`.
+
+### Shared Stateful & Same-Clock Kernels
+
+Under `Timing.ASYNC`, streams never emit `Absent`, so every `is Absent` guard in
+the shared stateful kernels is a never-taken pointer-identity check (`O(1)`):
+
+- **`O(1)` multi-stage delays (`fby`, `pre`, `fby_step_1`, `fby_step`)**:
+  `fby_step_1` pushes its held state *before* pulling `j_stream` (breaking
+  instantaneous feedback cycles). `fby_step` (`n >= 2`) uses a
+  run-length-encoded `absent_after: deque[int]` (`O(n)` memory, amortized
+  `O(1)`/tick) matching `n` chained 1-stage delays identically across `Absent`
+  ticks, `None` payloads, and resets.
+- **Sample-and-hold latch (`current`)**: Static clock checking enforces
+  `clk(b_stream).is_prefix_of(clk(i_stream))`. Under `Timing.ASYNC`,
+  [`builder.lower_resets`](builder.md#lower_resets) lifts any strictly slower
+  `i_stream` via nested complementary `merge` + presence gating before Stage-2
+  execution so the shared `current` kernel sees a dense same-clock input.
+- **Lookahead (`post`)**: Under `Domain.KAHN`, skips `n` active ticks once on
+  the first active tick (`primed`), crosses resets monotonically, and awaits
+  [`common.wait_horizon`](common.md#runtime-execution--decorators) on
+  clock-polymorphic static inputs so resumable sessions advance cleanly. Under
+  `Domain.SCOTT`, [`psyre.scott`](scott.md) dispatches `post` to its per-tick
+  kernel.
+- **Sequential accumulators (`counter`, `prefix_sum`, `scan`)**: Implemented via
+  `@psyre_sequ` using out-of-place `+` so mutable payloads are never mutated in
+  place.
+- **Same-clock multiplexer (`switch`)**: Pulls selector and all arms via
+  `pull_all`; emits `Absent` if any input is `Absent`, else emits the selected
+  arm.
+
 ## Public API Reference
 
-All 8 functions below are exported in `psyre.common_primitives.__all__` and
-re-exported from `psyre`, `psyre.sync_primitives`, and `psyre.async_primitives`:
-
-- `ifthenelse(c, t, f) -> Stream`: Same-clock strictly scalar conditional
-  (`t if c else f`). For elementwise array selection, use `np.where`,
-  `srjax.jnp.where`, or `srlax.select`.
-- `is_(a, b) -> Stream`: Pointwise object-identity test (`a is b`).
-- `is_not(a, b) -> Stream`: Pointwise negated object-identity test
-  (`a is not b`).
-- `to_float(x) -> Stream`: Pointwise conversion to Python `float` (`float(x)`).
-- `to_int(x) -> Stream`: Pointwise conversion to Python `int` (`int(x)`).
-- `to_bool(x) -> Stream`: Pointwise conversion to Python `bool` (`bool(x)`).
-- `pack_stream(tree) -> Stream`: Packs a tuple or registered PyTree of `Stream`s
-  (with `static_literals=True`) into a single `Stream`.
-- `unpack_stream(stream, spec, *, name='') -> Any`: Unpacks a `Stream` carrying
-  a tuple or PyTree into projected `Stream`s matching `spec`:
-  - Positive non-`bool` `int` `spec`: returns an `spec`-tuple of indexed
-    projections (`name=f'{name}[{i}]'` when `name` is given).
-  - [`PyTreeSpec`](payload.md#pytree-registration--call-plans) or example
-    PyTree: flattens up to `spec`, validates `stream` via `resolve_stream`, and
-    unflattens projected leaf `Stream`s (returning an empty reconstructed tree
-    when `num_leaves == 0`).
+- **Stateless combinational & PyTree packing** *(re-exported from `psyre`,
+  `psyre.sync_primitives`, and `psyre.async_primitives`)*:
+  - `ifthenelse(c, t, f) -> Stream`
+  - `is_(a, b) -> Stream`, `is_not(a, b) -> Stream`
+  - `to_float(x) -> Stream`, `to_int(x) -> Stream`, `to_bool(x) -> Stream`
+  - `pack_stream(tree) -> Stream`, `unpack_stream(stream, spec, *, name='') -> Any`
+- **Buffer data structure & shared FIFO kernel**:
+  - `class RingBuffer(size: int = 1)` with `enqueue(val)` / `dequeue() -> Any`
+    (aliases `pull` / `push`) and `is_empty -> bool`
+  - `buffer_step(o_stream, i_stream, i_p_stream, o_p_stream, *, size=1, ordering='legacy', emit_absent=True)`
+- **Shared Stage-2 stateful & same-clock kernels** *(re-exported from
+  `psyre.sync_primitives` and `psyre.async_primitives`)*:
+  - `switch`, `fby`, `fby_step`, `fby_step_1`, `pre`, `morph`, `current`,
+    `counter`, `prefix_sum`, `scan`, `post`
+- **Stage-1 structural PyTree combinators** *(re-exported from `psyre`)*:
+  - `fby_pytree(init, next_val, *, enable=None, n=1, name='fby') -> Any`
+  - `mux_pytree(cond, on_true, on_false, *, name='ifthenelse') -> Any`
+  - `tree_reduce(items, op) -> Any`
 
 ## See Also
 
-- [`psyre.sync_primitives`](sync_primitives.md) and [`psyre.async_primitives`](async_primitives.md) — Timing-specific primitive kernels
+- [`psyre.sync_primitives`](sync_primitives.md) and [`psyre.async_primitives`](async_primitives.md) — The 5 timing-specific primitive kernels for `Timing.SYNC` and `Timing.ASYNC`
 - [`psyre.jax.transforms`](jax_transforms.md) — JAX-tagged `pack_stream` / `unpack_stream`
 - [`psyre.payload`](payload.md#pytree-registration--call-plans) — `PyTreeSpec` and `compile_pytree_spec`

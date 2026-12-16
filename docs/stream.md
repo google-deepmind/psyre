@@ -1,17 +1,20 @@
 # `psyre.stream`
 
-Unified single-assignment `Stream` channel and Stage-1 DSL handle, built-in
-pointwise operators and NumPy NEP-13/NEP-18 auto-lifting, Stage-2 asynchronous
-storage with sliding-window eviction, and lightweight `StreamPort` cursors.
+Pure Stage-1 `Stream` IR handles with built-in pointwise operators and NumPy
+NEP-13/NEP-18 auto-lifting, plus Stage-2 per-session `SlotChannel` storage
+(dense sliding-window eviction and sparse out-of-order tables) and unified
+`StreamPort` cursors.
 
 ## Overview & Role
 
-`Stream` is Psyre's single user-facing abstraction for both Stage-1 dataflow
-edges and Stage-2 single-assignment channels. Earlier prototypes split backing
-channels (`IStruct`) from handle wrappers (`IStructHandle`); folding both into
-`Stream` eliminates redundant unwrapping across every compiler pass while
-isolating per-consumer read cursors into lightweight Stage-2 `StreamPort`
-objects created only at execution time.
+`Stream` is Psyre's user-facing Stage-1 handle for dataflow edges and static
+sequences. Stage-1 `Stream` objects carry **no mutable Stage-2 buffers**: all
+runtime slot storage lives in per-session [`SlotChannel`](#slotchannel)
+instances created by [`RuntimeEngine`](scott.md#runtimeengine), allowing a
+single finalized [`Graph`](graph.md) to back multiple independent or concurrent
+[`Scheduler`](scheduler.md) sessions safely. Per-port read/write cursors are
+isolated into unified lightweight [`StreamPort`](#streamport) objects shared
+across both `Domain.KAHN` and `Domain.SCOTT`.
 
 > **Reference & Mutation Semantics:** Streams store payloads by reference
 > without deep-copying. Mutable PyTree payloads (`list`, `dict`, `OrderedDict`,
@@ -95,38 +98,39 @@ Without importing `numpy`, `Stream` implements `__array_priority__ = 1000`,
   [`common.same_step_func`](common.md#node-decorators--cache-free-structural-cse-same_step_func)
   without closure caches.
 
-### Stage-2 Storage, Waiters & Sliding-Window Eviction
+### Stage-2 Storage (`SlotChannel`) & Sliding-Window Eviction
 
-During Stage-2 execution, dynamic `Stream`s hold logical slots
-`[_seq_base + _head, _seq_base + len(seq))` in `self.seq` (`pushed_count ==
-_seq_base + len(seq)`):
+During Stage-2 execution, each dynamic `Stream` is backed by a per-session
+`SlotChannel` owned by [`RuntimeEngine`](scott.md#runtimeengine):
 
-- **Private per-waiter futures & `O(1)` wakeup**: Blocked `pull(index)` calls
-  register `(future, task)` entries in `_waiters[index]`. When `push(val, idx)`
-  writes slot `idx`, it resolves each pending future and immediately calls
-  `Scheduler.unblock_task(task, self)` before the next event-loop turn, keeping
-  deadlock detection `O(1)` and preventing sibling consumer cancellations from
-  interfering.
-- **Validation on `push`/`pull`**: `push` rejects static streams
-  (`RuntimeError`), `Bottom` (`TypeError`), callables/thunks/nested streams
-  (`TypeError`), and out-of-order writes `index != pushed_count`
-  (`RuntimeError`). `pull` rejects negative indices (`ValueError`), evicted
-  slots (`RuntimeError`), and `Bottom` (`RuntimeError`).
-- **Sliding-window slot eviction (`configure_eviction`)**: For unprobed
-  intermediate dynamic streams, [`Scheduler`](scheduler.md) registers all active
-  readers so consumed slots are cleared and reclaimed in amortized `O(1)` time
-  (compacting `del seq[:rel]` with hysteresis once `rel >= 64` and
-  `rel * 2 >= len(seq)`):
+- **Two storage modes**:
+  - *Dense mode (`sparse=False`, `Domain.KAHN`)*: Stores logical slots
+    `[_seq_base + _head, _seq_base + len(_seq))` (`pushed_count == _seq_base +
+    len(_seq)`), enforces in-order pushes (`index == pushed_count`), and
+    supports Tier-2 sliding-window eviction.
+  - *Sparse mode (`sparse=True`, `Domain.SCOTT`)*: Stores single-assignment
+    slots in a `dict[int, Any]` (`slots`), accepts writes at any non-negative
+    index in any order, and rejects duplicate writes
+    (`RuntimeError('Slot <k> of <stream> filled twice.')`).
+- **Fill notification & validation**: `push(value, index)` rejects static
+  streams (`RuntimeError`), `Bottom` (`TypeError`), and callables/thunks/nested
+  streams (`TypeError`), then notifies `on_fill(stream, index, value)` so
+  `RuntimeEngine` immediately wakes waiting computations without an event loop.
+- **Sliding-window slot eviction (`configure_eviction`)**: Under `Domain.KAHN`
+  (when `retain_all=False`), unrequested intermediate dynamic streams register
+  all monotonic `StreamPort` readers so consumed slots are reclaimed online in
+  amortized `O(1)` time (compacting `del _seq[:rel]` with hysteresis once
+  `rel >= 64` and `rel * 2 >= len(_seq)`), persisting across incremental
+  `resume()` calls:
   - *Zero readers or already-skipped single reader*: `push()` drops values
-    immediately without appending to `seq`.
-  - *Single monotonic `StreamPort` reader*: `StreamPort.try_pull_ready()`,
-    `pull()`, and `skip()` evict inline on every read.
+    immediately without appending.
+  - *Single monotonic `StreamPort` reader*: `StreamPort.try_pull_ready()` and
+    `skip()` evict inline on every read.
   - *Multi-reader streams*: `push()` runs strided watermark sweeps every
     `min(max(8, 2 * num_readers), 64)` ticks across registered `StreamPort`
-    readers (all readers—including `post`, which primes once monotonically—only
-    advance forward).
+    readers.
 - **Cursor discipline (`StreamPort`)**:
-  - `skip()` advances `index` unconditionally (used for discarded active ticks).
+  - `skip()` advances `index` unconditionally (discarded active ticks).
   - `skip_absent()` advances `index` **only on dynamic streams**, leaving static
     stream cursors untouched across `Absent` ticks so clock-polymorphic static
     streams advance strictly on active ticks.
@@ -135,7 +139,8 @@ _seq_base + len(seq)`):
 
 ### `Stream`
 
-Re-exported from top-level `psyre`.
+Re-exported from top-level `psyre`. Pure Stage-1 handle with no mutable
+Stage-2 runtime buffers.
 
 ```python
 class Stream:
@@ -143,7 +148,6 @@ class Stream:
     name: str
     static: bool
     static_sequence: StaticSequence | None
-    seq: list[Any]
 
     def __init__(
         self,
@@ -170,22 +174,39 @@ class Stream:
     the static cursor on inactive ticks.
   - `Stream.random(**kwargs: Any) -> Stream`: Delegates to
     [`psyre.math.random_stream`](math.md#random_stream).
-- **Properties**: `prefix`, `period`, `pushed_count`, `is_one_periodic`,
-  `const_value`.
-- **Stage-2 & trace methods**:
-  - `static_value_at(index: int) -> Any`
-  - `trace(horizon: int, *, pad_bottom: bool = False) -> list[Any]`: Returns
-    materialized values (`StaticSequence.trace(horizon)` for static streams).
-    With `pad_bottom=True`, guards against Stage-1/active Stage-2 execution
-    (`RuntimeError`) and `horizon < len(seq)` (`ValueError`), padding trailing
-    missing ticks with `Bottom` without mutating `seq`. Raises `RuntimeError` if
-    dynamic slots were evicted.
-  - `configure_eviction(readers: list[Any]) -> None`, `evict_ready() -> None`,
-    `remove_reader(entry: Any) -> None`, `reset() -> None`.
-  - `async def pull(index: int) -> Any`, `push(value: Any, index: int) -> None`.
-- **Operators & combinators**: `__getitem__`, arithmetic/bitwise/comparison/unary
-  dunders, `max(stream, *rest)`, `min(stream, *rest)`, `sum(*rest)`,
-  `__array_ufunc__`, `__array_function__`.
+- **Properties & static accessors**: `prefix`, `period`, `is_one_periodic`,
+  `const_value`, `static_value_at(index: int) -> Any`,
+  `trace(horizon: int, *, pad_bottom: bool = False) -> list[Any]` (for static
+  streams; `pad_bottom` is accepted for compatibility; dynamic traces live on
+  per-session `SlotChannel`s).
+- **Operators & combinators**: `__getitem__`, `__setitem__`,
+  arithmetic/bitwise/comparison/unary dunders, `max(stream, *rest)`,
+  `min(stream, *rest)`, `sum(*rest)`, `__array_ufunc__`, `__array_function__`.
+
+### `SlotChannel`
+
+```python
+class SlotChannel:
+    stream: Stream
+
+    def __init__(
+        self,
+        stream: Stream,
+        *,
+        sparse: bool = False,
+        on_fill: Callable[[Stream, int, Any], None] | None = None,
+    ) -> None
+```
+
+Per-session Stage-2 slot buffer owned by `RuntimeEngine` (rejects static
+streams with `RuntimeError`):
+
+- **Properties**: `slots -> dict[int, Any]`, `pushed_count -> int`,
+  `filled_prefix -> int`, `buffered_len -> int`.
+- **Methods**:
+  - `push(value: Any, index: int) -> None`
+  - `trace(horizon: int, *, pad_bottom: bool = False, elide_trailing: bool = False) -> list[Any]`
+  - `configure_eviction(readers: list[Any]) -> None`.
 
 ### `StreamPort`
 
@@ -193,16 +214,26 @@ class Stream:
 class StreamPort:
     stream: Stream
     index: int
+
+    def __init__(
+        self,
+        stream: Stream,
+        channel: SlotChannel | None = None,
+        index: int = 0,
+    ) -> None
 ```
 
-Lightweight slotted (`__slots__ = ('stream', 'index')`) Stage-2 per-port
-read/write cursor:
+Unified slotted (`__slots__ = ('stream', '_channel', 'index')`) Stage-2
+per-port read/write cursor shared across both `Domain.KAHN` and `Domain.SCOTT`
+(dynamic streams require a non-`None` `SlotChannel`):
 
-- `try_pull_ready() -> Any`: Synchronous non-blocking fast path returning the
-  value at `index` (evicting immediately on single-reader streams) or `UNREADY`.
-- `async def pull() -> Any`: Asynchronous pull advancing `index`.
-- `push(value: Any) -> None`: Pushes `value` at `index` and advances `index`.
-- `skip() -> None`: Advances `index` unconditionally (discarded active tick).
+- `try_pull_ready() -> Any`: Synchronous non-blocking fast path reading from
+  static sequence or `SlotChannel` (evicting inline on single-reader dense
+  channels), returning `UNREADY` when unfilled.
+- `push(value: Any) -> None`: Pushes `value` into `_channel` at `index` and
+  advances `index`.
+- `skip() -> None`: Advances `index` unconditionally after validating a
+  non-negative index (discarded active tick).
 - `skip_absent() -> None`: Advances `index` only for dynamic streams.
 
 ### Functions
@@ -218,6 +249,6 @@ read/write cursor:
 ## See Also
 
 - [`psyre.static_stream`](static_stream.md) — `StaticWord`, `StaticSequence`, and `static_stream`
-- [`psyre.scheduler`](scheduler.md) — Stage-2 execution and eviction wiring
-- [`psyre.scott`](scott.md#scottport-vs-streamport) — `ScottPort`, the `StreamPort` interface on the slots of a `Domain.SCOTT` run
+- [`psyre.scheduler`](scheduler.md) — Resumable Stage-2 scheduling and eviction wiring
+- [`psyre.scott`](scott.md#runtimeengine) — Unified `RuntimeEngine` owning per-session `SlotChannel`s
 - [`psyre.trace`](trace.md) — Post-run trace inspection predicates
