@@ -61,6 +61,7 @@ from psyre.common import (
     psyre_sequ,
     reset,
     scan,
+    shift_reg,
     switch,
     to_bool,
     when,
@@ -2887,6 +2888,14 @@ class ClockTest(absltest.TestCase):
           ),
           [False],
       )
+      rot_alt = Stream.periodic([False], [True, False])
+      dup_alt = Stream.periodic([], [True, False, True, False])
+      per_rep = Stream.periodic(
+          [False],
+          word_concat(repeat(word_concat([True], [False]), 2), [True]),
+      )
+      sr_x = shift_reg(x, stages=1)
+      sr_alt = shift_reg(alt, stages=1)
       return {
           'base': x,
           'pos': when(c1, x),
@@ -2901,6 +2910,12 @@ class ClockTest(absltest.TestCase):
           'once4': when(once4, x),
           'huge': when(huge, x),
           'emit': when(emit, x),
+          'rot_alt': when(rot_alt, x),
+          'rot_alt_neg': whennot(rot_alt, x),
+          'dup_alt': when(dup_alt, x),
+          'per_rep': when(per_rep, x),
+          'sr_anon': when(sr_alt, sr_x),
+          'sr_anon_neg': whennot(sr_alt, sr_x),
       }
 
     g = build_graph(clock_cases_prog, optimize=False)
@@ -2955,9 +2970,107 @@ class ClockTest(absltest.TestCase):
     self.assertEqual(
         clks.format_clock(clks.stream_clock(out['emit'])), 'f5(f4t)3(f)*'
     )
-    # Single-step formatting matches directly.
+    self.assertEqual(
+        clks.format_clock(clks.stream_clock(out['rot_alt'])), '(ft)*'
+    )
+    self.assertEqual(
+        clks.format_clock(clks.stream_clock(out['rot_alt_neg'])), '(tf)*'
+    )
+    self.assertEqual(
+        clks.format_clock(clks.stream_clock(out['dup_alt'])), '(tf)*'
+    )
+    self.assertEqual(
+        clks.format_clock(clks.stream_clock(out['per_rep'])), 'f((tf)2t)*'
+    )
+    # Single-step formatting matches directly, including shift_reg offsets.
     step = clks.stream_clock(out['pos']).steps[0]
     self.assertEqual(format_clock_step_expr(step, graph=g), 'clock(c1)')
+    shifted_step = ClockStep(
+        step.selector,
+        step.values,
+        negated=step.negated,
+        is_boolean=step.is_boolean,
+        selector_label=step.selector_label,
+        delay_offset=2,
+    )
+    self.assertEqual(
+        format_clock_step_expr(shifted_step, graph=g),
+        'clock(shift_reg(c1, 2))',
+    )
+    self.assertEqual(
+        format_clock_step_expr(shifted_step, graph=g, enclosing_shift=1),
+        'clock(shift_reg(c1, 2))',
+    )
+    self.assertEqual(
+        format_clock_step_expr(shifted_step, graph=g, enclosing_shift=2),
+        'clock(c1)',
+    )
+    unshifted_clk = Clock(steps=(shifted_step,))
+    self.assertEqual(
+        format_clock_expr(unshifted_clk, graph=g), str(unshifted_clk)
+    )
+    self.assertEqual(
+        format_clock_expr(unshifted_clk, graph=g), 'clock(shift_reg(c1, 2))'
+    )
+    partial_clk = Clock(steps=(shifted_step,), left_shift=1)
+    self.assertEqual(format_clock_expr(partial_clk, graph=g), str(partial_clk))
+    self.assertEqual(
+        format_clock_expr(partial_clk, graph=g),
+        'f(t)* >> clock(shift_reg(c1, 2))',
+    )
+    aligned_clk = Clock(steps=(shifted_step,), left_shift=2)
+    self.assertEqual(format_clock_expr(aligned_clk, graph=g), str(aligned_clk))
+    self.assertEqual(
+        format_clock_expr(aligned_clk, graph=g), 'f2(t)* >> clock(c1)'
+    )
+    # Shifted anonymous boolean static selectors render as periodic words only
+    # when the enclosing shift matches `delay_offset`, and preserve `shift_reg`
+    # on mismatched/direct calls.
+    sr_anon_clk = clks.stream_clock(out['sr_anon'])
+    self.assertEqual(sr_anon_clk.left_shift, 1)
+    sr_anon_step = sr_anon_clk.steps[0]
+    self.assertIsInstance(sr_anon_step, ClockStep)
+    self.assertEqual(sr_anon_step.delay_offset, 1)
+    self.assertEqual(clks.format_clock(sr_anon_clk), 'f(t)* >> (tf)*')
+    self.assertEqual(
+        format_clock_step_expr(sr_anon_step, graph=g, enclosing_shift=1),
+        '(tf)*',
+    )
+    self.assertEqual(
+        format_clock_step_expr(sr_anon_step, graph=g), str(sr_anon_step)
+    )
+    self.assertRegex(
+        format_clock_step_expr(sr_anon_step, graph=g),
+        r'^clock\(shift_reg\(S_\d+, 1\)\)$',
+    )
+    sr_anon_unshifted = Clock(steps=(sr_anon_step,))
+    self.assertEqual(
+        format_clock_expr(sr_anon_unshifted, graph=g), str(sr_anon_unshifted)
+    )
+    sr_anon_mismatched = Clock(steps=(sr_anon_step,), left_shift=2)
+    self.assertEqual(
+        format_clock_expr(sr_anon_mismatched, graph=g), str(sr_anon_mismatched)
+    )
+    sr_anon_neg_clk = clks.stream_clock(out['sr_anon_neg'])
+    sr_anon_neg_step = sr_anon_neg_clk.steps[0]
+    self.assertEqual(clks.format_clock(sr_anon_neg_clk), 'f(t)* >> (ft)*')
+    self.assertEqual(
+        format_clock_step_expr(sr_anon_neg_step, graph=g),
+        str(sr_anon_neg_step),
+    )
+    self.assertRegex(
+        format_clock_step_expr(sr_anon_neg_step, graph=g),
+        r'^clock\(~shift_reg\(S_\d+, 1\)\)$',
+    )
+    # Sequences exceeding `MAX_PERIODIC_RUNS` fall back cleanly to token form.
+    over_budget = Stream.periodic([], [True, False] * 32769)
+    over_step = ClockStep(
+        over_budget, frozenset({(True, True)}), is_boolean=True
+    )
+    self.assertEqual(
+        format_clock_step_expr(over_step, graph=g),
+        f'({"tf" * 32769})*',
+    )
 
   def test_node_signature_and_subgraph_dumps(self):
     def sig_prog():

@@ -271,9 +271,10 @@ Immutable query table returned by `check_clocks(graph)`:
 
 ### Signature & Subgraph Formatting Helpers & Dataclasses
 
-- `format_clock_step_expr(step, *, graph=None) -> str`: Formats one `ClockStep`
-  in unified syntax (`clock(c)`, `clock(~c)`, `clock(s == C)`, or a symbolic
-  periodic boolean word `u(v)*`).
+- `format_clock_step_expr(step, *, graph=None, enclosing_shift=0) -> str`:
+  Formats one `ClockStep` in unified syntax (`clock(c)`, `clock(~c)`,
+  `clock(shift_reg(c, k))`, `clock(s == C)`, or a symbolic periodic boolean
+  word `u(v)*`).
 - `format_clock_expr(clk, *, graph=None, var_map=None) -> str`: Formats a full
   `Clock` in unified syntax (`base`, `(f)*`, `?a`, or `>>`-chained steps).
 - `PortClock`: Frozen dataclass describing one port on a `@psyre_node` boundary

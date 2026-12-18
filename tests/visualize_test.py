@@ -3115,7 +3115,83 @@ class VisualizeTest(absltest.TestCase):
 
     wire_el = g_by_id[f"psyre_n_{by_name['wire_buf'].id}"]
     self.assertIn('plan=wire', wire_el.get('data-psyre-info', ''))
+    self.assertIn('clock=f(t)* >> clock(c)', wire_el.get('data-psyre-info', ''))
     self.assertIn('wire_buf (wire)', ''.join(wire_el.itertext()))
+    # Activity cluster label must match node clock without double-printing it.
+    self.assertIn('clock: f(t)* &gt;&gt; clock(c)', svg)
+    self.assertNotIn('shift_reg(c, 1)', svg)
+
+    # Scoped @psyre_node on a left-shifted dependent clock keeps cluster labels,
+    # expanded scope tooltips, and collapsed box tooltips consistent.
+    @psyre_node('shifted_scope')
+    def shifted_scope(inp):
+      return inp + 1
+
+    def scoped_shifted_prog():
+      data = Stream([1, 2, 3, 4], period=[5], name='data')
+      c = Stream([True, False, True, True], name='c')
+      shifted = shift_reg(when(c, data), stages=1, name='sr_c')
+      return shifted_scope(shifted)
+
+    g_scoped = build_graph(scoped_shifted_prog, timing=Timing.SYNC)
+    svg_expanded = visualize.render_svg(
+        g_scoped, rankdir='LR', collapse_automata=False
+    )
+    self.assertIn('clock: f(t)* &gt;&gt; clock(c)', svg_expanded)
+    self.assertNotIn('shift_reg(c, 1)', svg_expanded)
+    root_exp = ET.fromstring(svg_expanded)
+    scope_cluster = next(
+        el
+        for el in root_exp.iter(f'{_SVG_NS}g')
+        if el.get('id', '').startswith('psyre_fsm_cluster_')
+    )
+    self.assertIn(
+        'clock=f(t)* >> clock(c)', scope_cluster.get('data-psyre-info', '')
+    )
+
+    svg_collapsed = visualize.render_svg(
+        g_scoped, rankdir='LR', collapse_automata=True
+    )
+    self.assertNotIn('shift_reg(c, 1)', svg_collapsed)
+    root_col = ET.fromstring(svg_collapsed)
+    scope_box = next(
+        el
+        for el in root_col.iter(f'{_SVG_NS}g')
+        if el.get('id', '').startswith('psyre_fsm_box_')
+    )
+    self.assertIn(
+        'clock=f(t)* >> clock(c)', scope_box.get('data-psyre-info', '')
+    )
+
+    # Polymorphic left-shifted dependent clock suppresses matching shift, while
+    # reset-scoped leading delay preserves `shift_reg` to match node tooltips.
+    def poly_and_reset_shifted_prog():
+      a = ClockVar('a')
+      c = Stream([True, False, True, True], name='c')
+      s = Stream([1, 2, 3], period=[4], name='s', clock=a)
+      poly_shifted = shift_reg(when(c, s), stages=1, name='poly_sr') + 1
+      r = Stream.on_base([False, False, True, False], name='r')
+      c_base = Stream.on_base([True, False, True, True], name='c_base')
+      x_base = Stream.on_base([1, 2, 3, 4], name='x_base')
+      with reset(r):
+        rst_shifted = (
+            when(
+                shift_reg(c_base, stages=1),
+                shift_reg(x_base, stages=1),
+            )
+            + 1
+        )
+      return (poly_shifted, rst_shifted)
+
+    g_pr = build_graph(
+        poly_and_reset_shifted_prog, timing=Timing.SYNC, optimize=False
+    )
+    svg_pr = visualize.render_svg(g_pr, rankdir='LR')
+    self.assertIn('clock: f(t)* &gt;&gt; ?a &gt;&gt; clock(c)', svg_pr)
+    self.assertNotIn('shift_reg(c, 1)', svg_pr)
+    self.assertIn(
+        'clock: f(t)* &gt;&gt; clock(shift_reg(c_base, 1))', svg_pr
+    )
 
     # Cyclic Moore buffers break causality cycles cleanly (no CAUSALITY_CYCLE).
     for nm in ('moore_b1', 'moore_b2'):

@@ -717,12 +717,39 @@ def _collect_bool_word_tokens(
       _collect_bool_word_tokens(part, negated=negated, out=out)
 
 
+def _has_multi_atom_repeat(word: StaticWord) -> bool:
+  """Returns True iff `word` contains a non-uniform `RepeatWord` subtree."""
+  stack: list[StaticWord] = [word]
+  seen: set[int] = set()
+  while stack:
+    node = stack.pop()
+    nid = id(node)
+    if nid in seen:
+      continue
+    seen.add(nid)
+    if isinstance(node, RepeatWord):
+      if not node.inner.uniform_value()[0]:
+        return True
+    elif isinstance(node, ConcatWord):
+      stack.extend(node.parts)
+  return False
+
+
 def _format_bool_static_sequence(
     seq: StaticSequence, *, negated: bool = False
 ) -> str:
   """Formats a boolean `StaticSequence` as `base`, `(f)*`, or `u(v)*`."""
   if seq.is_one_periodic:
     return 'base' if (bool(seq.const_value) != negated) else '(f)*'
+  if not _has_multi_atom_repeat(seq.prefix) and not _has_multi_atom_repeat(
+      seq.period
+  ):
+    try:
+      word = PeriodicWord.from_static_sequence(seq)
+    except ValueError:
+      pass
+    else:
+      return (~word if negated else word).format_expr()
   u_ok, u_val = seq.period.uniform_value()
   if u_ok:
     per_str = 't' if (bool(u_val) != negated) else 'f'
@@ -757,7 +784,10 @@ def _selector_expr_label(
 
 
 def format_clock_step_expr(
-    step: ClockStepLike, *, graph: Graph | None = None
+    step: ClockStepLike,
+    *,
+    graph: Graph | None = None,
+    enclosing_shift: int = 0,
 ) -> str:
   """Formats a clock refinement step in dependent/n-synchronous clock syntax.
 
@@ -773,6 +803,9 @@ def format_clock_step_expr(
     graph: Optional finalized `Graph` used to recognize anonymous boolean
       `StaticSequence` selectors as periodic words and to resolve deterministic
       producer labels.
+    enclosing_shift: Leading pure left-shift (`k` in `fk(t)* >> ...`) already
+      printed on the enclosing `Clock`, suppressed when it matches
+      `step.delay_offset`.
 
   Returns:
     Formatted clock step string.
@@ -799,7 +832,9 @@ def format_clock_step_expr(
     raw_lbl = step.selector_label
     if raw_lbl.startswith(('False (S_', 'True (S_')):
       return '(f)*'
-    if graph is not None:
+    if graph is not None and (
+        step.delay_offset == 0 or step.delay_offset == enclosing_shift
+    ):
       resolved = graph.resolve_stream(step.selector)
       static_src = graph.static_source(resolved)
       if (
@@ -811,8 +846,11 @@ def format_clock_step_expr(
         return _format_bool_static_sequence(
             static_src.static_sequence, negated=not truth
         )
+  sel = _selector_expr_label(step, graph=graph)
+  if step.delay_offset > 0 and step.delay_offset != enclosing_shift:
+    sel = f'shift_reg({sel}, {step.delay_offset})'
   return format_stream_step(
-      _selector_expr_label(step, graph=graph),
+      sel,
       step.values,
       is_boolean=step.is_boolean,
       negated=step.negated,
@@ -891,7 +929,9 @@ def format_clock_expr(
   """
   return _format_clock_spine(
       clk,
-      lambda step: format_clock_step_expr(step, graph=graph),
+      lambda step: format_clock_step_expr(
+          step, graph=graph, enclosing_shift=clk.left_shift
+      ),
       var_map=var_map,
   )
 

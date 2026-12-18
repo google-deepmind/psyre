@@ -434,12 +434,15 @@ def _format_act_clock(
   """Formats an activity-cluster `_ActKey` in unified Psyre clock syntax."""
   if not act_key:
     return 'base'
+  enclosing_shift = clock.leading_pure_shift(act_key)
   parts: list[str] = []
   for tok in act_key:
     if isinstance(tok, str):
       parts.append(tok)
     else:
-      step_str = clock.format_clock_step_expr(tok, graph=graph)
+      step_str = clock.format_clock_step_expr(
+          tok, graph=graph, enclosing_shift=enclosing_shift
+      )
       if step_str == '(f)*':
         return '(f)*'
       if step_str != 'base':
