@@ -56,6 +56,7 @@ NodeKind = Literal[
     'current',
     'fby',
     'post',
+    'shift_reg',
     'ifthenelse',
     'sigma',
     'fifo',
@@ -133,6 +134,13 @@ _LEGEND_ITEMS: tuple[tuple[str, str], ...] = (
     (f'background:{STYLE_MUX[0]};border:3px double {STYLE_MUX[1]}', 'current'),
     (f'background:{STYLE_FBY[0]};border:1px solid {STYLE_FBY[1]}',
      'fby/pre (∨)'),
+    (
+        (
+            f'background:linear-gradient(90deg,{STYLE_FBY[0]} 60%,'
+            f'{STYLE_SELECTOR[0]} 60%);border:1px solid {STYLE_FBY[1]}'
+        ),
+        'shift_reg (∨»)',
+    ),
     (f'background:{STYLE_POST[0]};border:1px solid {STYLE_POST[1]}',
      'post (∧)'),
     (f'background:{STYLE_STATEFUL[0]};border:1px solid {STYLE_STATEFUL[1]}',
@@ -1268,25 +1276,105 @@ def _apply_custom_glyph(
     )
     sup.text = '*'
     elems = [badge, *pin_elems]
-  elif spec.kind in ('fby', 'post'):
+  elif spec.kind in ('fby', 'post', 'shift_reg'):
     side = max(width, height)
     sx0, sx1 = cx - 0.5 * side, cx + 0.5 * side
     sy0, sy1 = cy - 0.5 * side, cy + 0.5 * side
-    poly.set('points', _rect_pts(sx0, sy0, sx1, sy1))
     is_post = spec.kind == 'post'
-    poly.set('data-psyre-shape', 'post-square' if is_post else 'fby-square')
+    is_sr = spec.kind == 'shift_reg'
     hat_size = min(9.0, 0.21 * side)
+    hat_cx = cx
+    if is_sr:
+      wing = 0.20 * side
+      taper = 0.16 * side
+      in_cycle = existing_fill == STYLE_CYCLE[0]
+      wing_fill = STYLE_CYCLE[0] if in_cycle else STYLE_SELECTOR[0]
+      div_stroke = STYLE_CYCLE[1] if in_cycle else STYLE_SELECTOR[1]
+      if rankdir == 'LR':
+        xm = sx1 - wing
+        poly.set(
+            'points',
+            _format_pts((
+                (sx0, sy0),
+                (xm, sy0),
+                (sx1, sy0 + taper),
+                (sx1, sy1 - taper),
+                (xm, sy1),
+                (sx0, sy1),
+            )),
+        )
+        wing_pts = (
+            (xm, sy0 + 0.8),
+            (sx1 - 0.8, sy0 + taper + 0.5),
+            (sx1 - 0.8, sy1 - taper - 0.5),
+            (xm, sy1 - 0.8),
+        )
+        div_coords = (xm, sy0 + 0.8, xm, sy1 - 0.8)
+        hat_cx = 0.5 * (sx0 + xm)
+      else:
+        ym = sy1 - wing
+        poly.set(
+            'points',
+            _format_pts((
+                (sx0, sy0),
+                (sx1, sy0),
+                (sx1, ym),
+                (sx1 - taper, sy1),
+                (sx0 + taper, sy1),
+                (sx0, ym),
+            )),
+        )
+        wing_pts = (
+            (sx0 + 0.8, ym),
+            (sx1 - 0.8, ym),
+            (sx1 - taper - 0.5, sy1 - 0.8),
+            (sx0 + taper + 0.5, sy1 - 0.8),
+        )
+        div_coords = (sx0 + 0.8, ym, sx1 - 0.8, ym)
+      poly.set('data-psyre-shape', 'shift-reg-trapezoid')
+      wing_el = _svg_el(
+          'polygon',
+          {
+              'class': 'psyre-shift-reg-wing',
+              'points': _format_pts(wing_pts),
+              'fill': wing_fill,
+              'stroke': 'none',
+          },
+      )
+      div_el = _svg_el(
+          'line',
+          {
+              'class': 'psyre-shift-reg-divider',
+              'x1': f'{div_coords[0]:.2f}',
+              'y1': f'{div_coords[1]:.2f}',
+              'x2': f'{div_coords[2]:.2f}',
+              'y2': f'{div_coords[3]:.2f}',
+              'stroke': div_stroke,
+              'stroke-width': '1.3',
+              'stroke-dasharray': '2.5,2',
+          },
+      )
+      elems.extend((wing_el, div_el))
+    else:
+      poly.set('points', _rect_pts(sx0, sy0, sx1, sy1))
+      poly.set('data-psyre-shape', 'post-square' if is_post else 'fby-square')
     hat_y, tip_y, text_dy = (
         (sy1, sy1 - hat_size, -0.35 * hat_size)
         if is_post
         else (sy0, sy0 + hat_size, 0.35 * hat_size)
     )
+    if is_sr and rankdir == 'TB':
+      text_dy = 0.25 * hat_size - 0.35 * wing
     hat_stroke = (
         STYLE_POST[2]
         if is_post and existing_fill == STYLE_POST[0]
         else spec.border_color
     )
-    hat_pts = ((cx - hat_size, hat_y), (cx, tip_y), (cx + hat_size, hat_y))
+    hat_pts = (
+        (hat_cx - hat_size, hat_y),
+        (hat_cx, tip_y),
+        (hat_cx + hat_size, hat_y),
+    )
     hat_el = _svg_el(
         'polyline',
         {
@@ -1303,8 +1391,15 @@ def _apply_custom_glyph(
     pin_elems, left_col_w = make_pins(sx0)
     for text_el in text_els:
       text_el.set('y', f'{float(text_el.get("y", f"{cy:.2f}")) + text_dy:.2f}')
-    _shift_texts_right(text_els, sx0, sx1, left_col_w)
-    elems = [hat_el, *pin_elems]
+    body_x1 = (sx1 - 0.20 * side) if (is_sr and rankdir == 'LR') else sx1
+    if is_sr and rankdir == 'LR':
+      text_cx = 0.5 * (sx0 + left_col_w + body_x1)
+      for text_el in text_els:
+        text_el.set('text-anchor', 'middle')
+        text_el.set('x', f'{text_cx:.2f}')
+    else:
+      _shift_texts_right(text_els, sx0, sx1, left_col_w)
+    elems.extend((hat_el, *pin_elems))
   elif spec.kind in _TRAP_SHAPES:
     is_mux = spec.kind in ('merge', 'current')
     inner_inset = 0.0
@@ -1485,6 +1580,10 @@ def _apply_custom_glyph(
     return (x1, cy, cy) if rankdir == 'LR' else (cx, y1, y1)
   if rankdir == 'LR' and spec.kind in ('merge', 'current'):
     return (x1, y0 + 0.18 * height, y1 - 0.18 * height)
+  if rankdir == 'LR' and spec.kind == 'shift_reg':
+    side = max(width, height)
+    taper = 0.16 * side
+    return (cx + 0.5 * side, cy - 0.5 * side + taper, cy + 0.5 * side - taper)
   return None
 
 

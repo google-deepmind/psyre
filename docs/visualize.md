@@ -176,11 +176,19 @@ without a live Python kernel:
   `<stem>_<row>_<col>` across ≥ 2 distinct rows and ≥ 2 distinct columns (with
   unique `(row, col)` coordinates, e.g., `pe_0_0 .. pe_3_3`) are locked onto a
   rectangular grid using `rank=same` subgraphs per column (`LR`) or row (`TB`),
-  invisible HTML `<TABLE>` head/tail port anchors with strictly monotonic ports
-  and tapering parallel `weight=50` invisible lane chains along the orthogonal
-  axis (so single-rank `mincross` sweeps unwind arbitrary external fan-in and
+  two-tier invisible HTML `<TABLE>` + per-lane point-proxy head/tail anchors
+  (so `mincross`'s median pass sees distinct strictly monotonic neighbor indices
+  per lane even when glue nodes interleave between rows/columns), and tapering
+  parallel `weight=50` invisible lane chains along the orthogonal axis (so
+  single-rank `mincross` sweeps unwind arbitrary external fan-in and
   interior-column ties without triggering `dot`'s `CL_CROSS` `group` local
-  minimum). Same-rank grid edges route vertically via `:s -> :n` (or `:n -> :s`) in
+  minimum). Child scopes forming a 2D scope grid under the same parent are
+  placed at the longest common activity clock prefix across all grid cells
+  (preserving each cell's exact clock in its hover tooltip and inner subclock
+  clusters when expanded), and direct sibling nodes in that grid container stay
+  inside the container rather than being split into diagonal `clock:`
+  sub-clusters that would shear the grid. Same-rank grid edges route vertically
+  via `:s -> :n` (or `:n -> :s`) in
   `LR` and horizontally via `:e -> :w` (or `:w -> :e`) in `TB` with
   `constraint="false"`. Inline static sources and net-reference stubs targeting
   2D-grid cells omit their DOT node and emit a `constraint="false"` self-loop on
@@ -209,9 +217,9 @@ chord-aligned routing and tracks a constrained-edge DAG during emission:
   along the chord direction while keeping left-side input ports
   (`:w` / `:in{idx}:w`) and top selector ports (`:n` in LR, `:w` in TB) on
   forward consumers. IEEE logic gates (`and_gate`, `or_gate`, `not_gate`), `LR`
-  `merge`/`current` mux trapezoids, and dashed feedback back-edges pin outgoing
-  tails to `:e` (`LR`) or `:s` (`TB`) so they exit from the output side of
-  nodes, glyphs, and collapsed boxes.
+  `merge`/`current` mux trapezoids, `LR` `shift_reg` tapered registers, and
+  dashed feedback back-edges pin outgoing tails to `:e` (`LR`) or `:s` (`TB`)
+  so they exit from the output side of nodes, glyphs, and collapsed boxes.
 - Each visible `fby`/`pre` node designates its lowest-ID forward same-cluster
   consumer as its primary immediate successor (`weight=10`, always kept direct).
 - Direct delayed feedback edges (`fby` port `>= 1` and `pre`, excluding
@@ -251,19 +259,22 @@ chord-aligned routing and tracks a constrained-edge DAG during emission:
 
 ### Large-Graph & Broadcast Net-Reference Stubs
 
-Collapsed-box broadcast streams fanning out to more than 8 collapsed boxes
-(such as control/reset pins driving all 16 cells of a 4×4 systolic array) are
-always converted to compact `↪` net-reference stubs so high-fanout control
-bundles do not distort adjacent sibling blocks vertically. In addition, when a
-view has more than 80 visible elements (`visible_nodes + collapsed_boxes > 80`),
-long, cross-cluster (including cross-cluster collapsed-box inputs),
-high-fanout, backward, or non-inline reset wires are replaced by compact local
-`↪` net-reference stubs (while keeping causality-cycle edges, inline static
-sources, and primary `fby` edges direct). Producers whose outgoing wires are
-all replaced receive a `↪ <name> (×N)` fanout badge sharing the same
-`net_by_dom_id` identifier, so clicking any stub or regular producer highlights
-the full logical net in the viewer (clicking a collapsed hierarchy box itself
-expands that box first, per
+High-fanout broadcast streams are always converted to compact `↪`
+net-reference stubs so wide fanouts do not distort sibling blocks or stall
+Graphviz spline routing: collapsed-box broadcasts fanning out to more than 8
+collapsed boxes (`_BROADCAST_FANOUT_THRESHOLD = 8`, such as control/reset pins
+driving all 16 cells of a 4×4 systolic array) and visible-node data or reset
+broadcasts fanning out to more than 16 visible nodes in the current view
+(`_NODE_BROADCAST_FANOUT_THRESHOLD = 16`). In addition, when a view has more
+than 600 visible elements (`visible_nodes + collapsed_boxes > 600`,
+`_NET_REF_THRESHOLD`), long, cross-cluster (including cross-cluster
+collapsed-box inputs), high-fanout, backward, or non-inline reset wires are
+replaced by compact local `↪` net-reference stubs (while keeping causality-cycle
+edges, inline static sources, and primary `fby` edges direct). Producers whose
+outgoing wires are all replaced receive a `↪ <name> (×N)` fanout badge sharing
+the same `net_by_dom_id` identifier, so clicking any stub or regular producer
+highlights the full logical net in the viewer (clicking a collapsed hierarchy
+box itself expands that box first, per
 [`gui.py` click precedence](gui.md#interactive-html-viewer-architecture)).
 
 ### Graphviz Subprocess & Parallel Rendering

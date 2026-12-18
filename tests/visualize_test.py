@@ -64,7 +64,7 @@ from psyre.match import (
     default,
     match,
 )
-from psyre.periodic_clock import P
+from psyre.periodic_clock import P, delay
 from psyre.stream import Stream
 
 # pylint: enable=g-importing-member,g-multiple-import
@@ -210,7 +210,7 @@ class VisualizeTest(absltest.TestCase):
     self.assertIn("match=='A'", svg)
 
   def test_large_graph_uses_net_ref_badges_and_renders_svg(self):
-    def prog():
+    def broadcast_prog():
       x = Stream([1, 2, 3], name='x')
       acc = fby(0, lambda: cur, name='acc')
       cur = acc + x
@@ -218,13 +218,37 @@ class VisualizeTest(absltest.TestCase):
         cur = (cur + x) + acc
       return {'out': cur}
 
-    g = build_graph(prog)
+    g = build_graph(broadcast_prog)
     self.assertGreater(len(g.nodes), 80)
+    # High-fanout visible broadcasts (>16) convert to compact stubs even below
+    # `_NET_REF_THRESHOLD` so dense fanouts do not stall Graphviz.
     dot_src = visualize.build_pydot(g).to_string()
     self.assertIn('ref_', dot_src)
     self.assertIn('↪ ', dot_src)
     svg = visualize.render_svg(g)
     self.assertIn('<svg', svg)
+
+    # Low-fanout medium-sized graphs (e.g. 90-550 nodes) stay direct without
+    # dangling stubs, while exceeding `_NET_REF_THRESHOLD` activates net-refs
+    # on long-span edges.
+    def chain_prog():
+      x = Stream([1, 2, 3], name='x')
+      head = x + 1
+      cur = head
+      for i in range(90):
+        cur = cur + (i % 3)
+      return {'out': cur + head}
+
+    g_chain = build_graph(chain_prog, optimize=False)
+    self.assertGreater(len(g_chain.nodes), 80)
+    self.assertLessEqual(len(g_chain.nodes), visualize._NET_REF_THRESHOLD)  # pylint: disable=protected-access
+    dot_direct = visualize.build_pydot(g_chain).to_string()
+    self.assertNotIn('ref_', dot_direct)
+    self.assertNotIn('↪ ', dot_direct)
+    with mock.patch.object(visualize, '_NET_REF_THRESHOLD', 80):
+      dot_large = visualize.build_pydot(g_chain).to_string()
+    self.assertIn('ref_', dot_large)
+    self.assertIn('↪ ', dot_large)
 
   def test_inline_static_stream_nodes_render_without_background_boxes(
       self,
@@ -1324,8 +1348,8 @@ class VisualizeTest(absltest.TestCase):
     self.assertIn('psyre_out_0', svg)
     self.assertIn('psyre_out_1', svg)
 
-    # Causality cycle through a reset edge on a large graph (>80 nodes) must
-    # stay direct (not routed via net-ref) and styled red with penwidth=2.0.
+    # Causality cycle through a reset edge on a large graph must stay direct
+    # (not routed via net-ref) and styled red with penwidth=2.0.
     def large_cycle_reset_prog():
       x = Stream([1, 2], name='x')
       cur = x
@@ -1336,7 +1360,8 @@ class VisualizeTest(absltest.TestCase):
       return cur, cyc
 
     g_cyc = build_graph(large_cycle_reset_prog, optimize=False)
-    dot_cyc = visualize.build_pydot(g_cyc).to_string()
+    with mock.patch.object(visualize, '_NET_REF_THRESHOLD', 80):
+      dot_cyc = visualize.build_pydot(g_cyc).to_string()
     self.assertRegex(
         dot_cyc,
         r'xlabel="rst".*color="#DC2626"|color="#DC2626".*xlabel="rst"',
@@ -2151,14 +2176,15 @@ class VisualizeTest(absltest.TestCase):
       return {'out': cur}
 
     g_large = build_graph(large_prog)
-    dot_large = visualize.build_pydot(
-        g_large, collapse_automata=False
-    ).to_string()
+    with mock.patch.object(visualize, '_NET_REF_THRESHOLD', 80):
+      dot_large = visualize.build_pydot(
+          g_large, collapse_automata=False
+      ).to_string()
+      svg_large = visualize.render_svg(g_large, collapse_automata=False)
     self.assertNotIn('__getitem__', dot_large)
     self.assertIn('↪ split2[0]#', dot_large)
     self.assertIn('↪ split2[1]#', dot_large)
     self.assertIn('(2 outs, ×', dot_large)
-    svg_large = visualize.render_svg(g_large, collapse_automata=False)
     self.assertIn('<svg', svg_large)
     self.assertNotIn('__getitem__', svg_large)
 
@@ -2372,7 +2398,8 @@ class VisualizeTest(absltest.TestCase):
       return outs
 
     g_lg = build_graph(large_write, optimize=False)
-    lg_dot = visualize.build_pydot(g_lg).to_string()
+    with mock.patch.object(visualize, '_NET_REF_THRESHOLD', 80):
+      lg_dot = visualize.build_pydot(g_lg).to_string()
     self.assertIn('ref_sw_', lg_dot)
     self.assertIn('↪ [0, 0]', lg_dot)
 
@@ -3098,8 +3125,21 @@ class VisualizeTest(absltest.TestCase):
 
     sr_el = g_by_id[f"psyre_n_{by_name['pipe_sr'].id}"]
     self.assertIn('stages=2', sr_el.get('data-psyre-info', ''))
+    self.assertEqual(sr_el.get('data-psyre-kind'), 'shift_reg')
     sr_text = ''.join(sr_el.itertext())
     self.assertIn('pipe_sr (2)', sr_text)
+    sr_poly = sr_el.find(f'{_SVG_NS}polygon')
+    self.assertIsNotNone(sr_poly)
+    self.assertEqual(sr_poly.get('data-psyre-shape'), 'shift-reg-trapezoid')
+    sr_xml = ET.tostring(sr_el, encoding='unicode')
+    self.assertIn('psyre-shift-reg-wing', sr_xml)
+    self.assertIn('psyre-shift-reg-divider', sr_xml)
+    self.assertIn('psyre-fby-hat', sr_xml)
+    svg_tb = visualize.render_svg(g, rankdir='TB')
+    self.assertIn('data-psyre-shape="shift-reg-trapezoid"', svg_tb)
+    self.assertIn('psyre-shift-reg-wing', svg_tb)
+    html_out = visualize.render_html(g, collapse_automata=False)
+    self.assertIn('shift_reg (∨»)', html_out)
 
     fifo_el = g_by_id[f"psyre_n_{by_name['adapt_fifo'].id}"]
     self.assertIn(
@@ -3286,6 +3326,131 @@ class VisualizeTest(absltest.TestCase):
         any('-> stage' in e.get('info', '') for e in col_edges),
         msg=f'Expected collapsed stage box target in {col_edges}',
     )
+
+  def test_wavefront_2d_grid_keeps_heterogeneous_cells_aligned_without_refs(
+      self,
+  ):
+    step1 = delay(1)
+
+    @psyre_node('mesh')
+    def wavefront_mesh():
+      row_in = [
+          Stream([1, 2], name=f'r{i}')
+          if i == 0
+          else shift_reg(Stream([1, 2], name=f'r{i}'), stages=i)
+          for i in range(4)
+      ]
+      col_in = [
+          Stream([3, 4], name=f'c{j}')
+          if j == 0
+          else shift_reg(Stream([3, 4], name=f'c{j}'), stages=j)
+          for j in range(4)
+      ]
+      mode = Stream([True, False], name='mode')
+      mode_row = [mode]
+      for j in range(1, 4):
+        mode_row.append(shift_reg(mode_row[-1], stages=1, name=f'mode_col_{j}'))
+
+      with reset(Stream(False)):
+        grid = []
+        for i in range(4):
+          if i > 0:
+            mode_row = [when(step1, m) for m in mode_row]
+          row_out = []
+          for j in range(4):
+            r_s = row_in[i] if j == 0 else row_out[j - 1][0]
+            c_s = col_in[j] if i == 0 else grid[i - 1][j][1]
+            ps_s = None if i == 0 else when(step1, grid[i - 1][j][2])
+            m_s = mode_row[j]
+
+            @psyre_node(f'pe_{i}_{j}')
+            def pe(a, b, m, ps, *, east=j < 3, south=i < 3):
+              acc = fby(0, lambda: nxt, name='acc')
+              val = ifthenelse(m, a + b, acc)
+              nxt = val if ps is None else val + ps
+              out_r = shift_reg(a, stages=1, name='row_reg') if east else a
+              out_c = shift_reg(b, stages=1, name='col_reg') if south else b
+              return out_r, out_c, nxt
+
+            row_out.append(pe(r_s, c_s, m_s, ps_s))
+          grid.append(row_out)
+      return tuple(cell[2] for cell in grid[-1])
+
+    g = build_graph(wavefront_mesh, timing=Timing.SYNC)
+    # Expanding `mesh` shows all 16 PEs plus >20 `when(delay(1), ...)` glue
+    # nodes; `pe_3_3` has `base_act = f6(t)*` while `pe_0_0..pe_3_2` have
+    # `base` due to their `shift_reg` outputs.
+    svg = visualize.render_svg(
+        g, rankdir='LR', collapse_automata=True, expanded_automata=('mesh',)
+    )
+    self.assertNotIn('↪ ', svg)
+    self.assertNotIn('clock: f6(t)*', svg)
+    self.assertNotIn('clock: f3(t)*', svg)
+
+    root = ET.fromstring(svg)
+    centers: dict[tuple[int, int], tuple[float, float]] = {}
+    pe33_info = ''
+    for el in root.iter(f'{_SVG_NS}g'):
+      box = el.get('data-psyre-fsm-box', '')
+      m = re.fullmatch(r'mesh/pe_(\d+)_(\d+)', box)
+      if not m or not el.get('id', '').startswith('psyre_fsm_box_'):
+        continue
+      if box == 'mesh/pe_3_3':
+        pe33_info = el.get('data-psyre-info', '')
+      path = el.find(f'{_SVG_NS}path')
+      self.assertIsNotNone(path)
+      pts = [
+          (float(mx), float(my))
+          for mx, my in re.findall(
+              r'(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)', path.get('d', '')
+          )
+      ]
+      centers[(int(m.group(1)), int(m.group(2)))] = (
+          0.5 * (min(p[0] for p in pts) + max(p[0] for p in pts)),
+          0.5 * (min(p[1] for p in pts) + max(p[1] for p in pts)),
+      )
+    self.assertLen(centers, 16)
+    self.assertIn('clock=f6(t)*', pe33_info)
+    for i in range(4):
+      row_ys = [centers[(i, j)][1] for j in range(4)]
+      row_xs = [centers[(i, j)][0] for j in range(4)]
+      self.assertAlmostEqual(min(row_ys), max(row_ys), delta=2.0)
+      self.assertEqual(row_xs, sorted(row_xs))
+      self.assertGreater(row_xs[-1], row_xs[0])
+    for j in range(4):
+      col_xs = [centers[(i, j)][0] for i in range(4)]
+      col_ys = [centers[(i, j)][1] for i in range(4)]
+      self.assertAlmostEqual(min(col_xs), max(col_xs), delta=2.0)
+      self.assertEqual(col_ys, sorted(col_ys))
+      self.assertGreater(col_ys[-1], col_ys[0])
+
+    # Expanding one interior PE still shows its own inner `clock: f3(t)*` box.
+    svg_pe12 = visualize.render_svg(
+        g,
+        rankdir='LR',
+        collapse_automata=True,
+        expanded_automata=('mesh', 'mesh/pe_1_2'),
+    )
+    self.assertNotIn('↪ ', svg_pe12)
+    self.assertIn('clock: f3(t)*', svg_pe12)
+
+    # Fully expanding the 4x4 mesh also renders without dangling net-ref stubs.
+    svg_full = visualize.render_svg(g, rankdir='LR', collapse_automata=False)
+    self.assertNotIn('↪ ', svg_full)
+    self.assertIn('clock: f5(t)*', svg_full)
+    self.assertIn('clock=f6(t)*', svg_full)
+
+    # Collapsed `mesh` deduplicates repeated unnamed `[False][True]*` selectors
+    # into a single inline port instead of one pin per `when(delay(1), ...)`.
+    svg_col = visualize.render_svg(g, rankdir='LR', collapse_automata=True)
+    root_col = ET.fromstring(svg_col)
+    inline_delay_stubs = [
+        el
+        for el in root_col.iter(f'{_SVG_NS}g')
+        if el.get('data-psyre-kind') == 'static_stream'
+        and '[False][True]*' in ''.join(el.itertext())
+    ]
+    self.assertLen(inline_delay_stubs, 1)
 
 
 if __name__ == '__main__':

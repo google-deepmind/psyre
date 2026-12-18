@@ -63,8 +63,9 @@ _COUNTER_PORT_LABELS: Mapping[int, str] = {
     2: 'max',
     3: '%',
 }
-_NET_REF_THRESHOLD = 80
+_NET_REF_THRESHOLD = 600
 _BROADCAST_FANOUT_THRESHOLD = 8
+_NODE_BROADCAST_FANOUT_THRESHOLD = 16
 _MAX_SINGLETON_LEAVES = 24
 _FONT = '"Helvetica"'
 _SLUG_RE = re.compile(r'[^A-Za-z0-9_]+')
@@ -425,6 +426,65 @@ def _act_key_for_clock(clk: clock.Clock) -> _ActKey:
   prefix = (clock.PeriodicStep(lp),) if lp is not None else ()
   assert clk.var is not None
   return (*prefix, *clk.left_steps, clk.var, *clk.steps)
+
+
+def _lcp_act_keys(keys: Sequence[_ActKey]) -> _ActKey:
+  """Returns the longest common prefix across non-empty activity `keys`."""
+  common_key = keys[0]
+  for key in keys[1:]:
+    lim = min(len(common_key), len(key))
+    lcp = next((i for i in range(lim) if common_key[i] != key[i]), lim)
+    common_key = common_key[:lcp]
+    if not common_key:
+      break
+  return common_key
+
+
+def _compute_scope_grid_containers(
+    fsm_prefixes: Sequence[str],
+    base_act: Mapping[str, _ActKey],
+) -> tuple[dict[str, _ActKey], frozenset[tuple[str, _ActKey]]]:
+  """Maps 2D scope-grid cells to their shared parent activity clock.
+
+  Child scopes matching `<stem>_<row>_<col>` under the same parent scope with
+  unique coordinates spanning at least 2 rows and 2 columns are placed in one
+  shared `(parent_pfx, common_act)` container so heterogeneous per-cell clocks
+  (such as wavefront `delay(i + j)` clocks or DCE'd boundary registers) do not
+  eject cells from the 2D grid.
+
+  Args:
+    fsm_prefixes: Encoded hierarchy prefixes present in the graph.
+    base_act: Per-prefix base activity clock keys.
+
+  Returns:
+    `(scope_parent_act, grid_parents)` mapping each 2D grid cell prefix to its
+    shared parent container activity key, plus the set of `(parent_pfx, act)`
+    containers directly owning a 2D scope grid.
+  """
+  by_parent_stem: dict[tuple[str, str], list[tuple[int, int, str]]] = {}
+  for pfx in fsm_prefixes:
+    local = _decode_prefix_label(pfx.rsplit('/', 1)[-1])
+    if (m := _GRID_NAME_RE.fullmatch(local)) is None:
+      continue
+    by_parent_stem.setdefault(
+        (_parent_prefix(pfx), m.group('stem')), []
+    ).append((int(m.group('row')), int(m.group('col')), pfx))
+  scope_parent_act: dict[str, _ActKey] = {}
+  grid_parents: set[tuple[str, _ActKey]] = set()
+  for (parent_pfx, _), entries in by_parent_stem.items():
+    coords = {(r, c) for r, c, _ in entries}
+    rows = {r for r, _, _ in entries}
+    cols = {c for _, c, _ in entries}
+    if len(coords) != len(entries) or len(rows) < 2 or len(cols) < 2:
+      continue
+    common_act = _lcp_act_keys([base_act[pfx] for _, _, pfx in entries])
+    parent_base = base_act.get(parent_pfx, ()) if parent_pfx else ()
+    if common_act[: len(parent_base)] != parent_base:
+      common_act = parent_base
+    for _, _, pfx in entries:
+      scope_parent_act[pfx] = common_act
+    grid_parents.add((parent_pfx, common_act))
+  return scope_parent_act, frozenset(grid_parents)
 
 
 def _format_act_clock(
@@ -1065,15 +1125,26 @@ def _make_op_node_attrs(
   set_wh = False
 
   if node.is_primitive(*_FBY_LIKE_OPS, 'post', 'shift_reg'):
-    kind = 'post' if node.op == 'post' else 'fby'
+    if node.op == 'post':
+      kind = 'post'
+    elif node.op == 'shift_reg':
+      kind = 'shift_reg'
+    else:
+      kind = 'fby'
     n_lines, max_len = _label_line_metrics(display_label)
     text_w_in = 0.095 * max_len + (0.22 if has_pin_labels else 0.34)
-    cap_in = 1.75 if has_pin_labels else 1.45
+    if kind == 'shift_reg':
+      # Reserve ~20% on the output side for the tapered clock-shift wing.
+      body_w_in = (left_col_in + text_w_in) / 0.80
+      cap_in = 2.05 if has_pin_labels else 1.75
+    else:
+      body_w_in = left_col_in + text_w_in
+      cap_in = 1.75 if has_pin_labels else 1.45
     side_in = max(
         0.60,
         min_left_h,
         0.22 * n_lines + 0.30,
-        min(cap_in, left_col_in + text_w_in),
+        min(cap_in, body_w_in),
     )
     attrs['fixedsize'] = 'true'
     min_w_in = min_h_in = side_in
@@ -1543,13 +1614,12 @@ class _GraphVizContext:
     self.base_act: dict[str, _ActKey] = {}
     for pfx, members in self.descendant_nodes.items():
       clocked = [n for n in members if n.inputs or n.resets] or members
-      common_key = self.act_by_nid[clocked[0].id]
-      for member in clocked[1:]:
-        m_key = self.act_by_nid[member.id]
-        lim = min(len(common_key), len(m_key))
-        lcp = next((i for i in range(lim) if common_key[i] != m_key[i]), lim)
-        common_key = common_key[:lcp]
-      self.base_act[pfx] = common_key
+      self.base_act[pfx] = _lcp_act_keys(
+          [self.act_by_nid[m.id] for m in clocked]
+      )
+    self.scope_grid_parent_act, self.grid_parent_containers = (
+        _compute_scope_grid_containers(self.fsm_prefixes, self.base_act)
+    )
 
     sigs_by_pfx: dict[str, list[clock.NodeSignature]] = {}
     for sig in self.clocks.node_signatures():
@@ -1650,8 +1720,8 @@ class _GraphVizContext:
       if cached is not None:
         return cached
     pfx_ids = self.descendant_node_ids[pfx]
-    port_order: list[tuple[bool, stream_lib.Stream]] = []
-    members_by_key: dict[tuple[bool, int], list[graph_lib.Node]] = {}
+    port_order: list[tuple[bool, stream_lib.Stream, tuple[Any, ...]]] = []
+    members_by_key: dict[tuple[Any, ...], list[graph_lib.Node]] = {}
     for member in self.descendant_nodes[pfx]:
       groups: list[tuple[bool, Sequence[stream_lib.Stream]]] = [
           (False, member.inputs)
@@ -1665,15 +1735,25 @@ class _GraphVizContext:
           prod = self.producer_by_sid.get(stream.id)
           if prod is not None and prod.id in pfx_ids:
             continue
-          p_key = (is_reset, stream.id)
+          if (
+              self.is_inline_static_source(stream, prod)
+              and stream.id not in self.stream_names
+          ):
+            p_key: tuple[Any, ...] = (
+                is_reset,
+                'inline',
+                _format_static_stream(stream),
+            )
+          else:
+            p_key = (is_reset, stream.id)
           if p_key not in members_by_key:
             members_by_key[p_key] = [member]
-            port_order.append((is_reset, stream))
+            port_order.append((is_reset, stream, p_key))
           elif members_by_key[p_key][-1] is not member:
             members_by_key[p_key].append(member)
     result = [
-        (is_r, s, tuple(members_by_key[(is_r, s.id)]))
-        for is_r, s in port_order
+        (is_r, s, tuple(members_by_key[p_key]))
+        for is_r, s, p_key in port_order
     ]
     with self._lock:
       self._box_ports_cache[key] = result
@@ -1907,6 +1987,8 @@ class _DotBuilder:
     self.reach = _ReachDAG()
     self._edge_infos: dict[tuple[int, int], _InputEdgeInfo] = {}
     self.box_stream_fanout: dict[int, int] = {}
+    self.visible_stream_fanout: dict[int, int] = {}
+    self.visible_reset_fanout: dict[int, int] = {}
     self._max_grid_stub_chars = 0
     self.reset_edge_ids: set[str] = set()
     self._pending_reset_edges: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
@@ -2121,7 +2203,10 @@ class _DotBuilder:
             f'scope={disp_pfx} | clock={scope_clk} | Click to collapse'
         )
     else:
-      parent = self._get_container(_parent_prefix(fsm_pfx), b_act)
+      parent_act = (
+          ctx.scope_grid_parent_act.get(fsm_pfx, b_act) if group_act else ()
+      )
+      parent = self._get_container(_parent_prefix(fsm_pfx), parent_act)
       fsm_idx = ctx.fsm_prefix_index[fsm_pfx]
       dom_id = f'psyre_fsm_cluster_{fsm_idx}'
       members = ctx.descendant_nodes[fsm_pfx]
@@ -2385,7 +2470,7 @@ class _DotBuilder:
           or (
               self.opts.rankdir == 'LR'
               and ':' not in src_ep
-              and src_spec.kind in ('merge', 'current')
+              and src_spec.kind in ('merge', 'current', 'shift_reg')
           )
       ):
         src_ep = f'{base_src}:{self.out_port}'
@@ -2476,13 +2561,13 @@ class _DotBuilder:
         and prod is not None
         and self.fby_primary_consumer.get(prod.id) == node.id
     )
-    if (
-        is_fby_imm
-        or not self.large_graph
-        or on_cycle
-        or is_inline_src
-    ):
+    if is_fby_imm or on_cycle or is_inline_src:
       use_net_ref = False
+    elif not self.large_graph:
+      use_net_ref = (
+          self.visible_stream_fanout.get(stream.id, 0)
+          > _NODE_BROADCAST_FANOUT_THRESHOLD
+      )
     elif is_fby_prod or (node.is_primitive('fby') and port_idx == 0):
       use_net_ref = True
     elif prod is None:
@@ -2511,6 +2596,20 @@ class _DotBuilder:
         use_net_ref=use_net_ref,
     )
 
+  def _node_container_act(self, node: graph_lib.Node) -> _ActKey:
+    """Returns the activity key used to place `node` in a DOT cluster."""
+    ctx = self.ctx
+    pfx = ctx.encoded_pfx_by_nid[node.id]
+    act_key = ctx.act_by_nid[node.id]
+    if not self.opts.group_by_activity or not ctx.grid_parent_containers:
+      return act_key
+    b_act = ctx.base_act.get(pfx, ()) if pfx else ()
+    eff_act = act_key if act_key[: len(b_act)] == b_act else b_act
+    for k in range(len(b_act), len(eff_act) + 1):
+      if (pfx, eff_act[:k]) in ctx.grid_parent_containers:
+        return eff_act[:k]
+    return eff_act
+
   def _init_clusters(self) -> None:
     ctx = self.ctx
     for pfx in ctx.fsm_prefixes:
@@ -2521,7 +2620,7 @@ class _DotBuilder:
         key=lambda n: (len(n.prefixes), len(ctx.act_by_nid[n.id])),
     ):
       self._get_container(
-          ctx.encoded_pfx_by_nid[node.id], ctx.act_by_nid[node.id]
+          ctx.encoded_pfx_by_nid[node.id], self._node_container_act(node)
       )
 
   def _record_grid_candidate(
@@ -2645,7 +2744,8 @@ class _DotBuilder:
     for pfx in self.active_collapsed:
       box_dot = f'fsm_box_{ctx.fsm_prefix_index[pfx]}'
       box_container = self._get_container(
-          _parent_prefix(pfx), ctx.base_act[pfx]
+          _parent_prefix(pfx),
+          ctx.scope_grid_parent_act.get(pfx, ctx.base_act[pfx]),
       )
       self.box_dot_by_prefix[pfx] = box_dot
       self.box_container_by_prefix[pfx] = box_container
@@ -2661,7 +2761,8 @@ class _DotBuilder:
           anc in self.expanded_set for anc in ctx.ancestors_by_pfx[pfx]
       ):
         parent_cont = self._get_container(
-            _parent_prefix(pfx), ctx.base_act[pfx]
+            _parent_prefix(pfx),
+            ctx.scope_grid_parent_act.get(pfx, ctx.base_act[pfx]),
         )
         local_label = _decode_prefix_label(pfx.rsplit('/', 1)[-1])
         self._record_scope_grid_candidate(parent_cont, local_label, pfx)
@@ -2776,6 +2877,16 @@ class _DotBuilder:
         ]
       self.visible_inputs_by_id[node.id] = vis_in
       self.visible_resets_by_id[node.id] = vis_rst
+      for _, s in vis_in:
+        if not ctx.is_inline_static_source(s, ctx.producer_by_sid.get(s.id)):
+          self.visible_stream_fanout[s.id] = (
+              self.visible_stream_fanout.get(s.id, 0) + 1
+          )
+      for _, r in vis_rst:
+        if not ctx.is_inline_static_source(r, ctx.producer_by_sid.get(r.id)):
+          self.visible_reset_fanout[r.id] = (
+              self.visible_reset_fanout.get(r.id, 0) + 1
+          )
       non_sel = [
           p_idx
           for p_idx, _ in vis_in
@@ -2828,7 +2939,7 @@ class _DotBuilder:
       self.signature_by_dom_id[dom_id] = full_sig
       self.net_by_dom_id[dom_id] = f'n_{node.id}'
       container = self._get_container(
-          ctx.encoded_pfx_by_nid[node.id], ctx.act_by_nid[node.id]
+          ctx.encoded_pfx_by_nid[node.id], self._node_container_act(node)
       )
       self.node_containers[node.id] = container
       local_name = ctx.local_name_by_nid[node.id]
@@ -2999,18 +3110,24 @@ class _DotBuilder:
     """Emits `rank=same`, ordered table anchors, and collinear lane chains."""
     # Invisible HTML `<TABLE>` anchors give Graphviz strictly monotonic port
     # coordinates in both `LR` (top-to-bottom rows) and `TB` (left-to-right
-    # columns), both inside clusters and at root level. Avoid setting `group`
-    # on lanes: `dot` gives same-group edges `ED_xpenalty = CL_CROSS (1000)`,
-    # which locks single-rank `mincross` sweeps into scrambled initial BFS lane
-    # permutations (`1e6` crossing barrier). Tapering parallel lane-edge counts
-    # strictly downward from head to tail (`..., 8, 6, 4`, with `anchor_copies`
-    # strictly above the first step) breaks interior-column ties so single-rank
-    # `transpose_step()` sweeps unwind any initial permutation monotonically.
+    # columns), both inside clusters and at root level. A second `rank=same`
+    # tier of invisible point proxies (`h{l}` / `t{l}`) sits between each
+    # `<TABLE>` anchor and the grid boundary so `mincross`'s `medianvalue()`
+    # pass sees distinct strictly ordered neighbor indices per lane (rather than
+    # one shared table node), sorting lanes globally across interleaved glue
+    # nodes (`when`, `shift_reg`) that would otherwise trap adjacent-only
+    # `transpose_step()` swaps. Avoid setting `group` on lanes: `dot` gives
+    # same-group edges `ED_xpenalty = CL_CROSS (1000)`, locking sweeps into
+    # scrambled initial BFS permutations. Tapering parallel lane-edge counts
+    # strictly downward from head to tail breaks interior-column ties cleanly.
     is_lr = self.opts.rankdir == 'LR'
     for grid_idx, (cont_id, cells, lanes, ranks) in enumerate(self.valid_grids):
       n_steps = max(1, len(ranks) - 1)
-      first_step_copies = min(12, 4 + 2 * (n_steps - 1))
-      anchor_copies = first_step_copies + 4
+      step_gap = 4
+      min_step_copies = 8
+      first_step_copies = min(20, min_step_copies + step_gap * (n_steps - 1))
+      anchor_copies = first_step_copies + 6
+      table_copies = anchor_copies + step_gap
       container = self.grid_containers[cont_id]
       head_dot, tail_dot = f'grid_{grid_idx}_head', f'grid_{grid_idx}_tail'
       if is_lr:
@@ -3044,23 +3161,57 @@ class _DotBuilder:
                 label=tbl_label,
             )
         )
+      head_proxies: list[str] = []
+      tail_proxies: list[str] = []
       for l_idx, l_key in enumerate(lanes):
         lane = [cells[(l_key, r_k)] for r_k in ranks if (l_key, r_k) in cells]
         if not lane:
           continue
+        head_p = f'grid_{grid_idx}_h{l_idx}'
+        tail_p = f'grid_{grid_idx}_t{l_idx}'
+        head_proxies.append(head_p)
+        tail_proxies.append(tail_p)
+        for proxy_dot in (head_p, tail_p):
+          container.add_node(
+              self._node(
+                  proxy_dot,
+                  shape='point',
+                  style=_quote_dot('invis'),
+                  width='0',
+                  height='0',
+                  margin='0',
+              )
+          )
         self._add_invis_edge(
-            container, f'{head_dot}:p{l_idx}', lane[0], count=anchor_copies
+            container, f'{head_dot}:p{l_idx}', head_p, count=table_copies
         )
         self._add_invis_edge(
-            container, lane[-1], f'{tail_dot}:p{l_idx}', count=anchor_copies
+            container, head_p, lane[0], count=anchor_copies
+        )
+        self._add_invis_edge(
+            container, lane[-1], tail_p, count=anchor_copies
+        )
+        self._add_invis_edge(
+            container, tail_p, f'{tail_dot}:p{l_idx}', count=table_copies
         )
         for step_idx, (prev_k, curr_k) in enumerate(zip(lane, lane[1:])):
           if not self.reach.can_reach(curr_k, prev_k):
             self.reach.add_edge(prev_k, curr_k)
-            step_copies = max(4, first_step_copies - 2 * step_idx)
+            step_copies = max(
+                min_step_copies, first_step_copies - step_gap * step_idx
+            )
             self._add_invis_edge(
                 container, prev_k, curr_k, weight='50', count=step_copies
             )
+      for sg_name, members in (
+          (f'grid_{grid_idx}_h_rank', head_proxies),
+          (f'grid_{grid_idx}_t_rank', tail_proxies),
+      ):
+        if len(members) >= 2:
+          proxy_sg = self._subgraph(sg_name, rank='same')
+          for dot_key in members:
+            proxy_sg.add_node(self._node(dot_key))
+          container.add_subgraph(proxy_sg)
       for r_key in ranks:
         members = [
             cells[(l_k, r_key)] for l_k in lanes if (l_k, r_key) in cells
@@ -3780,7 +3931,15 @@ class _DotBuilder:
           and rst_pfx is None
           and (rst_prod.id, node.id) in ctx.cycle_edges
       )
-      use_rst_ref = self.large_graph and not rst_inline and not rst_on_cycle
+      use_rst_ref = (
+          not rst_inline
+          and not rst_on_cycle
+          and (
+              self.large_graph
+              or self.visible_reset_fanout.get(rst_s.id, 0)
+              > _NODE_BROADCAST_FANOUT_THRESHOLD
+          )
+      )
       rst_virtual = in_grid and (rst_inline or use_rst_ref)
       rst_dst_ep = next_left_dst_ep()
       if use_rst_ref:
