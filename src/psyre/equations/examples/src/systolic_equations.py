@@ -28,8 +28,11 @@ from collections.abc import Sequence
 from psyre.common import (
     fby,
     ifthenelse,
+    is_,
+    pack_stream,
     psyre_node,
     shift_reg,
+    unpack_stream,
 )
 from psyre.equations import psyre_equations
 from psyre.stream import Stream
@@ -40,12 +43,17 @@ try:
       ARRAY_SIZE,
       DRAIN_CYCLES,
       DrainOutputs,
+      DrainPayload,
+      EAST_PIPE_SPEC,
       HardwareControl,
       JobSourceOutputs,
       MatmulJob,
       Matrix,
       MatrixTuple,
+      OS_DRAIN_CYCLES,
       PEOutputs,
+      PEPipeline,
+      PE_PIPE_SPEC,
       SoftwareControlOutputs,
       SoftwareFeedOutputs,
       StreamRow,
@@ -76,12 +84,17 @@ __all__ = (
     'ARRAY_SIZE',
     'DRAIN_CYCLES',
     'DrainOutputs',
+    'DrainPayload',
+    'EAST_PIPE_SPEC',
     'HardwareControl',
     'JobSourceOutputs',
     'MatmulJob',
     'Matrix',
     'MatrixTuple',
+    'OS_DRAIN_CYCLES',
     'PEOutputs',
+    'PEPipeline',
+    'PE_PIPE_SPEC',
     'SoftwareControlOutputs',
     'SoftwareFeedOutputs',
     'StreamRow',
@@ -107,76 +120,122 @@ def systolic_pe(
     col_in: Stream,
     *,
     mode: Stream | None = None,
+    is_ws: Stream | None = None,
     load_weights: Stream | None = None,
-    wave_west: Stream | None = None,
-    wave_north: Stream | None = None,
+    wave_in: Stream | None = None,
+    os_clear_in: Stream | None = None,
     ps_in: Stream | None = None,
     valid_in: Stream | None = None,
-    is_top_row: bool = False,
-    is_right_col: bool = False,
+    is_bottom_row: bool = False,
 ) -> PEOutputs:
-  """Instantiates one 4-register PE (`row_reg`, `col_reg`, `acc_reg`, `phase_reg`)."""
-  mode_s = Stream(SystolicMode.WS) if mode is None else mode
+  """Instantiates one registered systolic PE with coalesced pipeline regs."""
+  if is_ws is not None:
+    is_ws_s = is_ws
+  elif mode is not None:
+    is_ws_s = is_(mode, SystolicMode.WS, name='is_ws')
+  else:
+    is_ws_s = Stream(True)
   load_s = Stream(False) if load_weights is None else load_weights
-  ww_s = Stream(True) if wave_west is None else wave_west
-  wn_s = Stream(True) if wave_north is None else wave_north
+  wave_s = Stream(True) if wave_in is None else wave_in
   with psyre_equations() as eq:
 
     class _:
-      """PE local phase counter and MAC datapath equations."""
+      """PE local MAC datapath and coalesced registered inter-PE links."""
 
-      is_ws = mode_s == SystolicMode.WS
-      wave_in = ww_s & wn_s
-      ws_active = ifthenelse(load_s, False, wave_in)
-
-      # pylint: disable-next=undefined-variable,used-before-assignment
-      phase_reg = fby(0, next_phase)  # pyrefly: ignore[unknown-name]
-      wave_out = phase_reg != 0
-      os_start_next = ifthenelse(wave_in, ARRAY_SIZE - 1, 0)
-      os_next = ifthenelse(wave_out, phase_reg - 1, os_start_next)
-      ws_next = 0 if is_right_col else ifthenelse(ws_active, 1, 0)
-      next_phase = ifthenelse(is_ws, ws_next, os_next)
-
-      pe_valid = ifthenelse(is_ws, ws_active, phase_reg == 1)
+      os_clear = (
+          fby(True, is_ws_s | wave_s, name='os_clear_reg')
+          if os_clear_in is None
+          else os_clear_in
+      )
 
       # pylint: disable-next=undefined-variable,used-before-assignment
       acc_reg = fby(0.0, acc_curr)  # pyrefly: ignore[unknown-name]
-      row_reg = shift_reg(row_in, 1)
-      prod = row_in * ifthenelse(is_ws, acc_reg, col_in)
-      os_base = ifthenelse(wave_out, acc_reg, 0.0)
-      base = ifthenelse(is_ws, 0.0 if is_top_row else col_in, os_base)
+      prod = row_in * ifthenelse(is_ws_s, acc_reg, col_in)
+      os_base = ifthenelse(os_clear, 0.0, acc_reg)
+      base = ifthenelse(is_ws_s, col_in, os_base)
       mac_out = base + prod
       acc_curr = ifthenelse(
-          is_ws,
+          is_ws_s,
           ifthenelse(load_s, col_in, acc_reg),
           mac_out,
           name='mode_acc_mux',
       )
-      col_reg = shift_reg(
-          ifthenelse(is_ws, ifthenelse(load_s, col_in, mac_out), col_in),
-          1,
-      )
 
-      ps_out = (
+      ps_local = (
           mac_out
           if ps_in is None
-          else ifthenelse(pe_valid, mac_out, ps_in, name='ps_mux')
+          else ifthenelse(wave_s, mac_out, ps_in, name='ps_mux')
       )
-      out_valid = (
-          pe_valid
-          if valid_in is None
-          else ifthenelse(is_ws, pe_valid, pe_valid | valid_in)
-      )
-
-      __output__ = PEOutputs(
-          row_out=row_reg,
-          col_out=col_reg,
-          ps_out=ps_out,
-          acc=acc_curr,
-          phase=phase_reg,
-          valid=out_valid,
-          wave_out=wave_out,
-      )
+      valid_os = wave_s if valid_in is None else (wave_s | valid_in)
+      if is_bottom_row:
+        ps_out = ps_local
+        valid_out = (
+            wave_s
+            if valid_in is None
+            else ifthenelse(is_ws_s, wave_s, valid_os, name='valid_mux')
+        )
+        pipe = shift_reg(
+            pack_stream(
+                (row_in, col_in, is_ws_s, wave_s, load_s, os_clear),
+                name='pipe_pack',
+            ),
+            1,
+            name='pipe_reg',
+        )
+        u = unpack_stream(pipe, EAST_PIPE_SPEC, name='pipe_unpack')
+        __output__ = PEOutputs(
+            row_out=u[0],
+            col_out=u[1],
+            ps_out=ps_out,
+            acc=acc_curr,
+            valid=valid_out,
+            mode_out=u[2],
+            load_east=u[4],
+            load_south=u[4],
+            wave_out=u[3],
+            os_clear_out=u[5],
+        )
+      else:
+        col_next = ifthenelse(is_ws_s, mac_out, col_in, name='col_mux')
+        valid_drain = ifthenelse(
+            is_ws_s, False, valid_os, name='os_valid_gate'
+        )
+        drain_delay = fby(
+            DrainPayload(0.0, False, False),
+            pack_stream(
+                DrainPayload(ps_local, valid_drain, load_s), name='drain_pack'
+            ),
+            name='drain_delay',
+        )
+        pipe = shift_reg(
+            pack_stream(
+                PEPipeline(
+                    row_in,
+                    col_next,
+                    is_ws_s,
+                    wave_s,
+                    load_s,
+                    os_clear,
+                    drain_delay,
+                ),
+                name='pipe_pack',
+            ),
+            1,
+            name='pipe_reg',
+        )
+        u = unpack_stream(pipe, PE_PIPE_SPEC, name='pipe_unpack')
+        __output__ = PEOutputs(
+            row_out=u.row,
+            col_out=u.col,
+            ps_out=u.drain.ps,
+            acc=acc_curr,
+            valid=u.drain.valid,
+            mode_out=u.is_ws,
+            load_east=u.load_east,
+            load_south=u.drain.load,
+            wave_out=u.wave,
+            os_clear_out=u.os_clear,
+        )
 
   return eq.output
 
@@ -186,6 +245,7 @@ def systolic_array(
     col_inputs: Sequence[Stream],
     *,
     mode: Stream | None = None,
+    is_ws: Stream | None = None,
     load_weights: Stream | None = None,
     valid_inputs: Sequence[Stream] | Stream | None = None,
     reset_stream: Stream | None = None,
@@ -195,6 +255,7 @@ def systolic_array(
       row_inputs,
       col_inputs,
       mode=mode,
+      is_ws=is_ws,
       load_weights=load_weights,
       valid_inputs=valid_inputs,
       reset_stream=reset_stream,

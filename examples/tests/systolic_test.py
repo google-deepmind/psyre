@@ -167,40 +167,81 @@ class SystolicTest(absltest.TestCase):
     )
     self.assertEqual(present_values(low_out.verified), [True])
 
-  def test_pe_phase_register_idle_return_and_reset(self):
+  def test_pe_os_clear_load_peel_and_reset(self):
     mod = self.MOD
 
     def program():
       row_in = Stream([2.0, 4.0, 1.5, 2.0, 9.0, 3.0, 1.0, 2.0])
       col_in = Stream([3.0, 5.0, 2.0, 0.5, 9.0, 3.0, 2.0, 4.0])
       mode = Stream(mod.SystolicMode.OS)
-      wave_west = Stream([t in (0, 1, 2, 3, 5) for t in range(8)])
+      wave_in = Stream([t == 3 for t in range(8)])
       with reset(Stream([t == 5 for t in range(8)])):
         pe = mod.systolic_pe(
             row_in,
             col_in,
             mode=mode,
-            wave_west=wave_west,
+            wave_in=wave_in,
             name='unit_pe',
         )
-      return pe.acc, pe.row_out, pe.col_out, pe.phase, pe.valid
+      return pe.acc, pe.row_out, pe.col_out, pe.ps_out, pe.valid, pe.wave_out
 
-    acc_tr, row_tr, col_tr, phase_tr, valid_tr = Scheduler.run(
+    acc_tr, row_tr, col_tr, ps_tr, valid_tr, wave_tr = Scheduler.run(
         program, horizon=8, timing=Timing.SYNC
     )
     self.assertEqual(acc_tr, [6.0, 26.0, 29.0, 30.0, 81.0, 9.0, 11.0, 19.0])
     self.assertEqual(row_tr, [Absent, 2.0, 4.0, 1.5, 2.0, Absent, 3.0, 1.0])
     self.assertEqual(col_tr, [Absent, 3.0, 5.0, 2.0, 0.5, Absent, 3.0, 2.0])
-    self.assertEqual(phase_tr, [0, 3, 2, 1, 0, 0, 3, 2])
-    self.assertEqual(valid_tr, [t == 3 for t in range(8)])
-    self.assertLessEqual(len(Scheduler.graph.nodes), 24)
+    # 2-cycle South drain (`ps_delay` + `ps_reg`) delivers tick-3 `30.0` at t=5
+    # before reset clears the registers at t=5 -> `Absent` on t=5, `0.0` at t=6.
+    self.assertEqual(
+        ps_tr, [Absent, 0.0, 6.0, 26.0, 29.0, Absent, 0.0, 9.0]
+    )
+    self.assertEqual(
+        valid_tr, [Absent, False, False, False, False, Absent, False, False]
+    )
+    self.assertEqual(
+        wave_tr, [Absent, False, False, False, True, Absent, False, False]
+    )
     self.assertCountEqual(
         [n.name for n in Scheduler.graph.nodes if n.op == 'fby'],
-        ['unit_pe/acc_reg', 'unit_pe/phase_reg'],
+        [
+            'unit_pe/acc_reg',
+            'unit_pe/os_clear_reg',
+            'unit_pe/drain_delay',
+        ],
     )
     self.assertCountEqual(
         [n.name for n in Scheduler.graph.nodes if n.op == 'shift_reg'],
-        ['unit_pe/row_reg', 'unit_pe/col_reg'],
+        ['unit_pe/pipe_reg'],
+    )
+
+    # Top-down WS load captures on the 1-cycle `load_weights` strobe, shifting
+    # it East by 1 cycle (`load_east`) and South by 2 cycles (`load_south`).
+    def ws_load_prog():
+      row_in = Stream([0.0, 0.0, 0.0, 0.0, 2.0, 3.0])
+      col_in = Stream([10.0, 20.0, 30.0, 40.0, 0.0, 0.0])
+      load_w = Stream([t == 0 for t in range(6)])
+      wave_in = Stream([t >= 4 for t in range(6)])
+      pe = mod.systolic_pe(
+          row_in,
+          col_in,
+          mode=Stream(mod.SystolicMode.WS),
+          load_weights=load_w,
+          wave_in=wave_in,
+          name='ws_pe',
+      )
+      return pe.acc, pe.col_out, pe.load_east, pe.load_south
+
+    ws_acc, ws_col, ws_load_e, ws_load_s = Scheduler.run(
+        ws_load_prog, horizon=6, timing=Timing.SYNC
+    )
+    self.assertEqual(ws_acc, [10.0, 10.0, 10.0, 10.0, 10.0, 10.0])
+    self.assertEqual(ws_col, [Absent, 10.0, 20.0, 30.0, 40.0, 20.0])
+    self.assertEqual(ws_load_e, [Absent, True, False, False, False, False])
+    self.assertEqual(ws_load_s, [Absent, False, True, False, False, False])
+    self.assertCountEqual(
+        [n.name for n in Scheduler.graph.nodes if n.op == 'shift_reg'],
+        ['ws_pe/pipe_reg'],
     )
 
   def test_hardware_systolic_array_standalone_with_explicit_control(self):
@@ -218,7 +259,7 @@ class SystolicTest(absltest.TestCase):
       )
       col_lanes = tuple(
           Stream(
-              [_W0[3 - s][j] for s in range(4)]
+              [_W0[s][j] for s in range(4)]
               + [0.0] * (4 + mod.DRAIN_CYCLES + 3)
           )
           for j in range(4)
@@ -228,7 +269,7 @@ class SystolicTest(absltest.TestCase):
           auto(row_lanes, name='row_skew'),
           auto(col_lanes, name='col_skew'),
           mode=Stream(mod.SystolicMode.WS),
-          load_weights=Stream([t < 4 for t in range(horizon)]),
+          load_weights=Stream([t == 0 for t in range(horizon)]),
           valid_inputs=in_valid,
       )
       deskewed = tuple(
@@ -270,7 +311,7 @@ class SystolicTest(absltest.TestCase):
       )
       col_lanes = tuple(
           Stream(
-              [_W0[3 - s][j] for s in range(4)]
+              [_W0[s][j] for s in range(4)]
               + [0.0] * (4 + mod.DRAIN_CYCLES + 3)
           )
           for j in range(4)
@@ -280,7 +321,7 @@ class SystolicTest(absltest.TestCase):
           auto(row_lanes, name='row_skew'),
           auto(col_lanes, name='col_skew'),
           mode=Stream(mod.SystolicMode.WS),
-          load_weights=Stream([t < 4 for t in range(horizon)]),
+          load_weights=Stream([t == 0 for t in range(horizon)]),
           valid_inputs=auto((in_valid,) * 4, name='val_skew'),
       )
       return mod.software_drain(hw.col_outputs, hw.output_valid).actual_matrix
@@ -298,6 +339,32 @@ class SystolicTest(absltest.TestCase):
     self.assertEqual(default_valid_tr[: mod.DRAIN_CYCLES], [Absent] * 6)
     self.assertEqual(default_valid_tr[mod.DRAIN_CYCLES :], [True] * 4)
 
+    # Standalone OS hardware natively drains rows bottom-up (row 3..0) over
+    # `OS_DRAIN_CYCLES = 9` ticks without any `when` nodes or reversal muxes.
+    os_horizon = 4 + mod.OS_DRAIN_CYCLES
+
+    def hw_os_bottom_up():
+      row_lanes = tuple(
+          Stream([_A0[i][k] for k in range(4)] + [0.0] * mod.OS_DRAIN_CYCLES)
+          for i in range(4)
+      )
+      col_lanes = tuple(
+          Stream([_B0[k][j] for k in range(4)] + [0.0] * mod.OS_DRAIN_CYCLES)
+          for j in range(4)
+      )
+      hw = mod.systolic_array(
+          auto(row_lanes, name='row_skew'),
+          auto(col_lanes, name='col_skew'),
+          mode=Stream(mod.SystolicMode.OS),
+          valid_inputs=Stream([t == 3 for t in range(os_horizon)]),
+      )
+      return mod.software_drain(hw.col_outputs, hw.output_valid).actual_matrix
+
+    self.assertEqual(
+        present_values(Scheduler.run(hw_os_bottom_up, horizon=os_horizon)),
+        [tuple(reversed(mod.reference_matmul(_A0, _B0)))],
+    )
+
   def test_clock_hierarchy_and_empty_workload(self):
     mod = self.MOD
     g = build_graph(
@@ -312,6 +379,7 @@ class SystolicTest(absltest.TestCase):
     for pin in (
         sys_out.ctrl.control.mode,
         sys_out.ctrl.control.load_weights,
+        sys_out.ctrl.control.valid,
         sys_out.ctrl.input_valid,
     ):
       self.assertEqual(clocks.stream_clock(pin), BASE_CLOCK)
@@ -346,7 +414,20 @@ class SystolicTest(absltest.TestCase):
         n.name for n in g.nodes if n.name.startswith('systolic_array/')
     ]
     self.assertFalse(any('skew' in name for name in hw_names))
-    self.assertEmpty([n.name for n in g.nodes if '__getitem__' in n.name])
+    # Every node belongs to one of the 6 `@psyre_node` scopes (no top-level
+    # CSE orphans), and unnamed `__getitem__` projections occur only inside
+    # `systolic_array/` where `visualize` collapses them onto `pipe_unpack`.
+    self.assertEmpty([n.name for n in g.nodes if '/' not in n.name])
+    self.assertEmpty([
+        n.name
+        for n in g.nodes
+        if '__getitem__' in n.name and not n.name.startswith('systolic_array/')
+    ])
+    for n in g.nodes:
+      if '__getitem__' in n.name:
+        prod = g.producer(n.inputs[0])
+        self.assertIsNotNone(prod)
+        self.assertTrue(prod.name.endswith('/pipe_unpack'), prod.name)
     all_ops = {n.op for n in g.nodes}
     self.assertNotIn('_orient_job', all_ops)
     self.assertNotIn('_job_expected', all_ops)
@@ -359,6 +440,7 @@ class SystolicTest(absltest.TestCase):
     self.assertNotIn('static_stream', sw_ctrl_ops)
     self.assertNotIn('__getitem__', sw_ctrl_ops)
     self.assertNotIn('current', sw_ctrl_ops)
+    self.assertNotIn('when', sw_ctrl_ops)
     for scope in (
         'host_job_source/',
         'software_controller/',
@@ -371,44 +453,28 @@ class SystolicTest(absltest.TestCase):
           any(n.name.startswith(scope) for n in g.nodes),
           f'Missing @psyre_node scope {scope!r}',
       )
-    # Verify strict nearest-neighbor systolic topology: top-level nodes inside
-    # `systolic_array/` are limited to the East column control shift registers
-    # (`mode_col_*`, `load_col_*`), zero-latency periodic clock casts (`when` /
-    # `static_stream`), and CSE-hoisted pure combinational nodes; every
-    # inter-PE edge connects strictly to a West or North neighbor.
-    for n in g.nodes:
-      if n.name.startswith('systolic_array/') and len(n.name.split('/')) < 3:
-        if n.is_stateful:
-          self.assertEqual(n.op, 'shift_reg', n.name)
-          self.assertRegex(n.name, r'^systolic_array/(mode|load)_col_[1-3]$')
-        else:
-          self.assertTrue(
-              n.op in ('when', 'static_stream') or bool(n.cse_scope_ids),
-              f'Unexpected node inside systolic_array: {n.name} ({n.op})',
-          )
+    # Verify strict nearest-neighbor systolic topology: zero `when` nodes and
+    # zero top-level nodes inside `systolic_array/`, exact coalesced register
+    # budget (29 `fby` + 15 `shift_reg`), and every inter-PE edge connecting
+    # directly to a West or North neighbor PE.
+    arr_nodes = [n for n in g.nodes if n.name.startswith('systolic_array/')]
+    self.assertEmpty([n for n in arr_nodes if n.op == 'when'])
+    self.assertEmpty([n for n in arr_nodes if len(n.name.split('/')) < 3])
+    self.assertLen([n for n in arr_nodes if n.op == 'fby'], 29)
+    self.assertLen([n for n in arr_nodes if n.op == 'shift_reg'], 15)
     boundary_in_ids = {
         s.id
         for s in (
             *sys_out.feed.row_inputs,
             *sys_out.feed.col_inputs,
-            sys_out.ctrl.input_valid,
+            sys_out.ctrl.is_ws,
+            sys_out.ctrl.control.load_weights,
+            sys_out.ctrl.control.valid,
         )
     }
     row_in_ids = {s.id for s in sys_out.feed.row_inputs}
     col_in_ids = {s.id for s in sys_out.feed.col_inputs}
-    valid_in_ids = {sys_out.ctrl.input_valid.id}
-
-    def _trace_pe_source(stream):
-      """Unwraps zero-latency inter-PE `when` clock casts."""
-      prod = g.producer(stream)
-      if (
-          prod is not None
-          and prod.op == 'when'
-          and prod.name.startswith('systolic_array/')
-          and len(prod.name.split('/')) < 3
-      ):
-        return g.producer(prod.inputs[1])
-      return prod
+    valid_in_ids = {sys_out.ctrl.control.valid.id}
 
     for n in g.nodes:
       if not n.name.startswith('systolic_array/pe_'):
@@ -421,7 +487,7 @@ class SystolicTest(absltest.TestCase):
           self.assertEqual(c, 0, f'{pe_tag} reads West boundary stream')
         if s.id in col_in_ids:
           self.assertEqual(r, 0, f'{pe_tag} reads North boundary stream')
-        prod = _trace_pe_source(s)
+        prod = g.producer(s)
         if prod is not None and prod.name.startswith('systolic_array/pe_'):
           _, p_tag, _ = prod.name.split('/', 2)
           if p_tag != pe_tag:
@@ -434,22 +500,7 @@ class SystolicTest(absltest.TestCase):
         elif s.id in boundary_in_ids:
           self.assertTrue(r == 0 or c == 0)
       for cons in g.consumers(n.output):
-        if cons.name.startswith('systolic_array/') and cons.op == 'when':
-          for w_cons in g.consumers(cons.output):
-            self.assertTrue(
-                w_cons.name.startswith('systolic_array/pe_'),
-                f'{pe_tag} inter-PE cast {cons.name} feeds {w_cons.name}',
-            )
-            _, w_tag, _ = w_cons.name.split('/', 2)
-            _, wr, wc = w_tag.split('_')
-            self.assertIn(
-                (int(wr), int(wc)),
-                {(r + 1, c), (r, c + 1)},
-                f'{pe_tag} inter-PE cast feeds non-neighbor {w_tag}',
-            )
-        elif not cons.name.startswith('systolic_array/pe_') and not (
-            cons.name.startswith('systolic_array/') and cons.cse_scope_ids
-        ):
+        if not cons.name.startswith('systolic_array/pe_'):
           self.assertEqual(
               r,
               mod.ARRAY_SIZE - 1,
@@ -508,8 +559,8 @@ class SystolicTest(absltest.TestCase):
     actual_tr, verified_tr, load_tr, out_valid_tr, mat_ready_tr = (
         Scheduler.run(program, horizon=horizon + extra_idle)
     )
-    self.assertEqual(load_tr[:5], [True, True, True, True, False])
-    self.assertEqual(load_tr[18:23], [True, True, True, True, False])
+    self.assertEqual(load_tr[:5], [True, False, False, False, False])
+    self.assertEqual(load_tr[18:23], [True, False, False, False, False])
     self.assertEqual(out_valid_tr[horizon:], [False] * extra_idle)
     self.assertEqual(mat_ready_tr[horizon:], [False] * extra_idle)
     self.assertEqual(present_values(verified_tr), [True, True, True])
@@ -527,7 +578,7 @@ class SystolicTest(absltest.TestCase):
         mod.MatmulJob(os_mode, _A2, _B2),
     ]
     horizon = mod.workload_horizon(jobs)
-    self.assertEqual(horizon, 18)
+    self.assertEqual(horizon, 21)
 
     actual_tr, verified_tr = Scheduler.run(
         lambda: (
@@ -562,7 +613,7 @@ class SystolicTest(absltest.TestCase):
         ),
         horizon=mod.workload_horizon(jobs),
     )
-    self.assertEqual(mode_tr, [ws] * 14 + [os_mode] * 10 + [ws] * 18)
+    self.assertEqual(mode_tr, [ws] * 14 + [os_mode] * 13 + [ws] * 18)
     self.assertEqual(present_values(verified_tr), [True] * 4)
     self.assertEqual(
         present_values(actual_tr),
@@ -584,9 +635,9 @@ class SystolicTest(absltest.TestCase):
         feed = mod.software_feed(
             source.fetched_job,
             lambda: ctrl.fetch_job,
-            lambda: ctrl.control.mode,
-            lambda: ctrl.control.load_weights,
+            lambda: ctrl.drive,
             lambda: ctrl.input_valid,
+            lambda: ctrl.col_valid,
         )
         ctrl = mod.software_controller(feed.fetched_mode, feed.same_rhs)
         hw = mod.systolic_array(
@@ -606,9 +657,9 @@ class SystolicTest(absltest.TestCase):
                 )
                 for j in range(4)
             ),
-            mode=ctrl.control.mode,
+            is_ws=ctrl.is_ws,
             load_weights=ctrl.control.load_weights,
-            valid_inputs=ctrl.input_valid,
+            valid_inputs=ctrl.control.valid,
         )
         drain = mod.software_drain(hw.col_outputs, hw.output_valid)
         verified = mod.host_verify(
@@ -665,6 +716,26 @@ class SystolicTest(absltest.TestCase):
         self.assertEqual(
             present_values(res_low.drain.actual_matrix),
             [mod.reference_matmul(_A0, _W0)],
+        )
+
+    # Mid-run global reset during OS execution also aborts and restarts cleanly.
+    os_jobs = [mod.MatmulJob(mod.SystolicMode.OS, _A0, _B0)]
+    os_abort = 6
+    os_horizon = os_abort + mod.workload_horizon(os_jobs)
+    for timing in (Timing.SYNC, Timing.ASYNC):
+      with self.subTest(case='mid_os_reset', timing=timing):
+        g_os = build_graph(
+            lambda: mod.systolic_system(
+                os_jobs, reset_stream=Stream.once(os_abort)
+            ),
+            timing=timing,
+        )
+        c_os = check_clocks(g_os)
+        res_os = Scheduler.run_graph(g_os, horizon=os_horizon, clocks=c_os)
+        self.assertEqual(present_values(res_os.verified), [True])
+        self.assertEqual(
+            present_values(res_os.drain.actual_matrix),
+            [mod.reference_matmul(_A0, _B0)],
         )
 
   def test_kahn_semantics_matches_sync_results(self):
@@ -742,7 +813,11 @@ class SystolicTest(absltest.TestCase):
         [
             ('control.mode', 'base'),
             ('control.load_weights', 'base'),
+            ('control.valid', 'base'),
+            ('is_ws', 'base'),
+            ('drive', 'base'),
             ('input_valid', 'base'),
+            ('col_valid', 'base'),
             ('fetch_job', 'base'),
         ],
     )
@@ -771,12 +846,16 @@ class SystolicTest(absltest.TestCase):
         [('verified', 'clock(software_drain/matrix_ready)')],
     )
 
-    # Corner PE `pe_3_3` has its unused East/South shift_reg registers pruned.
+    # Verify coalesced PE register counts (`pe_0_0` owns the single
+    # `os_clear_reg`; `pe_1_1` reuses it; `pe_3_3` prunes `pipe_reg`).
     pe00 = clks.scope_subgraph('systolic_array/pe_0_0')
+    pe11 = clks.scope_subgraph('systolic_array/pe_1_1')
     pe33 = clks.scope_subgraph('systolic_array/pe_3_3')
-    self.assertLen([n for n in pe00.nodes if n.op == 'fby'], 2)
-    self.assertLen([n for n in pe00.nodes if n.op == 'shift_reg'], 2)
-    self.assertLen([n for n in pe33.nodes if n.op == 'fby'], 2)
+    self.assertLen([n for n in pe00.nodes if n.op == 'fby'], 3)
+    self.assertLen([n for n in pe00.nodes if n.op == 'shift_reg'], 1)
+    self.assertLen([n for n in pe11.nodes if n.op == 'fby'], 2)
+    self.assertLen([n for n in pe11.nodes if n.op == 'shift_reg'], 1)
+    self.assertLen([n for n in pe33.nodes if n.op == 'fby'], 1)
     self.assertEmpty([n for n in pe33.nodes if n.op == 'shift_reg'])
     self.assertEqual(
         [(p.name, p.clock_expr) for p in pe33.signature.outputs[:2]],
