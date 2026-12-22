@@ -1804,17 +1804,13 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
     static_map[key] = aligned_s
     return aligned_s
 
-  def make_latch(
-      curr: Stream,
-      sel: Stream,
-      selector: WhenSelector,
-      act_rst: Stream | None,
-      curr_clk: Clock,
-  ) -> Stream:
-    # Compositional 1-step reset latch: holds an ancestor reset firing on an
-    # inactive tick until the very next tick where `selector` is active.
-    if sel.is_one_periodic:
-      return emit_when(sel, curr, selector)
+  def needs_reset_latch(
+      curr: Stream, sel: Stream, selector: WhenSelector, is_const_bool: bool
+  ) -> bool:
+    # Bypass the latch when `sel` is constant or `curr` is a constant boolean
+    # (possibly under `when`/`whennot` gates), where held == curr on every tick.
+    if sel.is_one_periodic or is_const_bool:
+      return False
     # Initial-state bypass: if `sel` is an `fby` reset directly by `curr` whose
     # constant initial tag matches `selector`, `step` is guaranteed active on
     # every tick where `curr` fires, so no pending latch register is needed.
@@ -1831,7 +1827,18 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
             )
         )
     ):
-      return emit_when(sel, curr, selector)
+      return False
+    return True
+
+  def make_latch(
+      curr: Stream,
+      sel: Stream,
+      selector: WhenSelector,
+      act_rst: Stream | None,
+      curr_clk: Clock,
+  ) -> Stream:
+    # Compositional 1-step reset latch: holds an ancestor reset firing on an
+    # inactive tick until the very next tick where `selector` is active.
     held = Stream()
     latch_node = lowered.add_node(
         op='reset_latch',
@@ -1892,6 +1899,12 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
           curr_clk = _sclk(src)
     if curr_clk == target_clk:
       return curr
+    # Compute once before stepping: emitted `when` nodes keep empty `inputs`
+    # until `resolve_pending_nodes()`, so step 2+ cannot re-unwrap `curr`.
+    is_const_bool = False
+    if latch:
+      is_const_curr, const_curr_val = lowered.const_value(curr)
+      is_const_bool = is_const_curr and isinstance(const_curr_val, bool)
     rel_steps = _require_relative_steps(curr_clk, target_clk)
     for step in rel_steps:
       next_clk = curr_clk.on(step)
@@ -1900,14 +1913,15 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
       if out is None:
         raw_sel, ws = step_selector_stream(step, curr_clk)
         sel = align(raw_sel, curr_clk, latch=False)
+        need_latch = latch and needs_reset_latch(curr, sel, ws, is_const_bool)
         act_rst = (
             activation_const(curr_clk, False)
-            if latch and curr_clk != BASE_CLOCK
+            if need_latch and curr_clk != BASE_CLOCK
             else None
         )
         prev_len = len(lowered.nodes)
         with CapturedEnv(arms=clock_arms(curr_clk)).restore():
-          if latch:
+          if need_latch:
             out = make_latch(curr, sel, ws, act_rst, curr_clk)
           else:
             out = emit_when(sel, curr, ws)

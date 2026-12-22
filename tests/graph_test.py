@@ -3365,6 +3365,81 @@ class GraphTest(absltest.TestCase):
             expected_pe,
         )
 
+    # 7. Nested `when`-gated constant-bool resets prune and unlift
+    # `static_stream` in `optimize_graph` (for `False`), and bypass
+    # `reset_latch` (without dead activation chains) across 2+ subclock steps
+    # in `lower_resets` (both `False` and `True`).
+    for const_val, expected in (
+        (False, [11, 0, 0, 0, 22, 33]),
+        (True, [11, 0, 0, 0, 11, 11]),
+    ):
+
+      def nested_const_reset_prog(val=const_val):
+        c1 = Stream.on_base([True, False, True, True, True, True])
+        c2 = Stream.on_base([True, True, False, True, True, True])
+        c3 = Stream.on_base([True, True, True, False, True, True])
+        c2_on_c1 = psyre.when(c1, c2)
+        c3_on_c2 = psyre.when(c2_on_c1, psyre.when(c1, c3))
+        r1 = psyre.when(c1, val)
+        r2 = psyre.when(c2_on_c1, r1)
+        r3 = psyre.when(c3_on_c2, r2)
+        with match(c1) as m1:
+          with case(True):
+            with reset(r1):
+              with match(c2_on_c1) as m2:
+                with case(True):
+                  with reset(r2):
+                    with match(c3_on_c2) as m3:
+                      with case(True):
+                        with reset(r3):
+                          m3.out = counter(start=1) + Stream(
+                              [10, 20, 30, 40, 50]
+                          )
+                      with case(False):
+                        m3.out = 0
+                    m2.out = m3.out
+                with case(False):
+                  m2.out = 0
+              m1.out = m2.out
+          with case(False):
+            m1.out = 0
+        return m1.out
+
+      for sem in (Timing.SYNC, Timing.ASYNC):
+        with self.subTest(nested_const_reset_val=const_val, sem=sem):
+          g_raw = build_graph(
+              nested_const_reset_prog, timing=sem, optimize=False
+          )
+          g_opt = build_graph(
+              nested_const_reset_prog, timing=sem, optimize=True
+          )
+          if not const_val:
+            cnt_raw = next(n for n in g_raw.nodes if n.op == 'counter')
+            cnt_opt = next(n for n in g_opt.nodes if n.op == 'counter')
+            self.assertLess(len(cnt_opt.resets), len(cnt_raw.resets))
+            self.assertEmpty(
+                [n for n in g_opt.nodes if n.is_static_stream()]
+            )
+          lowered_raw = lower_resets(g_raw, check_clocks(g_raw))
+          self.assertEmpty([n for n in lowered_raw.nodes if n.is_reset_latch()])
+          # Ensure bypassed latches do not emit dead synthetic nodes.
+          used_ids = {lowered_raw.output.id}
+          for n in lowered_raw.nodes:
+            used_ids.update(s.id for s in n.inputs)
+            used_ids.update(s.id for s in n.resets)
+          dead_synth = [
+              n
+              for n in lowered_raw.nodes[len(g_raw.nodes) :]
+              if n.output.id not in used_ids
+          ]
+          self.assertEmpty(dead_synth)
+          got = Scheduler.run_graph(lowered_raw, horizon=6)
+          self.assertEqual(got, expected)
+          self.assertEqual(
+              got,
+              Scheduler.run_graph(g_opt, horizon=6, clocks=check_clocks(g_opt)),
+          )
+
   def test_node_scope_tracking_queries_cloning_and_pruning(self):
     # Verify public top-level re-exports.
     for sym in (

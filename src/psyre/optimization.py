@@ -1045,19 +1045,9 @@ def _factor_switch_guard(
 
 
 def _is_const_false_reset_stream(graph: Graph, r_s: Stream) -> bool:
-  """Returns True when `r_s` is constant `False` or `when(sel, False)`."""
-  r_val = graph.const_bool(r_s)
-  if r_val is not None and not r_val:
-    return True
-  prod = graph.producer(r_s)
-  if (
-      prod is not None
-      and prod.is_primitive('when', 'whennot')
-      and len(prod.inputs) >= 2
-  ):
-    in_val = graph.const_bool(prod.inputs[1])
-    return in_val is not None and not in_val
-  return False
+  """Returns True when `r_s` is constant `False` under `when`/`whennot`."""
+  val = graph.const_bool(graph.unwrap_when(r_s))
+  return val is not None and not val
 
 
 def _prune_trailing_const_false_resets(
