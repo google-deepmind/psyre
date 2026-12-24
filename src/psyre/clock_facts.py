@@ -14,9 +14,10 @@
 """Polynomial-time relational clock fact database (`ClockFacts`).
 
 Provides canonical value-erased clock keys (`StepKey`, `ClockKey`) and the
-zero-dependency `ClockFacts` solver discharging relational clock predicates via
-union-find congruence closure and compositional inclusion, exclusion, and
-partition proving.
+zero-dependency `ClockFacts` coordinator running four cooperating engines in a
+deterministic fixed-point loop (`structure -> offsets -> periodics ->
+diff_graph`), delegating the offset, periodic, and difference-constraint
+engines to `clock_offsets`, `clock_periodics`, and `clock_diff_graph`.
 """
 
 from __future__ import annotations
@@ -27,17 +28,34 @@ import dataclasses
 from typing import Any
 
 # pylint: disable=g-importing-member,g-multiple-import
+from psyre.clock_diff_graph import close_diff_graph
+from psyre.clock_offsets import OffsetFact, saturate_offsets
+from psyre.clock_periodics import (
+    PeriodicFact,
+    are_periodic_disjoint,
+    saturate_periodics,
+)
 from psyre.clock_predicates import (
     ClockContradictionError,
     ClockPredicate,
     ClockRef,
     EqPredicate,
     ExclusivePredicate,
+    PeriodicPredicate,
+    SynchronizablePredicate,
 )
 from psyre.common import (
     BOOL_TRUE_VALUES,
     WhenSelector,
     tag_sort_key,
+)
+from psyre.payload import (
+    validate_non_negative_int,
+)
+from psyre.periodic_clock import (
+    ALWAYS_FALSE,
+    ALWAYS_TRUE,
+    PeriodicWord,
 )
 
 # pylint: enable=g-importing-member,g-multiple-import
@@ -181,7 +199,7 @@ NEVER_CLOCK_KEY = ClockKey(steps=(NEVER_STEP_KEY,))
 
 
 # ---------------------------------------------------------------------------
-# Polynomial-Time `ClockFacts` Solver (Zero SMT / External Deps)
+# Ordering Helpers
 # ---------------------------------------------------------------------------
 
 
@@ -221,12 +239,19 @@ def _has_disjoint_step(steps: list[tuple[ClockKey, StepKey]]) -> bool:
   return False
 
 
+# ---------------------------------------------------------------------------
+# `ClockFacts` Coordinator (Zero SMT / External Deps)
+# ---------------------------------------------------------------------------
+
+
 class ClockFacts:
   """Polynomial-time relational clock fact database and prover.
 
-  Discharges relational clock predicates over canonical value-erased
-  `ClockKey`s using union-find congruence closure and compositional inclusion,
-  exclusion, and partition proving.
+  Coordinates four engines in a sequential fixed-point loop (`saturate()`):
+    1. Structure & congruence (`eq`, `>>`, self-exclusion, disjoint siblings).
+    2. Offsets (`clock_offsets.saturate_offsets`).
+    3. Periodics (`clock_periodics.saturate_periodics`).
+    4. Difference constraints (`clock_diff_graph.close_diff_graph`).
   """
 
   def __init__(self) -> None:
@@ -235,10 +260,29 @@ class ClockFacts:
     self._subclocks: set[tuple[ClockKey, ClockKey]] = set()
     self._exclusives: set[tuple[ClockKey, ClockKey]] = set()
     self._partitions: dict[tuple[ClockKey, tuple[ClockKey, ...]], None] = {}
+    # Reset-scoped raw difference-constraint edges:
+    #   ns[rst][(u, v)] -> min w such that ∀t in epoch. #_t(v) - #_t(u) <= w
+    #   st[rst][(u, v)] -> min w such that ∀t in epoch. #_t(v) - #_{t-1}(u) <= w
+    self._raw_diff_ns_by_rst: dict[
+        tuple[int, ...], dict[tuple[ClockKey, ClockKey], int]
+    ] = {(): {}}
+    self._raw_diff_st_by_rst: dict[
+        tuple[int, ...], dict[tuple[ClockKey, ClockKey], int]
+    ] = {(): {}}
+    self._dist_ns_by_rst: dict[
+        tuple[int, ...], dict[ClockKey, dict[ClockKey, int]]
+    ] = {}
+    self._dist_st_by_rst: dict[
+        tuple[int, ...], dict[ClockKey, dict[ClockKey, int]]
+    ] = {}
+    self._offsets: set[OffsetFact] = set()
+    self._periodics: set[PeriodicFact] = set()
     # Saturated representative-keyed query indexes.
     self._subclock_adj: dict[ClockKey, set[ClockKey]] = {}
     self._anc_cache: dict[ClockKey, set[ClockKey]] = {}
     self._known_excl_reps: set[tuple[ClockKey, ClockKey]] = set()
+    self._offsets_by_target: dict[ClockKey, list[OffsetFact]] = {}
+    self._periodics_by_target: dict[ClockKey, list[PeriodicFact]] = {}
     self._excl_cache: dict[tuple[ClockKey, ClockKey], bool] = {}
     self._dirty: bool = False
     self._register(BASE_CLOCK_KEY)
@@ -349,6 +393,154 @@ class ClockFacts:
       self._partitions[entry] = None
       self._dirty = True
 
+  def _add_diff_ns(
+      self,
+      u: ClockKey,
+      v: ClockKey,
+      w: int,
+      *,
+      reset_ids: tuple[int, ...] = (),
+  ) -> bool:
+    """Adds non-strict difference constraint `#_t(v) - #_t(u) <= w`."""
+    self._register(u)
+    self._register(v)
+    rst = tuple(reset_ids)
+    table = self._raw_diff_ns_by_rst.setdefault(rst, {})
+    prev = table.get((u, v))
+    if prev is None or w < prev:
+      table[(u, v)] = w
+      self._dirty = True
+      return True
+    return False
+
+  def _add_diff_st(
+      self,
+      u: ClockKey,
+      v: ClockKey,
+      w: int,
+      *,
+      reset_ids: tuple[int, ...] = (),
+  ) -> bool:
+    """Records a strict difference constraint `#_t(v) - #_{t-1}(u) <= w`."""
+    rst = tuple(reset_ids)
+    table = self._raw_diff_st_by_rst.setdefault(rst, {})
+    changed = False
+    prev = table.get((u, v))
+    if prev is None or w < prev:
+      table[(u, v)] = w
+      self._dirty = True
+      changed = True
+    if self._add_diff_ns(u, v, w, reset_ids=rst):
+      changed = True
+    return changed
+
+  def _add_synchronizable(
+      self,
+      producer: ClockKey,
+      consumer: ClockKey,
+      *,
+      bound: int | None = None,
+      strict: bool = False,
+      reset_ids: tuple[int, ...] = (),
+  ) -> bool:
+    """Records precedence and optional bounded backlog (`bound >= 0`)."""
+    changed = self._add_diff_ns(producer, consumer, 0, reset_ids=reset_ids)
+    if bound is not None and self._add_diff_ns(
+        consumer, producer, bound, reset_ids=reset_ids
+    ):
+      changed = True
+    if strict and self._add_diff_st(producer, consumer, 0, reset_ids=reset_ids):
+      changed = True
+    return changed
+
+  def _record_offset_fact(self, fact: OffsetFact) -> bool:
+    """Registers a positive-stage `OffsetFact` and its derived diff bounds."""
+    if fact in self._offsets:
+      return False
+    self._offsets.add(fact)
+    if not fact.on.is_base:
+      self.add_subclock(fact.source, fact.on)
+      self.add_subclock(fact.target, fact.on)
+    self._add_synchronizable(
+        fact.source,
+        fact.target,
+        bound=fact.stages,
+        strict=True,
+        reset_ids=fact.reset_ids,
+    )
+    # Strict precedence (`#_{t-1}(source) >= #_t(target)`) holds globally
+    # across resets because resets flush delayed tokens to False.
+    if fact.reset_ids:
+      self._add_synchronizable(
+          fact.source, fact.target, strict=True, reset_ids=()
+      )
+    self._dirty = True
+    return True
+
+  def add_offset(
+      self,
+      source: ClockKey,
+      target: ClockKey,
+      stages: int,
+      *,
+      on: ClockKey = BASE_CLOCK_KEY,
+      reset_ids: tuple[int, ...] = (),
+  ) -> None:
+    """Records an exact `stages`-tick offset on `(on, reset_ids)`."""
+    validate_non_negative_int(stages, 'offset stages')
+    self._register(source)
+    self._register(target)
+    self._register(on)
+    if not on.is_base:
+      self.add_subclock(source, on)
+      self.add_subclock(target, on)
+    if stages == 0:
+      self._union(source, target)
+      return
+    self._record_offset_fact(
+        OffsetFact(
+            source=source,
+            target=target,
+            stages=stages,
+            on=on,
+            reset_ids=tuple(reset_ids),
+        )
+    )
+
+  def _record_periodic_fact(self, fact: PeriodicFact) -> bool:
+    """Registers a `PeriodicFact` and its derived subclock/eq/offset facts."""
+    if fact in self._periodics:
+      return False
+    self._periodics.add(fact)
+    self.add_subclock(fact.target, fact.on)
+    if fact.word == ALWAYS_FALSE:
+      self._union(fact.target, NEVER_CLOCK_KEY)
+    elif fact.word == ALWAYS_TRUE:
+      self._union(fact.target, fact.on)
+    elif (shift_k := fact.word.pure_left_shift) is not None and shift_k >= 1:
+      self.add_offset(
+          fact.on, fact.target, shift_k, on=fact.on, reset_ids=fact.reset_ids
+      )
+    self._dirty = True
+    return True
+
+  def add_periodic(
+      self,
+      target: ClockKey,
+      word: PeriodicWord,
+      *,
+      on: ClockKey = BASE_CLOCK_KEY,
+      reset_ids: tuple[int, ...] = (),
+  ) -> None:
+    """Records a static periodicity fact on `(on, reset_ids)`."""
+    self._register(target)
+    self._register(on)
+    self._record_periodic_fact(
+        PeriodicFact(
+            target=target, word=word, on=on, reset_ids=tuple(reset_ids)
+        )
+    )
+
   def add_predicate(
       self,
       pred: ClockPredicate,
@@ -357,17 +549,45 @@ class ClockFacts:
       reset_ids: tuple[int, ...] = (),
   ) -> None:
     """Ingests a resolved `ClockPredicate` into this fact database."""
-    del reset_ids
+    rst = tuple(reset_ids)
     if isinstance(pred, EqPredicate):
       self.add_eq(resolve_key(pred.lhs), resolve_key(pred.rhs))
     elif isinstance(pred, ExclusivePredicate):
       self.add_exclusive(*(resolve_key(c) for c in pred.clocks))
-    else:
-      raise TypeError(
-          f'Unsupported ClockPredicate type: {type(pred).__name__}.'
+    elif isinstance(pred, SynchronizablePredicate):
+      self._add_synchronizable(
+          resolve_key(pred.producer),
+          resolve_key(pred.consumer),
+          bound=pred.bound,
+          strict=pred.strict,
+          reset_ids=rst,
       )
+    elif isinstance(pred, PeriodicPredicate):
+      self.add_periodic(
+          resolve_key(pred.target),
+          pred.word,
+          on=resolve_key(pred.within),
+          reset_ids=rst,
+      )
+    else:
+      raise TypeError(f'Unknown ClockPredicate type: {type(pred).__name__}.')
 
   # --- Fixed-Point Saturation ---
+
+  @staticmethod
+  def _bfs_subclocks(
+      start: ClockKey, adj: dict[ClockKey, set[ClockKey]]
+  ) -> set[ClockKey]:
+    """Returns all subclock ancestors reachable from `start` via `adj`."""
+    seen: set[ClockKey] = {start}
+    q: collections.deque[ClockKey] = collections.deque([start])
+    while q:
+      cur = q.popleft()
+      for nxt in adj.get(cur, ()):
+        if nxt not in seen:
+          seen.add(nxt)
+          q.append(nxt)
+    return seen
 
   def _saturate_structure_and_congruence(self) -> bool:
     """Propagates self-exclusion, congruence, and disjoint-sibling collapse."""
@@ -417,36 +637,6 @@ class ClockFacts:
             changed = True
     return changed
 
-  @staticmethod
-  def _bfs_subclocks(
-      start: ClockKey, adj: dict[ClockKey, set[ClockKey]]
-  ) -> set[ClockKey]:
-    """Returns all subclock ancestors reachable from `start` via `adj`."""
-    seen: set[ClockKey] = {start}
-    q: collections.deque[ClockKey] = collections.deque([start])
-    while q:
-      cur = q.popleft()
-      for nxt in adj.get(cur, ()):
-        if nxt not in seen:
-          seen.add(nxt)
-          q.append(nxt)
-    return seen
-
-  def _close_subclock_antisymmetry(self) -> bool:
-    """Merges mutually subclocked representatives (`a <= b` and `b <= a`)."""
-    adj: dict[ClockKey, set[ClockKey]] = collections.defaultdict(set)
-    for sub, sup in self._subclocks:
-      rs, rp = self._find_raw(sub), self._find_raw(sup)
-      if rs != rp:
-        adj[rs].add(rp)
-    reach = {start: self._bfs_subclocks(start, adj) for start in adj}
-    merged = False
-    for u, u_anc in reach.items():
-      for v in u_anc:
-        if u != v and u in reach.get(v, ()) and self._union(u, v):
-          merged = True
-    return merged
-
   def _rebuild_query_indexes(self) -> None:
     """Rebuilds canonicalized lookup tables after saturation."""
     sub_adj: dict[ClockKey, set[ClockKey]] = collections.defaultdict(set)
@@ -458,18 +648,83 @@ class ClockFacts:
         pair_key(self._find_raw(a), self._find_raw(b))
         for a, b in self._exclusives
     }
+    offs_by_tgt: dict[ClockKey, list[OffsetFact]] = collections.defaultdict(
+        list
+    )
+    for of in self._offsets:
+      offs_by_tgt[self._find_raw(of.target)].append(of)
+    for facts_list in offs_by_tgt.values():
+      facts_list.sort(
+          key=lambda f: (
+              clock_sort_key(self._find_raw(f.source)),
+              clock_sort_key(self._find_raw(f.on)),
+              f.reset_ids,
+              f.stages,
+              clock_sort_key(f.source),
+              clock_sort_key(f.target),
+              clock_sort_key(f.on),
+          )
+      )
+    self._offsets_by_target = dict(offs_by_tgt)
+    pers_by_tgt: dict[ClockKey, list[PeriodicFact]] = collections.defaultdict(
+        list
+    )
+    for pf in self._periodics:
+      pers_by_tgt[self._find_raw(pf.target)].append(pf)
+    for pfacts_list in pers_by_tgt.values():
+      pfacts_list.sort(
+          key=lambda f: (
+              clock_sort_key(self._find_raw(f.on)),
+              f.reset_ids,
+              f.word.prefix,
+              f.word.period,
+              clock_sort_key(f.target),
+              clock_sort_key(f.on),
+          )
+      )
+    self._periodics_by_target = dict(pers_by_tgt)
 
   def saturate(self) -> None:
-    """Saturates all engines to a fixed point and checks contradictions."""
+    """Runs `structure -> offsets -> periodics -> diff_graph` to a fixed point."""
     if not self._dirty:
       return
     self._excl_cache.clear()
     self._anc_cache.clear()
     while True:
       changed = self._saturate_structure_and_congruence()
-      if self._close_subclock_antisymmetry():
+      off_changed, by_src = saturate_offsets(
+          self._offsets,
+          find_raw=self._find_raw,
+          union=self._union,
+          record_offset=self._record_offset_fact,
+          never_key=NEVER_CLOCK_KEY,
+      )
+      changed = changed or off_changed
+      if saturate_periodics(
+          self._offsets,
+          self._periodics,
+          by_src,
+          find_raw=self._find_raw,
+          union=self._union,
+          add_subclock=self.add_subclock,
+          add_synchronizable=self._add_synchronizable,
+          record_offset=self._record_offset_fact,
+          record_periodic=self._record_periodic_fact,
+          clock_sort_key_fn=clock_sort_key,
+      ):
         changed = True
-      if not changed:
+      dist_ns, dist_st, diff_merged = close_diff_graph(
+          self._subclocks,
+          self._raw_diff_ns_by_rst,
+          self._raw_diff_st_by_rst,
+          find_raw=self._find_raw,
+          union=self._union,
+          base_key=BASE_CLOCK_KEY,
+          never_key=NEVER_CLOCK_KEY,
+      )
+      self._dist_ns_by_rst = dist_ns
+      self._dist_st_by_rst = dist_st
+      if not (changed or diff_merged):
         break
     self._rebuild_query_indexes()
     self._dirty = False
@@ -503,8 +758,6 @@ class ClockFacts:
       return cached
     visited: set[ClockKey] = set()
     queue: collections.deque[ClockKey] = collections.deque()
-    # Walk unregistered structural prefixes once until reaching a registered
-    # key; registered keys already carry `(ck, ck.parent())` in `_subclock_adj`.
     cur: ClockKey | None = start
     while cur is not None:
       rc = self._rep(cur)
@@ -553,7 +806,7 @@ class ClockFacts:
       _depth: int = 0,
       _visiting: set[tuple[ClockKey, ClockKey]] | None = None,
   ) -> bool:
-    """True iff `exclusive(a, b)` is proven by compositional rules."""
+    """True iff `exclusive(a, b)` is proven by the 5 compositional rules."""
     self._ensure_saturated()
     ra = self._rep(a)
     rb = self._rep(b)
@@ -577,6 +830,27 @@ class ClockFacts:
 
     visiting.add(pair)
     try:
+      # Rule 1: Uniform `offset` invariance (`offset(s1, a, k)` and
+      # `offset(s2, b, k)` on equal `(on, reset_ids)` => `exclusive(s1, s2)`).
+      if _depth < _MAX_PARTITION_DEPTH:
+        offs_a = self._offsets_by_target.get(ra, ())
+        offs_b = self._offsets_by_target.get(rb, ())
+        for oa in offs_a:
+          r_on_a = self._find_raw(oa.on)
+          for ob in offs_b:
+            if (
+                oa.stages == ob.stages
+                and oa.reset_ids == ob.reset_ids
+                and r_on_a == self._find_raw(ob.on)
+                and self.are_exclusive(
+                    oa.source,
+                    ob.source,
+                    _depth=_depth + 1,
+                    _visiting=visiting,
+                )
+            ):
+              return _ret(True)
+
       anc_a = self._subclock_ancestors(ra)
       anc_b = self._subclock_ancestors(rb)
       # Rule 2: Subclock monotonicity against known exclusive pairs.
@@ -590,6 +864,22 @@ class ClockFacts:
       for pa, sa in steps_a:
         for pb, sb in steps_b:
           if pa == pb and sa.is_disjoint_from(sb):
+            return _ret(True)
+      # Rule 4: Disjoint periodic words on shared `(on, reset_ids)`.
+      per_a: list[PeriodicFact] = []
+      for xa in anc_a:
+        per_a.extend(self._periodics_by_target.get(xa, ()))
+      per_b: list[PeriodicFact] = []
+      for xb in anc_b:
+        per_b.extend(self._periodics_by_target.get(xb, ()))
+      for pfa in per_a:
+        r_on_a = self._find_raw(pfa.on)
+        for pfb in per_b:
+          if (
+              pfa.reset_ids == pfb.reset_ids
+              and r_on_a == self._find_raw(pfb.on)
+              and are_periodic_disjoint(pfa.word, pfb.word)
+          ):
             return _ret(True)
       # Rule 5: Partition case-splitting modulo `eq` (skip `base`).
       if _depth < _MAX_PARTITION_DEPTH:
@@ -649,6 +939,161 @@ class ClockFacts:
             return True
     return False
 
+  def _precedes(
+      self,
+      earlier: ClockKey,
+      later: ClockKey,
+      *,
+      reset_ids: tuple[int, ...] = (),
+  ) -> bool:
+    """True iff `∀t. #_t(earlier) >= #_t(later)` is proven in `reset_ids`."""
+    self._ensure_saturated()
+    re = self._rep(earlier)
+    rl = self._rep(later)
+    if re == rl or rl.is_never or re.is_base:
+      return True
+    dist_ns = self._dist_ns_by_rst.get(tuple(reset_ids))
+    if dist_ns is not None:
+      w = dist_ns.get(re, {}).get(rl)
+      if w is not None and w <= 0:
+        return True
+    return self.is_subclock(rl, re)
+
+  def _strictly_precedes(
+      self,
+      earlier: ClockKey,
+      later: ClockKey,
+      *,
+      reset_ids: tuple[int, ...] = (),
+  ) -> bool:
+    """True iff strict `∀t. #_{t-1}(earlier) >= #_t(later)` is proven."""
+    self._ensure_saturated()
+    re = self._rep(earlier)
+    rl = self._rep(later)
+    if rl.is_never:
+      return True
+    dist_st = self._dist_st_by_rst.get(tuple(reset_ids))
+    if dist_st is None:
+      return False
+    w = dist_st.get(re, {}).get(rl)
+    return w is not None and w <= 0
+
+  def synchronization_bound(
+      self,
+      producer: ClockKey,
+      consumer: ClockKey,
+      *,
+      reset_ids: tuple[int, ...] = (),
+  ) -> tuple[int, int, bool] | None:
+    """Returns proven `(min_lag, max_bound, strict)` for `producer -> consumer`."""
+    self._ensure_saturated()
+    rp = self._rep(producer)
+    rc = self._rep(consumer)
+    if rp == rc:
+      return (0, 0, rp.is_never)
+    rst = tuple(reset_ids)
+    dist_ns = self._dist_ns_by_rst.get(rst)
+    if dist_ns is None:
+      return None
+    upper = dist_ns.get(rc, {}).get(rp)
+    lower_neg = dist_ns.get(rp, {}).get(rc)
+    if upper is None or lower_neg is None:
+      return None
+    strict = self._strictly_precedes(rp, rc, reset_ids=rst)
+    return (-lower_neg, upper, strict)
+
+  def get_offset(
+      self,
+      source: ClockKey,
+      target: ClockKey,
+      *,
+      on: ClockKey | None = None,
+      reset_ids: tuple[int, ...] | None = None,
+      stages: int | None = None,
+  ) -> OffsetFact | None:
+    """Returns a proven `OffsetFact` from `source` to `target`, or `None`."""
+    if stages is not None and stages < 0:
+      return None
+    self._ensure_saturated()
+    rs = self._rep(source)
+    rt = self._rep(target)
+    r_on_req = None if on is None else self._rep(on)
+    eff_on = BASE_CLOCK_KEY if r_on_req is None else r_on_req
+    eff_rst = () if reset_ids is None else reset_ids
+    if rs == rt:
+      if not eff_on.is_base and not self.is_subclock(rs, eff_on):
+        return None
+      if stages is None or stages == 0:
+        return OffsetFact(
+            source=rs, target=rt, stages=0, on=eff_on, reset_ids=eff_rst
+        )
+      if rs.is_never:
+        return OffsetFact(
+            source=rs, target=rt, stages=stages, on=eff_on, reset_ids=eff_rst
+        )
+      return None
+    best: OffsetFact | None = None
+    for fact in self._offsets_by_target.get(rt, ()):
+      if (
+          self._find_raw(fact.source) == rs
+          and (r_on_req is None or self._find_raw(fact.on) == r_on_req)
+          and (reset_ids is None or fact.reset_ids == reset_ids)
+          and (stages is None or fact.stages == stages)
+      ):
+        if stages is not None:
+          return fact
+        if best is None or (fact.stages, fact.reset_ids) < (
+            best.stages,
+            best.reset_ids,
+        ):
+          best = fact
+    return best
+
+  def get_periodic(
+      self,
+      target: ClockKey,
+      *,
+      on: ClockKey | None = None,
+      reset_ids: tuple[int, ...] | None = None,
+      word: PeriodicWord | None = None,
+  ) -> PeriodicFact | None:
+    """Returns a proven `PeriodicFact` for `target`, or `None`."""
+    self._ensure_saturated()
+    rt = self._rep(target)
+    r_on_req = None if on is None else self._rep(on)
+    eff_rst = () if reset_ids is None else reset_ids
+    if rt.is_never and (word is None or word == ALWAYS_FALSE):
+      return PeriodicFact(
+          target=rt,
+          word=ALWAYS_FALSE,
+          on=BASE_CLOCK_KEY if r_on_req is None else r_on_req,
+          reset_ids=eff_rst,
+      )
+    if (
+        r_on_req is not None
+        and rt == r_on_req
+        and (word is None or word == ALWAYS_TRUE)
+    ):
+      return PeriodicFact(
+          target=rt, word=ALWAYS_TRUE, on=r_on_req, reset_ids=eff_rst
+      )
+    if (
+        r_on_req is None
+        and rt.is_base
+        and (word is None or word == ALWAYS_TRUE)
+    ):
+      return PeriodicFact(
+          target=rt, word=ALWAYS_TRUE, on=BASE_CLOCK_KEY, reset_ids=eff_rst
+      )
+    for pf in self._periodics_by_target.get(rt, ()):
+      if (
+          (r_on_req is None or self._find_raw(pf.on) == r_on_req)
+          and (reset_ids is None or pf.reset_ids == reset_ids)
+          and (word is None or pf.word == word)
+      ):
+        return pf
+    return None
+
   def verify_predicate(
       self,
       pred: ClockPredicate,
@@ -657,8 +1102,8 @@ class ClockFacts:
       reset_ids: tuple[int, ...] = (),
   ) -> tuple[bool, str]:
     """Checks whether `pred` is statically proven by this fact database."""
-    del reset_ids
     self._ensure_saturated()
+    rst = tuple(reset_ids)
     if isinstance(pred, EqPredicate):
       a, b = resolve_key(pred.lhs), resolve_key(pred.rhs)
       ok = self.are_equal(a, b)
@@ -673,4 +1118,45 @@ class ClockFacts:
                 f'Cannot prove {pred}: {keys[i]} and {keys[j]} may coincide.',
             )
       return True, ''
-    raise TypeError(f'Unsupported ClockPredicate type: {type(pred).__name__}.')
+    if isinstance(pred, SynchronizablePredicate):
+      a, b = resolve_key(pred.producer), resolve_key(pred.consumer)
+      if pred.bound is None:
+        ok = (
+            self._strictly_precedes(a, b, reset_ids=rst)
+            if pred.strict
+            else self._precedes(a, b, reset_ids=rst)
+        )
+        return ok, '' if ok else f'Cannot prove {pred}.'
+      info = self.synchronization_bound(a, b, reset_ids=rst)
+      if info is None:
+        return False, f'Cannot prove {pred}: no synchronization bound proven.'
+      min_lag, upper, strict = info
+      if min_lag < 0:
+        return (
+            False,
+            (
+                f'Cannot prove {pred}: precedence unproved '
+                f'(min_lag {min_lag} < 0).'
+            ),
+        )
+      if upper > pred.bound:
+        return (
+            False,
+            (
+                f'Cannot prove {pred}: proven backlog {upper} > '
+                f'bound={pred.bound}.'
+            ),
+        )
+      if pred.strict and not strict:
+        return (
+            False,
+            f'Cannot prove {pred}: strict precedence unproved.',
+        )
+      return True, ''
+    if isinstance(pred, PeriodicPredicate):
+      t = resolve_key(pred.target)
+      on_k = resolve_key(pred.within)
+      pf = self.get_periodic(t, on=on_k, reset_ids=rst, word=pred.word)
+      ok = pf is not None
+      return ok, '' if ok else f'Cannot prove {pred}.'
+    raise TypeError(f'Unknown ClockPredicate type: {type(pred).__name__}.')

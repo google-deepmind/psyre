@@ -24,12 +24,16 @@ from psyre.clock_facts import (
     StepKey,
 )
 from psyre.clock_predicates import (
+    BASE_CLOCK_REF,
     ClockContradictionError,
     EqPredicate,
     ExclusivePredicate,
+    PeriodicPredicate,
+    SynchronizablePredicate,
     on,
 )
 from psyre.common import WhenSelector, tag_key
+from psyre.periodic_clock import ALWAYS_TRUE, P
 from psyre.stream import Stream
 
 # pylint: enable=g-importing-member,g-multiple-import
@@ -72,7 +76,6 @@ class ClockFactsCoreTest(absltest.TestCase):
     self.assertEqual(str(b_true), 'on(b)')
     self.assertEqual(str(b_false), 'on(~b)')
 
-    # Mixing `is_boolean=True` and `is_boolean=False` is not disjoint.
     s_tag1 = StepKey(
         selector_id=7,
         selector=WhenSelector(is_boolean=False, values=frozenset({tag_key(1)})),
@@ -109,7 +112,6 @@ class ClockFactsCoreTest(absltest.TestCase):
     c1 = BASE_CLOCK_KEY.on(_step(1, label='a'))
     c2 = BASE_CLOCK_KEY.on(_step(2, label='b'))
     s3 = _step(3, label='c')
-    # Equal-length union deterministically keeps the smaller sort key.
     db.add_eq(c2, c1)
     self.assertEqual(db.find(c2), c1)
     c1_c, c2_c = c1.on(s3), c2.on(s3)
@@ -118,15 +120,12 @@ class ClockFactsCoreTest(absltest.TestCase):
     self.assertTrue(db.are_equal(c1_c, c2_c))
     self.assertEqual(db.eq_class_members(c1_c), frozenset({c1_c, c2_c}))
 
-    # Subclock antisymmetry implies equality; derived disjoint sibling
-    # contradiction collapses to NEVER (and fails against BASE).
     x = BASE_CLOCK_KEY.on(_step(10, label='x'))
     y = BASE_CLOCK_KEY.on(_step(11, label='y'))
     db.add_subclock(x, y)
     db.add_subclock(y, x)
     self.assertTrue(db.are_equal(x, y))
 
-    # 0-branch and 1-branch partitions are consistent with `is_partition`.
     p0 = BASE_CLOCK_KEY.on(_step(12, label='p0'))
     db.add_partition(p0)
     self.assertTrue(db.are_equal(p0, NEVER_CLOCK_KEY))
@@ -135,7 +134,6 @@ class ClockFactsCoreTest(absltest.TestCase):
     self.assertTrue(db.are_equal(p1, x))
     self.assertNotIn((p1, (x,)), db._partitions)  # pylint: disable=protected-access
 
-    # Unregistered descendant walks structural prefixes cleanly.
     unreg = c2_c.on(_step(99, label='u'))
     self.assertTrue(db.is_subclock(unreg, c1))
 
@@ -147,7 +145,9 @@ class ClockFactsCoreTest(absltest.TestCase):
       db_eb.saturate()
     db_disj = ClockFacts()
     db_disj.add_subclock(BASE_CLOCK_KEY, c1)
-    db_disj.add_subclock(BASE_CLOCK_KEY, c1.parent().on(c1.steps[0].negate()))
+    db_disj.add_subclock(
+        BASE_CLOCK_KEY, BASE_CLOCK_KEY.on(c1.steps[0].negate())
+    )
     with self.assertRaises(ClockContradictionError):
       db_disj.saturate()
 
@@ -183,26 +183,414 @@ class ClockFactsCoreTest(absltest.TestCase):
     self.assertFalse(db.are_exclusive(keys[0][0], keys[1][0]))
     self.assertTrue(db.are_exclusive(keys[0][0], keys[0][1]))
 
-  def test_add_and_verify_structural_predicates(self):
+  def test_offset_and_periodic_congruence_chaining_and_subtraction(self):
     db = ClockFacts()
+    c_in = ClockKey(steps=(_step(1, label='in'),))
+    s_west = ClockKey(steps=(_step(10, label='west'),))
+    s_north = ClockKey(steps=(_step(11, label='north'),))
+    s_mid = ClockKey(steps=(_step(12, label='mid'),))
+    s_2 = ClockKey(steps=(_step(13, label='two'),))
+    s_diff_rst = ClockKey(steps=(_step(14, label='diff_rst'),))
+
+    db.add_offset(c_in, s_west, 1)
+    db.add_offset(c_in, s_north, 1)
+    db.add_offset(c_in, s_mid, 1)
+    db.add_offset(s_mid, s_2, 1)
+    db.add_offset(c_in, s_diff_rst, 1, reset_ids=(99,))
+
+    self.assertTrue(db.are_equal(s_west, s_north))
+    self.assertTrue(db.are_equal(s_west, s_mid))
+    self.assertFalse(db.are_equal(s_west, s_diff_rst))
+    off2 = db.get_offset(c_in, s_2)
+    self.assertIsNotNone(off2)
+    self.assertEqual(off2.stages, 2)
+
+    d1 = ClockKey(steps=(_step(15, label='d1'),))
+    d3 = ClockKey(steps=(_step(16, label='d3'),))
+    db.add_offset(c_in, d1, 1)
+    db.add_offset(c_in, d3, 3)
+    sub_off = db.get_offset(d1, d3)
+    self.assertIsNotNone(sub_off)
+    self.assertEqual(sub_off.stages, 2)
+
+    p1 = ClockKey(steps=(_step(20, label='p1'),))
+    p2 = ClockKey(steps=(_step(21, label='p2'),))
+    p3 = ClockKey(steps=(_step(22, label='p3'),))
+    p_in = ClockKey(steps=(_step(23, label='p_in'),))
+    db.add_periodic(p1, P('(tf)*'))
+    db.add_periodic(p2, P('(tf)*'))
+    db.add_periodic(p3, P('(tf)*'), reset_ids=(7,))
+    db.add_periodic(p_in, P('(tf)*'), on=p1)
+    self.assertTrue(db.are_equal(p1, p2))
+    self.assertFalse(db.are_equal(p1, p3))
+    pf_flat = db.get_periodic(p_in, on=BASE_CLOCK_KEY)
+    self.assertIsNotNone(pf_flat)
+    self.assertEqual(pf_flat.word, P('(tf3)*'))
+
+  def test_offset_and_periodic_exclusivity_and_always_true_under_reset(self):
+    db, _, c_vsup, _, _, c_right1, _, _ = _make_3pump_db()
+    d_right1 = ClockKey(steps=(_step(50, label='d_right1'),))
+    stutter = ClockKey(steps=(_step(51, label='stutter'),))
+    db.add_offset(c_right1, d_right1, 1)
+    db.add_offset(c_vsup, stutter, 1)
+    self.assertTrue(db.are_exclusive(d_right1, stutter))
+    self.assertFalse(db.are_exclusive(c_right1, stutter))
+
+    q0 = BASE_CLOCK_KEY.on(_step(60, label='q0'))
+    q1 = BASE_CLOCK_KEY.on(_step(61, label='q1'))
+    db.add_periodic(q0, P('(tf)*'))
+    db.add_periodic(q1, P('(ft)*'))
+    self.assertTrue(db.are_exclusive(q0, q1))
+
+    c_once = BASE_CLOCK_KEY.on(_step(62, label='once'))
+    c_dead = c_once.on(_step(63, label='dead'))
+    db.add_periodic(c_once, P('t(f)*'))
+    db.add_periodic(c_dead, P('f(t)*'), on=c_once)
+    self.assertTrue(db.are_equal(c_dead, NEVER_CLOCK_KEY))
+
+    # `ALWAYS_TRUE` is 1-periodic, so `target == on` holds even under resets.
+    r_base = BASE_CLOCK_KEY.on(_step(64, label='r_base'))
+    r_sub = BASE_CLOCK_KEY.on(_step(65, label='r_sub'))
+    r_par = BASE_CLOCK_KEY.on(_step(66, label='r_par'))
+    db.add_periodic(r_base, ALWAYS_TRUE, reset_ids=(9,))
+    db.add_periodic(r_sub, ALWAYS_TRUE, on=r_par, reset_ids=(9,))
+    self.assertTrue(db.are_equal(r_base, BASE_CLOCK_KEY))
+    self.assertTrue(db.are_equal(r_sub, r_par))
+
+  def test_offset_subclocks_never_on_and_get_offset_soundness(self):
+    ka = BASE_CLOCK_KEY.on(_step(1, label='a'))
+    kb = BASE_CLOCK_KEY.on(_step(2, label='b'))
+    ke = BASE_CLOCK_KEY.on(_step(3, label='e'))
+
+    db = ClockFacts()
+    db.add_offset(ka, kb, 1, on=ke)
+    self.assertTrue(db.is_subclock(ka, ke))
+    self.assertTrue(db.is_subclock(kb, ke))
+    # `get_offset` fast paths require `src <= on` (no `src == (f)*` shortcut).
+    self.assertIsNone(db.get_offset(BASE_CLOCK_KEY, BASE_CLOCK_KEY, on=ke))
+    self.assertIsNone(
+        db.get_offset(
+            BASE_CLOCK_KEY, NEVER_CLOCK_KEY, on=NEVER_CLOCK_KEY, stages=1
+        )
+    )
+    self.assertEqual(db.get_offset(ka, ka, on=ke).stages, 0)
+
+    # Empty `on` collapses both source and target to `NEVER_CLOCK_KEY`.
+    db_nev = ClockFacts()
+    db_nev.add_offset(ka, kb, 1, on=NEVER_CLOCK_KEY)
+    self.assertTrue(db_nev.are_equal(ka, NEVER_CLOCK_KEY))
+    self.assertTrue(db_nev.are_equal(kb, NEVER_CLOCK_KEY))
+
+    db_bad = ClockFacts()
+    db_bad.add_offset(BASE_CLOCK_KEY, kb, 0, on=NEVER_CLOCK_KEY)
+    with self.assertRaises(ClockContradictionError):
+      db_bad.saturate()
+
+  def test_diff_constraints_periodic_bounds_and_contradictions(self):
+    db = ClockFacts()
+    a = ClockKey(steps=(_step(1, label='a'),))
+    b = ClockKey(steps=(_step(2, label='b'),))
+    c = ClockKey(steps=(_step(3, label='c'),))
+    # pylint: disable=protected-access
+    db._add_synchronizable(a, b, bound=2, strict=False)
+    db._add_synchronizable(b, c, bound=3, strict=True)
+    self.assertTrue(db._precedes(a, b))
+    self.assertFalse(db._strictly_precedes(a, b))
+    self.assertTrue(db._strictly_precedes(b, c))
+    self.assertTrue(db._strictly_precedes(a, c))
+    self.assertEqual(db.synchronization_bound(a, c), (0, 5, True))
+
+    # Antisymmetry: precedes(x, y) & precedes(y, x) => eq(x, y).
+    x = ClockKey(steps=(_step(10, label='x'),))
+    y = ClockKey(steps=(_step(11, label='y'),))
+    db._add_synchronizable(x, y)
+    db._add_synchronizable(y, x)
+    self.assertTrue(db.are_equal(x, y))
+
+    # Periodic causal and buffer derivation.
+    c_end = ClockKey(steps=(_step(12, label='end'),))
+    c_next = ClockKey(steps=(_step(13, label='next'),))
+    db.add_periodic(c_end, P('f2(tf2)*'))
+    db.add_periodic(c_next, P('f3(tf2)*'))
+    self.assertTrue(db._strictly_precedes(c_end, c_next))
+    self.assertEqual(db.synchronization_bound(c_end, c_next), (0, 1, True))
+
+    # Negative cycle contradiction raises ClockContradictionError.
+    bad = ClockFacts()
+    u = ClockKey(steps=(_step(20, label='u'),))
+    v = ClockKey(steps=(_step(21, label='v'),))
+    bad._add_diff_ns(u, v, -1)
+    bad._add_diff_ns(v, u, -1)
+    with self.assertRaises(ClockContradictionError):
+      bad.saturate()
+    # pylint: enable=protected-access
+
+  def test_self_offset_cycles_and_strict_contradictions(self):
+    ka = BASE_CLOCK_KEY.on(_step(1, label='a'))
+    kb = BASE_CLOCK_KEY.on(_step(2, label='b'))
+    kd = BASE_CLOCK_KEY.on(_step(3, label='d'))
+    ke = BASE_CLOCK_KEY.on(_step(4, label='e'))
+
+    db = ClockFacts()
+    db.add_offset(ka, ka, 1)
+    db.add_offset(ka, kd, 2)
+    db.saturate()
+    self.assertTrue(db.are_equal(ka, NEVER_CLOCK_KEY))
+    self.assertTrue(db.are_equal(kd, NEVER_CLOCK_KEY))
+
+    db_per_bad = ClockFacts()
+    db_per_bad.add_offset(ka, ka, 1)
+    db_per_bad.add_periodic(ka, P('(tf)*'))
+    with self.assertRaises(ClockContradictionError):
+      db_per_bad.saturate()
+
+    db_sub_dead = ClockFacts()
+    db_sub_dead.add_offset(ka, ka, 1, on=ke)
+    db_sub_dead.add_periodic(ka, P('(tf)*'), on=ke)
+    db_sub_dead.saturate()
+    self.assertTrue(db_sub_dead.are_equal(ka, NEVER_CLOCK_KEY))
+
+    db_cyc = ClockFacts()
+    db_cyc.add_offset(ka, kb, 1)
+    db_cyc.add_offset(kb, ka, 1)
+    db_cyc.add_offset(ka, kd, 2)
+    db_cyc.saturate()
+    self.assertTrue(db_cyc.are_equal(ka, NEVER_CLOCK_KEY))
+    self.assertTrue(db_cyc.are_equal(kb, NEVER_CLOCK_KEY))
+    self.assertTrue(db_cyc.are_equal(kd, NEVER_CLOCK_KEY))
+
+    # pylint: disable=protected-access
+    db_sb = ClockFacts()
+    db_sb._add_synchronizable(BASE_CLOCK_KEY, BASE_CLOCK_KEY, strict=True)
+    with self.assertRaises(ClockContradictionError):
+      db_sb.saturate()
+
+    db_st_neg = ClockFacts()
+    db_st_neg._add_synchronizable(ka, kb, strict=True)
+    db_st_neg._add_diff_ns(kb, kd, -1)
+    with self.assertRaises(ClockContradictionError):
+      db_st_neg.saturate()
+    # pylint: enable=protected-access
+
+  def test_reset_scoped_bounds_strict_closure_and_verify_predicate(self):
+    a = Stream(True, name='a')
+    b = Stream(True, name='b')
+    c = Stream(True, name='c')
+    ka = BASE_CLOCK_KEY.on(_step(a.id, label='a'))
+    kb = BASE_CLOCK_KEY.on(_step(b.id, label='b'))
+    kc = BASE_CLOCK_KEY.on(_step(c.id, label='c'))
+    ref_map = {BASE_CLOCK_REF: BASE_CLOCK_KEY, on(a): ka, on(b): kb, on(c): kc}
+    resolve = ref_map.__getitem__
+
+    db = ClockFacts()
+    db.add_subclock(kc, kb)
+    db.add_offset(ka, kb, 1, on=BASE_CLOCK_KEY, reset_ids=(99,))
+    self.assertEqual(
+        db.synchronization_bound(ka, kb, reset_ids=(99,)), (0, 1, True)
+    )
+    self.assertIsNone(db.synchronization_bound(ka, kb))
+    self.assertTrue(db._strictly_precedes(ka, kb))  # pylint: disable=protected-access
+    self.assertTrue(db._strictly_precedes(ka, kc))  # pylint: disable=protected-access
+    self.assertIsNone(db.get_offset(ka, kb, stages=1, reset_ids=()))
+    self.assertIsNotNone(db.get_offset(ka, kb, stages=1, reset_ids=(99,)))
+    # Separate reset scope inherits global subclocks without leaking rst=(99,).
+    db._add_synchronizable(kb, kc, reset_ids=(42,))  # pylint: disable=protected-access
+    self.assertIsNone(db.synchronization_bound(ka, kb, reset_ids=(42,)))
+
+    # Non-associative strict composition deterministically proves `a < d`.
+    db_fw = ClockFacts()
+    kd = BASE_CLOCK_KEY.on(_step(4, label='d'))
+    # pylint: disable=protected-access
+    db_fw._add_diff_ns(ka, kb, -1)
+    db_fw._add_diff_ns(kb, ka, 1)
+    db_fw._add_synchronizable(kc, kb, bound=1)
+    db_fw._add_synchronizable(kc, kd, strict=True)
+    self.assertTrue(db_fw._strictly_precedes(ka, kd))
+    # pylint: enable=protected-access
+
+    # `verify_predicate` with the 4 internal predicate dataclasses.
+    db_v = ClockFacts()
+    db_v.add_predicate(
+        SynchronizablePredicate(on(a), on(b), bound=2), resolve
+    )
+    db_v.add_predicate(
+        SynchronizablePredicate(on(b), on(c), strict=True), resolve
+    )
+    db_v.add_predicate(PeriodicPredicate(on(a), P('(tf)*')), resolve)
+    self.assertTrue(
+        db_v.verify_predicate(
+            SynchronizablePredicate(on(a), on(c), strict=True), resolve
+        )[0]
+    )
+    self.assertTrue(
+        db_v.verify_predicate(
+            SynchronizablePredicate(on(a), on(c)), resolve
+        )[0]
+    )
+    self.assertTrue(
+        db_v.verify_predicate(PeriodicPredicate(on(a), P('(tf)*')), resolve)[0]
+    )
+    ok_bad, msg = db_v.verify_predicate(
+        SynchronizablePredicate(on(a), on(b), bound=1), resolve
+    )
+    self.assertFalse(ok_bad)
+    self.assertIn('backlog 2 > bound=1', msg)
+    ok_rev, msg_rev = db_v.verify_predicate(
+        SynchronizablePredicate(on(b), on(a), bound=2), resolve
+    )
+    self.assertFalse(ok_rev)
+    self.assertIn('min_lag -2 < 0', msg_rev)
+    db_v.add_predicate(EqPredicate(on(a), on(a)), resolve)
+    self.assertTrue(
+        db_v.verify_predicate(EqPredicate(on(a), on(a)), resolve)[0]
+    )
+    self.assertFalse(
+        db_v.verify_predicate(EqPredicate(on(a), on(b)), resolve)[0]
+    )
+    self.assertFalse(
+        db_v.verify_predicate(ExclusivePredicate((on(a), on(b))), resolve)[0]
+    )
+
+  def test_never_and_reset_scoped_offset_periodic_edge_cases(self):
     a = Stream(True, name='a')
     b = Stream(True, name='b')
     ka = BASE_CLOCK_KEY.on(_step(a.id, label='a'))
-    kna = BASE_CLOCK_KEY.on(_step(a.id, negated=True, label='a'))
     kb = BASE_CLOCK_KEY.on(_step(b.id, label='b'))
-    ref_map = {on(a): ka, ~on(a): kna, on(b): kb}
+    ref_map = {BASE_CLOCK_REF: BASE_CLOCK_KEY, on(a): ka, on(b): kb}
 
-    db.add_predicate(EqPredicate(on(b), ~on(a)), ref_map.__getitem__)
+    db_rst = ClockFacts()
+    db_rst.add_offset(BASE_CLOCK_KEY, ka, 1, reset_ids=(99,))
+    db_rst.add_offset(BASE_CLOCK_KEY, ka, 2, reset_ids=(99,))
+    db_rst.saturate()
+    self.assertTrue(db_rst.are_equal(ka, NEVER_CLOCK_KEY))
+    self.assertEqual(
+        db_rst.get_offset(BASE_CLOCK_KEY, ka, reset_ids=(99,)).stages, 1
+    )
+    self.assertIsNotNone(
+        db_rst.get_offset(BASE_CLOCK_KEY, ka, reset_ids=(99,), stages=2)
+    )
+    self.assertEqual(
+        db_rst.get_periodic(BASE_CLOCK_KEY, reset_ids=(99,)).reset_ids, (99,)
+    )
+    db_rst.add_periodic(kb, P('(tf)*'), reset_ids=(99,))
+    db_rst.add_periodic(kb, P('(ft)*'), reset_ids=(99,))
+    with self.assertRaises(ClockContradictionError):
+      db_rst.saturate()
+
+    db_back = ClockFacts()
+    db_back.add_periodic(ka, P('(tf)*'))
+    db_back.add_offset(ka, kb, 1)
+    db_back.add_eq(kb, NEVER_CLOCK_KEY)
+    with self.assertRaises(ClockContradictionError):
+      db_back.saturate()
+
+    db_nev = ClockFacts()
+    db_nev.add_eq(ka, NEVER_CLOCK_KEY)
+    db_nev.add_eq(kb, NEVER_CLOCK_KEY)
+    self.assertEqual(db_nev.synchronization_bound(ka, kb), (0, 0, True))
     self.assertTrue(
-        db.verify_predicate(
-            ExclusivePredicate((on(a), on(b))), ref_map.__getitem__
+        db_nev.verify_predicate(
+            SynchronizablePredicate(on(a), on(b), bound=1, strict=True),
+            ref_map.__getitem__,
         )[0]
     )
-    ok_bad, msg = db.verify_predicate(
-        EqPredicate(on(a), on(b)), ref_map.__getitem__
-    )
-    self.assertFalse(ok_bad)
-    self.assertIn('Cannot prove', msg)
+    self.assertIsNotNone(db_nev.get_offset(ka, kb, stages=2))
+    self.assertIsNone(db_nev.get_offset(ka, ka, stages=-1))
+
+    kc = BASE_CLOCK_KEY.on(_step(30, label='c'))
+    db_nev._add_synchronizable(ka, kb)  # pylint: disable=protected-access
+    self.assertTrue(db_nev._precedes(kc, kc.on(_step(31, label='s'))))  # pylint: disable=protected-access
+
+    # Reset-scoped derived periodic offsets propagate global strict precedence,
+    # and multi-word reset scopes saturate/sort deterministically.
+    db_per = ClockFacts()
+    db_per.add_periodic(ka, P('(tf)*'), reset_ids=(99,))
+    db_per.add_periodic(kb, P('f(tf)*'), reset_ids=(99,))
+    self.assertTrue(db_per._strictly_precedes(ka, kb))  # pylint: disable=protected-access
+
+    for words_a in ((P('t(f)*'), P('(tf)*')), (P('(tf)*'), P('t(f)*'))):
+      db_multi = ClockFacts()
+      for w in words_a:
+        db_multi.add_periodic(ka, w, reset_ids=(99,))
+      db_multi.add_periodic(kb, P('(ft)*'), reset_ids=(99,))
+      self.assertIsNotNone(
+          db_multi.get_offset(ka, kb, reset_ids=(99,), stages=1)
+      )
+      self.assertEqual(
+          db_multi.get_periodic(ka, reset_ids=(99,)).word, P('(tf)*')
+      )
+
+    db_det = ClockFacts()
+    db_det.add_periodic(ka, P('(tf)*'), on=kc, reset_ids=(99,))
+    db_det.add_periodic(ka, P('(tfff)*'), on=BASE_CLOCK_KEY)
+    self.assertEqual(db_det.get_periodic(ka).on, BASE_CLOCK_KEY)
+
+    # Universal bounds (`NEVER -> kb`, `km -> BASE`).
+    km = ClockKey(root='?m')
+    db_pnev = ClockFacts()
+    # pylint: disable=protected-access
+    db_pnev._add_synchronizable(NEVER_CLOCK_KEY, kb)
+    db_pnev._add_synchronizable(km, BASE_CLOCK_KEY)
+    self.assertTrue(db_pnev.are_equal(kb, NEVER_CLOCK_KEY))
+    self.assertTrue(db_pnev.are_equal(km, BASE_CLOCK_KEY))
+
+    db_dom_sp = ClockFacts()
+    db_dom_sp._add_synchronizable(km, kb, strict=True)
+    self.assertTrue(db_dom_sp._strictly_precedes(BASE_CLOCK_KEY, kb))
+    # pylint: enable=protected-access
+
+    # Offset congruence & sibling-stage `NEVER` propagation under resets.
+    for stages_b in (1, 2):
+      db_c = ClockFacts()
+      db_c.add_offset(kc, ka, 1, reset_ids=(99,))
+      db_c.add_offset(kc, kb, stages_b, reset_ids=(99,))
+      db_c.add_eq(ka, NEVER_CLOCK_KEY)
+      self.assertTrue(db_c.are_equal(kb, NEVER_CLOCK_KEY))
+
+    db_sub_coll = ClockFacts()
+    db_sub_coll.add_offset(kc, ka, 3, reset_ids=(99,))
+    db_sub_coll.add_offset(kc, kb, 2, reset_ids=(99,))
+    db_sub_coll.add_offset(kc, ka, 1, reset_ids=(99,))
+    self.assertTrue(db_sub_coll.are_equal(kb, NEVER_CLOCK_KEY))
+
+  def test_query_index_order_and_periodic_offset_prefixes(self):
+    ks1 = BASE_CLOCK_KEY.on(_step(1, label='s1'))
+    ks2 = BASE_CLOCK_KEY.on(_step(2, label='s2'))
+    kt1 = BASE_CLOCK_KEY.on(_step(3, label='t1'))
+    kt2 = BASE_CLOCK_KEY.on(_step(4, label='t2'))
+
+    off_results = []
+    per_results = []
+    for order in (
+        ((ks1, kt1), (ks2, kt2)),
+        ((ks2, kt2), (ks1, kt1)),
+    ):
+      db_off = ClockFacts()
+      for src, tgt in order:
+        db_off.add_offset(src, tgt, 1)
+      db_off.add_eq(ks1, ks2)
+      db_off.add_eq(kt1, kt2)
+      off_results.append(db_off.get_offset(ks1, kt1, stages=1))
+
+      db_per = ClockFacts()
+      for _, tgt in order:
+        db_per.add_periodic(tgt, P('(tf)*'))
+      db_per.add_eq(kt1, kt2)
+      per_results.append(db_per.get_periodic(kt1))
+
+    self.assertEqual(off_results[0], off_results[1])
+    self.assertEqual(per_results[0], per_results[1])
+
+    for w1, w2 in (
+        (P('f(tf)*'), P('f3(tf)*')),
+        (P('t(ft)*'), P('f2t(ft)*')),
+    ):
+      db = ClockFacts()
+      db.add_periodic(ks1, w1)
+      db.add_periodic(ks2, w2)
+      fact = db.get_offset(ks1, ks2, stages=2)
+      self.assertIsNotNone(fact)
+      self.assertEqual(fact.stages, 2)
 
 
 if __name__ == '__main__':
