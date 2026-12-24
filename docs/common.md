@@ -219,7 +219,7 @@ executed under `Domain.SCOTT` in [`psyre.scott`](scott.md).
 - `prepare_*` argument normalizers: `prepare_when`, `prepare_whennot`,
   `prepare_merge`, `prepare_switch`, `prepare_fby`, `prepare_pre`,
   `prepare_morph`, `prepare_post`, `prepare_buffer`, `prepare_auto`,
-  `prepare_shift_reg`,
+  `prepare_shift`,
   `prepare_current`, `prepare_counter`, `prepare_prefix_sum`, `prepare_scan`.
 
 ### Stage-1 Contexts, Scopes & Control Records
@@ -270,7 +270,7 @@ or `async_primitives`):
 
 `auto`, `buffer`, `counter`, `current`, `fby`, `ifthenelse`, `is_`, `is_not`,
 `merge`, `morph`, `pack_stream`, `post`, `pre`, `prefix_sum`, `scan`,
-`shift_reg`, `switch`, `to_bool`, `to_float`, `to_int`, `unpack_stream`, `when`,
+`shift`, `switch`, `to_bool`, `to_float`, `to_int`, `unpack_stream`, `when`,
 `whennot`.
 
 ## See Also

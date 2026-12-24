@@ -672,7 +672,7 @@ class RuntimeEngine:
     ) -> bool:
       if driver.tick != ctrl_bound - 1 or node.id not in self._in_step_out:
         return False
-      if node.is_primitive('shift_reg'):
+      if node.is_primitive('shift'):
         return node.kwargs.get('stages', 1) > 0
       if node.is_primitive('buffer') and len(node.inputs) >= 3:
         ordering = node.kwargs.get('ordering', 'legacy')
@@ -715,7 +715,7 @@ class RuntimeEngine:
           node
       ):
         return (node.inputs[0],)
-      if node.is_primitive('shift_reg') or (
+      if node.is_primitive('shift') or (
           node.is_primitive('buffer') and len(node.inputs) >= 3
       ):
         return (*node.rate_inputs(), *node.resets)
@@ -1098,7 +1098,7 @@ class RuntimeEngine:
           await _NEXT_TICK
         await step_func(o_port, *in_ports, **kwargs)
     track_in_step = self._timing is Timing.ASYNC and node.is_primitive(
-        'buffer', 'shift_reg'
+        'buffer', 'shift'
     )
     agen = step_func(o_port, *in_ports, **kwargs)
     try:

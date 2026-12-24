@@ -25,17 +25,17 @@ Instantaneous dependencies are read from
 alone defaults to `Domain.KAHN`):
 
 - **Cycle-breaking (delayed) edges**: `pre(x)` (`inputs[0]`), the recursive
-  tail of `fby(init, x)` (`inputs[1:]`), positive-stage `shift_reg(x, stages)`
+  tail of `fby(init, x)` (`inputs[1:]`), positive-stage `shift(x, stages)`
   (`stages >= 1`), concrete Moore `buffer(x, i_p, o_p, *, ordering='moore')`
   data port `0`, and `auto(x, ...)` data port `0` whenever its inferred
-  [`BufferPlan`](periodic_clock.md#clock-adapting-auto--shift_reg) is
-  cycle-breaking (`kind='shift_reg'` or `'moore'` FIFO; its `base_clock`
+  [`BufferPlan`](periodic_clock.md#clock-adapting-auto--shift) is
+  cycle-breaking (`kind='shift'` or `'moore'` FIFO; its `base_clock`
   selectors/resets remain instantaneous) in both domains; under `Domain.SCOTT`,
   also the data input of `post(x)` (`inputs[0]`).
 - **Instantaneous edges (do *not* break cycles)**: `fby`'s initial value
   (`inputs[0]`), all enclosing `resets` (including those of `post`), the data
   input of `post` under `Domain.KAHN`, `when`, `whennot`, `merge`, `switch`,
-  `current`, `morph`, `ifthenelse`, `shift_reg(..., stages=0)`, concrete
+  `current`, `morph`, `ifthenelse`, `shift(..., stages=0)`, concrete
   `'legacy'` / `'mealy'` `buffer` (and predicate ports `1`/`2` of concrete
   `'moore'` `buffer`), non-cycle-breaking `auto` (`'wire'` or `'mealy'` FIFO),
   and all combinational/sequential user nodes (in both domains, including step

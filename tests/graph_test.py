@@ -2959,7 +2959,7 @@ class GraphTest(absltest.TestCase):
                 'name',
             ],
         ),
-        (psyre.shift_reg, ['i_stream', 'stages', 'name']),
+        (psyre.shift, ['i_stream', 'stages', 'name']),
         (psyre.current, ['b', 'i', 'default', 'name']),
     ):
       self.assertEqual(list(inspect.signature(fn).parameters), params)

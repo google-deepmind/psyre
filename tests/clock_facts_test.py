@@ -42,7 +42,7 @@ from psyre.common import (
     merge,
     psyre_comb,
     reset,
-    shift_reg,
+    shift,
     tag_key,
     to_bool,
     when,
@@ -633,8 +633,8 @@ class ExtractGraphFactsTest(absltest.TestCase):
       end = Stream([False, False, True, False], period=[False], name='end')
       next_start = fby(False, end, name='next_start')
       x = Stream([1, 2, 3, 4], name='x')
-      s1 = shift_reg(x, stages=1, name='s1')
-      s2 = shift_reg(x, stages=1, name='s2')
+      s1 = shift(x, stages=1, name='s1')
+      s2 = shift(x, stages=1, name='s2')
       tag = counter(0, name='tag')
       p0 = tag == 0
       p1 = tag == 1
@@ -691,13 +691,13 @@ class ExtractGraphFactsTest(absltest.TestCase):
 
   def test_extract_graph_facts_edge_cases_and_guards(self):
     @psyre_comb
-    def shift_reg(x):  # pylint: disable=redefined-outer-name
+    def shift(x):  # pylint: disable=redefined-outer-name
       return x
 
     def prog():
       x = Stream(name='x')
       eos = Stream(name='eos')
-      user_s = shift_reg(x)
+      user_s = shift(x)
       eq_list = x == [0, 0]
       cnt = counter(0, name='cnt')
       eq_zero = cnt == 0
@@ -821,9 +821,9 @@ class ExtractGraphFactsTest(absltest.TestCase):
       ab = a & b
       ab.name = 'ab'
       x_ab = when(ab, Stream(1), name='x_ab')
-      sh_derived = shift_reg(x_ab, stages=1, name='sh_derived')
-      sh_ill = shift_reg(Stream(name='base_x'), stages=1, name='sh_ill')
-      sh0 = shift_reg(x_ab, stages=0, name='sh0')
+      sh_derived = shift(x_ab, stages=1, name='sh_derived')
+      sh_ill = shift(Stream(name='base_x'), stages=1, name='sh_ill')
+      sh0 = shift(x_ab, stages=0, name='sh0')
       r_ext = Stream([False, True, False, False], name='r_ext')
       with reset(r_ext):
         rst_node = fby(0, Stream(1), name='rst_node')

@@ -105,7 +105,7 @@ from psyre.common import (
     pull_all,
     require_timing_and_domain,
     reset_stack,
-    shift_reg,
+    shift,
     when_selector_matches_const,
 )
 from psyre.graph import Graph, Node, NodeScope
@@ -910,7 +910,7 @@ def requires_clock_analysis(graph: Graph) -> bool:
     return True
   if graph.is_resets_lowered_for(Timing.ASYNC):
     return False
-  if any(n.is_positive_shift_reg() for n in graph.nodes):
+  if any(n.is_positive_shift() for n in graph.nodes):
     return True
   has_subclocks = any(
       n.is_primitive('when', 'whennot', 'buffer', 'merge') or n.arms
@@ -1396,18 +1396,18 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
       s_clk = _sclk(s)
       if s_clk != BASE_CLOCK:
         monomorphic_statics[s.id] = s_clk
-  subclock_shift_regs: set[int] = set()
+  subclock_shifts: set[int] = set()
   if timing is Timing.ASYNC:
     for n in graph.nodes:
       if (
-          n.is_positive_shift_reg()
+          n.is_positive_shift()
           and not n.arms
           and len(n.inputs) == 1
           and not graph.is_polymorphic_static(n.inputs[0])
       ):
         i_clk = _sclk(n.inputs[0])
         if i_clk != BASE_CLOCK:
-          subclock_shift_regs.add(n.id)
+          subclock_shifts.add(n.id)
   if not (
       needs_reset_lowering
       or node_static_inputs
@@ -1415,7 +1415,7 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
       or monomorphic_statics
       or subclock_currents
       or subclock_buffers
-      or subclock_shift_regs
+      or subclock_shifts
   ):
     graph.mark_resets_lowered(timing)
     return graph
@@ -1518,10 +1518,10 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
                   curr_s, BASE_CLOCK, curr_s_clk
               )
               cached_sr = Stream()
-              sr_step = get_primitive_step_func(Timing.ASYNC, 'shift_reg')
+              sr_step = get_primitive_step_func(Timing.ASYNC, 'shift')
               sr_nd = lowered.add_node(
-                  op='shift_reg',
-                  name='shift_reg',
+                  op='shift',
+                  name='shift',
                   output=cached_sr,
                   step_func=sr_step,
                   kwargs={'stages': stage_k},
@@ -1532,7 +1532,7 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
                   sr_nd, inputs=(lifted_sel, pres_sel), resets=sr_resets
               )
             else:
-              cached_sr = shift_reg(curr_s, stages=stage_k)
+              cached_sr = shift(curr_s, stages=stage_k)
           tag_synth(prev_len, BASE_CLOCK)
           sr_prod = lowered.producer(cached_sr)
           if sr_prod is not None:
@@ -1966,7 +1966,7 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
         else:
           new_inputs = cloned_node.inputs
           inputs_changed = False
-        if orig_node.id in subclock_shift_regs:
+        if orig_node.id in subclock_shifts:
           src_i = new_inputs[0]
           i_clk = _sclk(orig_node.inputs[0])
           lifted_i, present = lift_subclock_stream(src_i, BASE_CLOCK, i_clk)

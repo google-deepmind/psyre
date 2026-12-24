@@ -42,7 +42,7 @@ shares it immutably across all rendered expansion states:
   `ClockError` before layout.
 - **Causality cycles are rendered, not rejected**: Runs
   [`find_instantaneous_cycle(target_graph, clocks=clocks)`](analysis.md) so
-  cycle-breaking `shift_reg` and Moore `auto` nodes do not trigger
+  cycle-breaking `shift` and Moore `auto` nodes do not trigger
   false cycle highlights. Nodes and directed edges participating in a genuine
   instantaneous causality cycle are highlighted in red (`gui.STYLE_CYCLE`,
   `CAUSALITY_CYCLE=true` in hover tooltips) and are never elided into
@@ -123,13 +123,13 @@ without a live Python kernel:
 - **Operator glyphs & shapes**: Built-in `Stream` dunder operators map to math
   symbols (`×`, `∧`, `∨`, `⊕`, `¬`, `|·|`, `≤`, `=`, `≠`, `≥`, etc.). Counted
   `fby`/`pre`/`post`/`morph` nodes with `n > 1` append ` (n=k)` to the
-  right-hand side of their label (and `n=k` to tooltips), `shift_reg` renders as
+  right-hand side of their label (and `n=k` to tooltips), `shift` renders as
   a delay register labeled `<name> (k)` (with `stages=k` in tooltips), and
   `auto` clock-adapting nodes annotate their inferred
-  [`BufferPlan`](periodic_clock.md#clock-adapting-auto--shift_reg) above the
+  [`BufferPlan`](periodic_clock.md#clock-adapting-auto--shift) above the
   FIFO glyph (`(wire)`, `(sr:k)`, or `(L, moore|mealy)`) and in tooltips
   (`plan=...`). Primitive operators emit `gui.NodeShapeSpec` metadata for custom
-  SVG shapes (`fby`/`pre`/`shift_reg`, `post`, `when`, `whennot`,
+  SVG shapes (`fby`/`pre`/`shift`, `post`, `when`, `whennot`,
   `merge`/`switch`, double-bordered `current`, `ifthenelse`, `prefix_sum`,
   `auto`/`buffer`, `counter`, IEEE logic gates for `__and__` (`and_gate`),
   `__or__` (`or_gate`), and `__invert__` (`not_gate`) retaining `∧`/`∨`/`¬`
@@ -217,7 +217,7 @@ chord-aligned routing and tracks a constrained-edge DAG during emission:
   along the chord direction while keeping left-side input ports
   (`:w` / `:in{idx}:w`) and top selector ports (`:n` in LR, `:w` in TB) on
   forward consumers. IEEE logic gates (`and_gate`, `or_gate`, `not_gate`), `LR`
-  `merge`/`current` mux trapezoids, `LR` `shift_reg` tapered registers, and
+  `merge`/`current` mux trapezoids, `LR` `shift` tapered registers, and
   dashed feedback back-edges pin outgoing tails to `:e` (`LR`) or `:s` (`TB`)
   so they exit from the output side of nodes, glyphs, and collapsed boxes.
 - Each visible `fby`/`pre` node designates its lowest-ID forward same-cluster

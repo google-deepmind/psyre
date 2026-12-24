@@ -104,11 +104,11 @@ def _streams_differ(a: Sequence[Stream], b: Sequence[Stream]) -> bool:
 
 
 def _delayed_port(node: Node) -> int | None:
-  """Returns the delayed input port index for `fby`/`pre`/`shift_reg`, or None."""
+  """Returns the delayed input port index for `fby`/`pre`/`shift`, or None."""
   if node.is_primitive('fby'):
     return 1
   if node.is_primitive('pre') or (
-      node.is_primitive('shift_reg') and int(node.kwargs.get('stages', 1)) >= 1
+      node.is_primitive('shift') and int(node.kwargs.get('stages', 1)) >= 1
   ):
     return 0
   return None
@@ -137,7 +137,7 @@ def lower_arms(builder: Any) -> None:
   #      `when`/`whennot` (`when_cache`) and anchoring each subclocked stateful
   #      node with `base_false` when no reset carries its full arm depth.
   #   2. Delayed back-edges of `fby` (`inputs[1]`), `pre`, and positive-stage
-  #      `shift_reg` (`inputs[0]`), deferred until Pass 1 records `stream_steps`
+  #      `shift` (`inputs[0]`), deferred until Pass 1 records `stream_steps`
   #      for every node.
   #   3. Nested `ArmScope` condition alignment so `node.arms` stays synced with
   #      inner `merge` selector streams after `optimize_graph` folds.
@@ -439,7 +439,7 @@ def lower_arms(builder: Any) -> None:
   for node in initial_nodes:
     visit(node)
 
-  # Pass 2: lower delayed inputs of `fby`, `pre`, and `shift_reg(stages >= 1)`.
+  # Pass 2: lower delayed inputs of `fby`, `pre`, and `shift(stages >= 1)`.
   for node in initial_nodes:
     if not node.arms:
       continue

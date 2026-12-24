@@ -348,7 +348,7 @@ class StreamStepExpr(ClockExpr):
   def format_expr(self) -> str:
     sel = _format_stream_ref(self.selector)
     if self.delay_offset > 0:
-      sel = f'shift_reg({sel}, {self.delay_offset})'
+      sel = f'shift({sel}, {self.delay_offset})'
     return format_stream_step(
         sel,
         self.values,

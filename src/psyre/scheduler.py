@@ -729,7 +729,7 @@ class Scheduler:
         raise ClockError(
             'ASYNC execution with subclocked resets, static streams, '
             'current() inputs, buffer() predicates, auto() adapters, '
-            'shift_reg(), or clock constraints requires '
+            'shift(), or clock constraints requires '
             'clock analysis (pass clock_calculus=True to Scheduler.run() or '
             'clocks=... to Scheduler.run_graph()).'
         )

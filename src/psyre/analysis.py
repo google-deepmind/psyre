@@ -71,7 +71,7 @@ def _plan_base_control_streams(graph: Graph, plan: Any) -> tuple[Any, ...]:
   base_clk = getattr(plan, 'base_clock', None)
   if base_clk is None or getattr(base_clk, 'is_base', True):
     return ()
-  if plan.kind == 'shift_reg' and plan.out_left_shift > plan.in_left_shift:
+  if plan.kind == 'shift' and plan.out_left_shift > plan.in_left_shift:
     return ()
   seen: set[int] = set()
   out: list[Any] = []
@@ -218,8 +218,8 @@ def _find_nonpositive_delay_cycle(
   # `post` input edges maps every elementary `post`-containing cycle (`p >= 1`
   # `post` edges, length `L <= N`) with `(pre/fby) - post` delay `W <= 0`
   # strictly below 0 while keeping causal cycles (`W >= 1`) strictly positive
-  # and `post`-free cycles (such as `shift_reg` or cycle-breaking `buffer`
-  # loops) non-negative. `shift_reg` and cycle-breaking buffers contribute
+  # and `post`-free cycles (such as `shift` or cycle-breaking `buffer`
+  # loops) non-negative. `shift` and cycle-breaking buffers contribute
   # weight `0` because they emit `Absent` (nothing in `Timing.ASYNC`) rather
   # than a present token that `post` can consume.
   scale = num_nodes + 1

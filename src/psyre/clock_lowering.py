@@ -23,7 +23,7 @@ Psyre `Graph`s analyzed by `psyre.clock.check_clocks`:
   `merge`/`when` bridges, yielding standard well-clocked Psyre IR with zero
   remaining abstract unifiers.
 * `lower_buffers(graph, clocks)`: lowers explicit clock-adapting `auto(...)`
-  nodes into plain wires, `shift_reg(..., stages=k)`, or concrete 3-arg
+  nodes into plain wires, `shift(..., stages=k)`, or concrete 3-arg
   `buffer(..., i_p, o_p, size=L, ordering=...)` nodes according to
   `ClockAnalysis.buffer_plan(node)`.
 """
@@ -95,7 +95,7 @@ from psyre.common import (
     fby,
     get_primitive_step_func,
     merge,
-    shift_reg,
+    shift,
     whennot,
 )
 from psyre.graph import Graph, Node
@@ -439,7 +439,7 @@ class _LoweringHelper:
       if cached is None:
         sr_resets = self.resolve_reset_streams(eff_rst)
         with CapturedEnv(resets=sr_resets).restore():
-          cached = shift_reg(sel_s, stages=step.delay_offset)
+          cached = shift(sel_s, stages=step.delay_offset)
         self.shifted_sel_cache[key] = cached
       return cached, ws
     return self.static_repl.get(step.selector.id, step.selector), ws
@@ -1229,7 +1229,7 @@ def materialize_unifiers(
               'buffer',
               use_mat=use_mat,
           )
-        if prod is not None and prod.is_primitive('shift_reg'):
+        if prod is not None and prod.is_primitive('shift'):
           stages = int(prod.kwargs.get('stages', 1))
           if stages == 0:
             return materialize_clock(clocks.node_clock(prod))
@@ -1568,7 +1568,7 @@ def lower_buffers(
   * `'wire'` -> removes the `auto` node and aliases its output to its input
     (or emits a `static_stream` when adapting a polymorphic static stream onto
     a strict subclock).
-  * `'shift_reg'` -> rewrites into a concrete `shift_reg(in_s, stages=k)` node.
+  * `'shift'` -> rewrites into a concrete `shift(in_s, stages=k)` node.
   * `'fifo'` -> rewrites into a concrete 3-arg
     `buffer(in_s, i_p, o_p, size=L, ordering=...)` node with synthesized
     periodic/shifted predicate streams `i_p` and `o_p`.
@@ -1613,7 +1613,7 @@ def lower_buffers(
   helper = _LoweringHelper(graph, lowered, clocks)
 
   conc_buf_step = get_primitive_step_func(timing, 'buffer')
-  conc_sr_step = get_primitive_step_func(timing, 'shift_reg')
+  conc_sr_step = get_primitive_step_func(timing, 'shift')
 
   def _resolve_pred_on(
       target_clk: Clock,
@@ -1742,8 +1742,8 @@ def lower_buffers(
             wire_nodes.append((cloned_node, in_s))
           continue
 
-        if plan.kind == 'shift_reg':
-          cloned_node.op = 'shift_reg'
+        if plan.kind == 'shift':
+          cloned_node.op = 'shift'
           cloned_node.step_func = conc_sr_step
           cloned_node.kwargs = {'stages': plan.stages}
           cloned_node.is_stateful = True

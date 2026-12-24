@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Unit tests for `ClockExpr`, constraints, `shift_reg`, and equations."""
+"""Unit tests for `ClockExpr`, constraints, `shift`, and equations."""
 
 import enum
 import types
@@ -66,7 +66,7 @@ from psyre.common import (
     pre,
     psyre_node,
     reset,
-    shift_reg,
+    shift,
     when,
     whennot,
 )
@@ -311,10 +311,10 @@ class ClockExprTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, 'auto ordering'):
       build_graph(lambda: auto(counter(0), ordering='legacy'))
 
-  def test_shift_reg_sync_kahn_reset_and_cycle_breaking(self):
+  def test_shift_sync_kahn_reset_and_cycle_breaking(self):
     def basic_prog():
       x = counter(1)
-      return shift_reg(x, stages=0), shift_reg(x, stages=2)
+      return shift(x, stages=0), shift(x, stages=2)
 
     s0, s2 = Scheduler.run(basic_prog, horizon=6, timing=Timing.SYNC)
     self.assertEqual(s0, [1, 2, 3, 4, 5, 6])
@@ -327,13 +327,11 @@ class ClockExprTest(absltest.TestCase):
     self.assertEqual(k0, present_values(s0))
     self.assertEqual(k2, present_values(s2))
 
-    # `shift_reg(stages >= 1)` still requires clock analysis under ASYNC so
+    # `shift(stages >= 1)` still requires clock analysis under ASYNC so
     # `clock_calculus=False` cannot bypass shifted-clock checking.
     self.assertTrue(
         requires_clock_analysis(
-            build_graph(
-                lambda: shift_reg(counter(1), stages=2), optimize=False
-            )
+            build_graph(lambda: shift(counter(1), stages=2), optimize=False)
         )
     )
     with self.assertRaises(ClockError):
@@ -347,14 +345,14 @@ class ClockExprTest(absltest.TestCase):
     # in `with reset(False):`, SYNC and ASYNC agree cleanly.
     with self.assertRaises(ClockError):
       Scheduler.run(
-          lambda: fby(0, shift_reg(counter(1), stages=1)),
+          lambda: fby(0, shift(counter(1), stages=1)),
           horizon=4,
           timing=Timing.ASYNC,
       )
 
     def scoped_fby_sr():
       with reset(False):
-        return fby(0, shift_reg(counter(1), stages=1))
+        return fby(0, shift(counter(1), stages=1))
 
     s_fby = Scheduler.run(scoped_fby_sr, horizon=4, timing=Timing.SYNC)
     k_fby = Scheduler.run(scoped_fby_sr, horizon=4, timing=Timing.ASYNC)
@@ -363,7 +361,7 @@ class ClockExprTest(absltest.TestCase):
 
     # `ASYNC` consumer when `stages >= horizon` finishes via clean EOF.
     def short_horizon_prog():
-      return shift_reg(counter(1), stages=3) + 10
+      return shift(counter(1), stages=3) + 10
 
     s_short = Scheduler.run(
         short_horizon_prog, horizon=2, timing=Timing.SYNC
@@ -379,7 +377,7 @@ class ClockExprTest(absltest.TestCase):
       rst = Stream([False, False, False, True, False, False])
       x = counter(10)
       with reset(rst):
-        return shift_reg(x, stages=2)
+        return shift(x, stages=2)
 
     s_rst = Scheduler.run(reset_prog, horizon=6, timing=Timing.SYNC)
     self.assertEqual(s_rst, [Absent, Absent, 10, Absent, Absent, 13])
@@ -392,14 +390,14 @@ class ClockExprTest(absltest.TestCase):
     k_rst = Scheduler.run(reset_prog, horizon=6, timing=Timing.ASYNC)
     self.assertEqual(k_rst, present_values(s_rst))
 
-    # `shift_reg(stages >= 1)` breaks instantaneous cycles (also in `match`);
+    # `shift(stages >= 1)` breaks instantaneous cycles (also in `match`);
     # ill-clocked bare self-loop is rejected by `check_clocks`, while a
     # well-clocked `merge`-guarded feedback loop has exact SYNC/KAHN parity.
     def cyclic_prog():
       c = Stream([True, False, True, True, False, True])
       with match(c) as m:
         with case(True):
-          y = shift_reg(lambda: y, stages=1)
+          y = shift(lambda: y, stages=1)
           m.out = y
         with case(False):
           m.out = Stream(0)
@@ -416,7 +414,7 @@ class ClockExprTest(absltest.TestCase):
       x = counter(10)
       y = merge(
           sel,
-          shift_reg(lambda: y + 1, stages=1),
+          shift(lambda: y + 1, stages=1),
           whennot(sel, x),
       )
       return y
@@ -430,12 +428,12 @@ class ClockExprTest(absltest.TestCase):
     self.assertEqual(s_wcyc, [10, 11, 12, 13, 14, 15])
     self.assertEqual(k_wcyc, s_wcyc)
 
-    # `post`-free `shift_reg(stages >= 1)` cycles remain valid even when an
-    # unrelated `post` node is present, while `shift_reg` contributes weight `0`
+    # `post`-free `shift(stages >= 1)` cycles remain valid even when an
+    # unrelated `post` node is present, while `shift` contributes weight `0`
     # to `post`-containing cycles because it emits `Absent` (nothing in KAHN)
     # rather than a present token that `post` can consume.
     def cyclic_with_unrelated_post():
-      y = shift_reg(lambda: y, stages=2)
+      y = shift(lambda: y, stages=2)
       z = post(counter(0), 1)
       return y, z
 
@@ -443,31 +441,27 @@ class ClockExprTest(absltest.TestCase):
     check_causality(g_cyc_post)
     self.assertLen(topological_sort(g_cyc_post), len(g_cyc_post.nodes))
 
-    def noncausal_shift_reg_post():
-      y = shift_reg(lambda: post(y, 1), stages=2)
+    def noncausal_shift_post():
+      y = shift(lambda: post(y, 1), stages=2)
       return y
 
-    g_bad_cyc = build_graph(noncausal_shift_reg_post, optimize=False)
+    g_bad_cyc = build_graph(noncausal_shift_post, optimize=False)
     with self.assertRaises(CausalityError):
       check_causality(g_bad_cyc)
 
-    def noncausal_pre_shift_reg_post():
-      y = pre(shift_reg(lambda: post(y, 1), stages=1))
+    def noncausal_pre_shift_post():
+      y = pre(shift(lambda: post(y, 1), stages=1))
       return y
 
-    g_bad_pre_sr_post = build_graph(
-        noncausal_pre_shift_reg_post, optimize=False
-    )
+    g_bad_pre_sr_post = build_graph(noncausal_pre_shift_post, optimize=False)
     with self.assertRaises(CausalityError):
       check_causality(g_bad_pre_sr_post)
 
-    def causal_double_pre_shift_reg_post():
-      y = pre(pre(shift_reg(lambda: post(y, 1), stages=1)))
+    def causal_double_pre_shift_post():
+      y = pre(pre(shift(lambda: post(y, 1), stages=1)))
       return y
 
-    g_ok_pre_sr_post = build_graph(
-        causal_double_pre_shift_reg_post, optimize=False
-    )
+    g_ok_pre_sr_post = build_graph(causal_double_pre_shift_post, optimize=False)
     check_causality(g_ok_pre_sr_post)
 
     # `auto(...)` requires extended clock inference (`_ClockAnalyzer` guard)
@@ -559,7 +553,7 @@ class ClockExprTest(absltest.TestCase):
     self.assertIs(psyre.clock_on, clock)
     self.assertIs(psyre.P, P)
     self.assertIs(psyre.auto, auto)
-    self.assertIs(psyre.shift_reg, shift_reg)
+    self.assertIs(psyre.shift, shift)
 
     # Class objects (`Clock`, `ClockStep`) are NOT clock expressions.
     self.assertFalse(is_clock_expr_like(Clock))
@@ -679,7 +673,7 @@ class ClockExprTest(absltest.TestCase):
             x = Stream([1, 2, 3, 4, 5, 6], period=[7], name='x')
             even: P('(tf)*') = when(P('(tf)*'), x)
             odd: P('(ft)*') = auto(even, to=P('(ft)*'))
-            delayed = shift_reg(odd, stages=1)
+            delayed = shift(odd, stages=1)
             __output__ = delayed
 
         assert eq.graph is not None

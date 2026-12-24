@@ -31,7 +31,7 @@ from psyre.common import (
     is_,
     pack_stream,
     psyre_node,
-    shift_reg,
+    shift,
     unpack_stream,
 )
 from psyre.equations import psyre_equations
@@ -174,7 +174,7 @@ def systolic_pe(
             if valid_in is None
             else ifthenelse(is_ws_s, wave_s, valid_os, name='valid_mux')
         )
-        pipe = shift_reg(
+        pipe = shift(
             pack_stream(
                 (row_in, col_in, is_ws_s, wave_s, load_s, os_clear),
                 name='pipe_pack',
@@ -207,7 +207,7 @@ def systolic_pe(
             ),
             name='drain_delay',
         )
-        pipe = shift_reg(
+        pipe = shift(
             pack_stream(
                 PEPipeline(
                     row_in,

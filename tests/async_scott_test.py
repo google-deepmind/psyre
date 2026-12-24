@@ -15,7 +15,7 @@
 
 Covers:
   - Per-token `post`, control/data-split `when`/`whennot`/`merge`, dynamic
-    resets, `shift_reg`, concrete/abstract `buffer`, `describe()` diagnostics,
+    resets, `shift`, concrete/abstract `buffer`, `describe()` diagnostics,
     and un-clocked (`clock_calculus=False`) runs under `(ASYNC, SCOTT)`.
   - Chronograms from Potop-Butucaru, Cohen, Plotkin & Pompougnac, *Bidirectional
     Reactive Programming for Machine Learning* (arXiv:2311.16977): Figs. 13–16,
@@ -52,7 +52,7 @@ from psyre.common import (
     post,
     psyre_node,
     reset,
-    shift_reg,
+    shift,
     when,
     whennot,
 )
@@ -380,22 +380,20 @@ class AsyncScottTest(absltest.TestCase):
         truncated=True,
     )
 
-  def test_shift_reg_and_buffers_final_tick_and_lowering(self):
-    # `shift_reg(stages>=1)` emits its final tick before pulling `i_stream`, so
+  def test_shift_and_buffers_final_tick_and_lowering(self):
+    # `shift(stages>=1)` emits its final tick before pulling `i_stream`, so
     # trailing truncation or circularity on tick `horizon - 1` finishes cleanly.
-    self._assert_async(
-        lambda: shift_reg(post(counter()), stages=1), 4, [1, 2, 3]
-    )
+    self._assert_async(lambda: shift(post(counter()), stages=1), 4, [1, 2, 3])
 
-    def prog_circular_shift_reg() -> Stream:
+    def prog_circular_shift() -> Stream:
       bad = fby(1, post(lambda: bad))
-      return shift_reg(bad, stages=1)
+      return shift(bad, stages=1)
 
-    self._assert_async(prog_circular_shift_reg, 2, [1])
+    self._assert_async(prog_circular_shift, 2, [1])
 
     # Earlier `post` truncation (`n=2`, `stages=2`) reports `Verdict.HORIZON`.
     self._assert_async(
-        lambda: shift_reg(post(counter(), n=2), stages=2),
+        lambda: shift(post(counter(), n=2), stages=2),
         4,
         [2],
         truncated=True,

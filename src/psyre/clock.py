@@ -218,10 +218,10 @@ class ClockStep:
     return NotImplemented
 
   def format_with_shift(self, enclosing_shift: int = 0) -> str:
-    """Formats this step, showing `shift_reg(..., k)` when offset differs."""
+    """Formats this step, showing `shift(..., k)` when offset differs."""
     sel = self.selector_label or f'S_{self.selector.id}'
     if self.delay_offset > 0 and self.delay_offset != enclosing_shift:
-      sel = f'shift_reg({sel}, {self.delay_offset})'
+      sel = f'shift({sel}, {self.delay_offset})'
     return format_stream_step(
         sel,
         self.values,
@@ -848,7 +848,7 @@ def format_clock_step_expr(
         )
   sel = _selector_expr_label(step, graph=graph)
   if step.delay_offset > 0 and step.delay_offset != enclosing_shift:
-    sel = f'shift_reg({sel}, {step.delay_offset})'
+    sel = f'shift({sel}, {step.delay_offset})'
   return format_stream_step(
       sel,
       step.values,
@@ -1414,7 +1414,7 @@ class ClockAnalysis:
         parts.append(plan.format_detail())
     elif node.is_primitive('buffer') and 'size' in node.kwargs:
       parts.append(f"size={node.kwargs['size']}")
-    if node.is_primitive('shift_reg'):
+    if node.is_primitive('shift'):
       stages = node.kwargs.get('stages', 1)
       parts.append(f'stages={stages}')
     if node.is_primitive('fby', 'pre', 'post', 'morph'):
@@ -2197,10 +2197,10 @@ def _extract_static_bool_word(
   return None
 
 
-def _unwrap_shift_reg_selector(
+def _unwrap_shift_selector(
     graph: Graph, sel_stream: Stream, base_steps: Sequence[Any]
 ) -> tuple[Stream, int, Stream | None]:
-  """Unwraps chained `shift_reg(c, k)` selectors against leading `fk(t)*`."""
+  """Unwraps chained `shift(c, k)` selectors against leading `fk(t)*`."""
   lead_delays: list[tuple[int, tuple[int, ...]]] = []
   for st in base_steps:
     if not isinstance(st, PeriodicStep):
@@ -2225,7 +2225,7 @@ def _unwrap_shift_reg_selector(
     prod = graph.producer(curr)
     if (
         prod is None
-        or not prod.is_primitive('shift_reg')
+        or not prod.is_primitive('shift')
         or prod.arms
         or not prod.inputs
     ):
@@ -2471,7 +2471,7 @@ def resolve_clock_selector(
     can_unwrap_poly: Callable[[Stream, Node], bool] | None = None,
     base_steps: Sequence[Any] | None = None,
 ) -> ClockStepLike | None:
-  """Resolves a selector stream via `graph`, `shift_reg` unwrap, and promo."""
+  """Resolves a selector stream via `graph`, `shift` unwrap, and promo."""
   resolved = graph.resolve_clock_selector_step(
       cond_s,
       selector,
@@ -2486,7 +2486,7 @@ def resolve_clock_selector(
   d_off = 0
   shifted_sel: Stream | None = None
   if base_steps is not None:
-    sel_stream, d_off, shifted_sel = _unwrap_shift_reg_selector(
+    sel_stream, d_off, shifted_sel = _unwrap_shift_selector(
         graph, sel_stream, base_steps
     )
   return _promote_selector_step(
@@ -3133,7 +3133,7 @@ class _ClockAnalyzer:
           if isinstance(r2, _ClockVar) and not self._occurs_in(r2, r1):
             r2.link = r1
             return
-        # Peel matching leading `PeriodicStep(delay(k))` (from `shift_reg`) so
+        # Peel matching leading `PeriodicStep(delay(k))` (from `shift`) so
         # `_ClockVar`s nested under left shifts still unify with shifted steps.
         if (
             s1[0] == s2[0]
@@ -3378,7 +3378,7 @@ class _ClockAnalyzer:
       self._node_terms[node.id] = node_var
       self._stream_terms[node.output.id] = (
           self._fresh_var()
-          if node.is_primitive('when', 'whennot', 'buffer', 'shift_reg')
+          if node.is_primitive('when', 'whennot', 'buffer', 'shift')
           else node_var
       )
 
@@ -3388,7 +3388,7 @@ class _ClockAnalyzer:
     buffer_nodes: list[Node] = []
     for node in order:
       node_term = self._node_terms[node.id]
-      if node.is_primitive('shift_reg'):
+      if node.is_primitive('shift'):
         stages = int(node.kwargs.get('stages', 1))
         in_s = node.inputs[0]
         rst_scope = node_reset_scope(self._graph, node)
@@ -3668,9 +3668,11 @@ class _ClockAnalyzer:
           ),
           on_poly_mismatch=self._raise_poly_buffer_mismatch,
       )
-    elif node.is_primitive('shift_reg') and int(
-        node.kwargs.get('stages', 1)
-    ) >= 1 and not _has_arm_scope(node):
+    elif (
+        node.is_primitive('shift')
+        and int(node.kwargs.get('stages', 1)) >= 1
+        and not _has_arm_scope(node)
+    ):
       in_s = node.inputs[0]
       if not self._graph.is_polymorphic_static(in_s):
         in_clk = self._stream_clocks[in_s.id]
@@ -4615,7 +4617,7 @@ class _ExtendedClockSolver:
       n_depth = len(node.node_scopes)
       nv = self._ctx.fresh_var(f'n{node.id}', scope_depth=n_depth)
       self._node_spines[node.id] = DepSpine((nv,))
-      if node.is_primitive('when', 'whennot', 'auto', 'buffer', 'shift_reg'):
+      if node.is_primitive('when', 'whennot', 'auto', 'buffer', 'shift'):
         ov = self._ctx.fresh_var(f'o{node.id}', scope_depth=n_depth)
         self._stream_spines[node.output.id] = DepSpine((ov,))
       else:
@@ -4639,9 +4641,9 @@ class _ExtendedClockSolver:
       deferred_eqs: Sequence[tuple[DepSpine, DepSpine, Any]],
       scoped_defaults: Sequence[Node],
   ) -> None:
-    """Resolves `when`, `shift_reg`, `auto(delay=)`, `merge`, and `eq`s."""
+    """Resolves `when`, `shift`, `auto(delay=)`, `merge`, and `eq`s."""
     # Pass 1: resolve `when`/`whennot`, already-determined `scoped_defaults`,
-    # base-clock `shift_reg`, and `auto(..., delay=k)` in topological order.
+    # base-clock `shift`, and `auto(..., delay=k)` in topological order.
     deferred_ids = {n.id for n in deferred_when_sr}
     scoped_ids = {n.id for n in scoped_defaults}
     remaining_scoped: list[Node] = []
@@ -4668,7 +4670,7 @@ class _ExtendedClockSolver:
             n_sp, node.inputs[0], sel, owner_id=node.id
         )
         self._solve([(self._stream_spines[node.output.id], out_exp, node)])
-      elif node.is_primitive('shift_reg') or (
+      elif node.is_primitive('shift') or (
           node.is_auto() and 'delay' in node.kwargs
       ):
         stages = int(
@@ -4676,7 +4678,7 @@ class _ExtendedClockSolver:
             if node.is_auto()
             else node.kwargs.get('stages', 1)
         )
-        if node.is_primitive('shift_reg') and len(node.inputs) >= 2:
+        if node.is_primitive('shift') and len(node.inputs) >= 2:
           in_sp = self._apply_selector_on_spine(
               BASE_SPINE, node.inputs[1], _TRUE_SELECTOR, owner_id=node.id
           )
@@ -4897,7 +4899,7 @@ class _ExtendedClockSolver:
       self._buffer_plans[edge.node.id] = mat_plan
       if mat_plan.kind == 'wire':
         self._node_spines[edge.node.id] = out_sp
-      elif mat_plan.kind == 'shift_reg':
+      elif mat_plan.kind == 'shift':
         self._node_spines[edge.node.id] = (
             BASE_SPINE
             if mat_plan.out_left_shift > mat_plan.in_left_shift
@@ -5010,7 +5012,7 @@ class _ExtendedClockSolver:
         self._buffer_pred_spine(node, 2)
         continue
 
-      if node.is_primitive('shift_reg'):
+      if node.is_primitive('shift'):
         stages = int(node.kwargs.get('stages', 1))
         in_s = node.inputs[0]
         rst_scope = node_reset_scope(self._graph, node)
@@ -5193,7 +5195,7 @@ class _ExtendedClockSolver:
       if plan.in_clock != node_clk:
         self._port_clocks[(node.id, 0)] = plan.in_clock
     elif (
-        node.is_primitive('shift_reg')
+        node.is_primitive('shift')
         and int(node.kwargs.get('stages', 1)) >= 1
         and not _has_arm_scope(node)
     ):

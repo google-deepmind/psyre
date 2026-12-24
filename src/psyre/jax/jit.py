@@ -312,7 +312,7 @@ def _eof_input_ports(
     node: Node,
 ) -> tuple[tuple[Stream, ...], tuple[Stream, ...]]:
   """Splits `node`'s inputs into `(always_pulled, conditional_or_delayed)`."""
-  if node.is_primitive('fby', 'pre', 'morph', 'auto', 'shift_reg'):
+  if node.is_primitive('fby', 'pre', 'morph', 'auto', 'shift'):
     return node.resets, node.inputs
   if node.is_primitive('when', 'whennot', 'merge', 'current'):
     return (*node.inputs[:1], *node.resets), node.inputs[1:]

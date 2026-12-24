@@ -14,7 +14,7 @@
 """Automatic IR relational clock-fact extraction (`extract_graph_facts`).
 
 Walks a finalized Psyre `Graph` in producer-before-consumer causal order and
-populates a `ClockFacts` database with offsets from `shift`/`shift_reg` and
+populates a `ClockFacts` database with offsets from `shift` and
 `fby(False, c)`, subclocks/partitions from `when`/`whennot`/`buffer`/`merge`,
 boolean equivalences/inclusions/periodics from `~`/`&`/`|` and constant-branch
 boolean `merge`, discrete `==` mutual exclusions, and periodic words from
@@ -573,7 +573,7 @@ class _GraphFactExtractor:
           self._record_bool_periodic(
               out, w, out_ck, rst_ids, include_negated=True
           )
-      elif op in ('shift', 'shift_reg') and node.inputs:
+      elif op == 'shift' and node.inputs:
         self._handle_shift(node, out_ck, exec_ck, rst_ids)
       elif op in ('when', 'whennot') and len(node.inputs) >= 2:
         self._handle_when(node, out_ck, exec_ck, rst_ids)

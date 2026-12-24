@@ -2,7 +2,7 @@
 
 Synchronous (`Timing.SYNC`) Stage-2 primitive kernels implementing the 5
 `Absent`-propagating rate-changing operators (`when`, `whennot`, `merge`,
-`buffer`, `shift_reg`) and re-exporting all 20 timing-independent kernels from
+`buffer`, `shift`) and re-exporting all 20 timing-independent kernels from
 [`psyre.common_primitives`](common_primitives.md).
 
 ## Overview & Role
@@ -53,7 +53,7 @@ branches.
   on overflow or underflow). Explicit clock-adapting `auto(x, *, to=...,
   delay=...)` sites are sized during [`check_clocks`](periodic_clock.md) and
   lowered via `lower_buffers()`.
-- **`shift_reg(i_stream, stages=1, *, name='')`**: Cycle-breaking
+- **`shift(i_stream, stages=1, *, name='')`**: Cycle-breaking
   (`stages >= 1`) `stages`-slot shift register initialized to `Absent`, shifting
   raw `(value | Absent)` slots each active tick and flushing back to `Absent` on
   reset. `stages=0` acts as a zero-delay pass-through.
@@ -67,7 +67,7 @@ All 25 symbols in `psyre.sync_primitives.__all__`:
   - `whennot(o_stream, c_stream, i_stream)`
   - `merge(o_stream, s_stream, *arm_streams, lookup)`
   - `buffer(o_stream, i_stream, i_p_stream, o_p_stream, *, size=1, ordering='legacy')`
-  - `shift_reg(o_stream, i_stream, *, stages=1)`
+  - `shift(o_stream, i_stream, *, stages=1)`
 - **Re-exported from [`psyre.common_primitives`](common_primitives.md)**:
   - `auto`, `ifthenelse`, `is_`, `is_not`, `pack_stream`, `to_bool`, `to_float`,
     `to_int`, `unpack_stream`, `switch`, `fby`, `fby_step`, `fby_step_1`, `pre`,

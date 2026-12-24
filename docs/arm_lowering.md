@@ -42,7 +42,7 @@ nodes following Lucid Synchrone v3 and Heptagon/BZR (Colaço, Pagano & Pouzet,
   `Stream(False)` carrier reset downsampled onto `node.arms` for any arm-scoped
   stateful node lacking a full-depth activation reset.
 - **Pass 2 (Delayed back-edges)**: Lowers delayed `fby` port `1` and
-  `pre`/`shift_reg(stages >= 1)` port `0` of arm-scoped nodes once Pass 1 has
+  `pre`/`shift(stages >= 1)` port `0` of arm-scoped nodes once Pass 1 has
   recorded all producer steps.
 - **Pass 3 (Nested `ArmScope` alignment)**: For nodes nested inside 2+ arms,
   replaces inner dynamic `ArmScope.cond` references with their lowered `when`

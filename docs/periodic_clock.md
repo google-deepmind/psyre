@@ -29,7 +29,7 @@ periodic clock calculi):
   unification (`P1`–`P4`) with automatic `RIGHT_DRAIN` / `LEFT_DRAIN` stream
   unifiers, a five-rule compositional exclusivity and partition prover, Tarjan
   SCC condensation with Bellman–Ford left-shift propagation, and automatic
-  sizing of explicit clock-adapting `auto(...)` sites (`wire`, `shift_reg`, or
+  sizing of explicit clock-adapting `auto(...)` sites (`wire`, `shift`, or
   `moore`/`mealy` FIFO).
 - **Stage-1 lowering & transparent Stage-2 execution (`psyre.clock_lowering`)**:
   `build_graph` keeps `auto(...)` nodes intact and
@@ -83,7 +83,7 @@ from psyre import (
     clk,
     clock_eq,
     clock_on,
-    shift_reg,
+    shift,
     when,
     with_clock,
 )
@@ -140,7 +140,7 @@ with psyre_equations() as prog:
     __output__ = x
 ```
 
-## Clock-Adapting `auto(...)` & `shift_reg(...)`
+## Clock-Adapting `auto(...)` & `shift(...)`
 
 Automatic delay and bounded FIFO sizing runs **only at explicit `auto(...)`
 sites** (`auto(x, *, to=..., delay=..., max_size=None, ordering='auto')`,
@@ -152,10 +152,10 @@ concrete 3-argument FIFOs:
 | Buffer Form | Inferred `BufferPlan` | Semantics & Causality |
 |---|---|---|
 | `in_clock == out_clock` | `kind='wire'`, `size=0` | Zero-delay pass-through (elided by `lower_buffers`). |
-| Same periodic word, `out_left_shift > in_left_shift` (and `max_size` allows) | `kind='shift_reg'`, `stages=k`, `ordering='moore'` | `k`-stage synchronous shift register (`Absent`-preserving under `SYNC`, presence-tracked under `KAHN`). **Cycle-breaking** (`stages >= 1`). |
+| Same periodic word, `out_left_shift > in_left_shift` (and `max_size` allows) | `kind='shift'`, `stages=k`, `ordering='moore'` | `k`-stage synchronous shift register (`Absent`-preserving under `SYNC`, presence-tracked under `KAHN`). **Cycle-breaking** (`stages >= 1`). |
 | Different periodic words on a shared dependent base spine `B` (equal asymptotic rate) | `kind='fifo'`, `size=L`, `ordering='moore' \| 'mealy'` | Bounded lossless FIFO sized by the universal buffer theorem. `'moore'` dequeues before enqueuing (**cycle-breaking**); `'mealy'` bypasses directly when empty (**instantaneous** on bypass ticks). |
 
-Explicit **`shift_reg(i, stages=1)`** shifts any stream (including strictly
+Explicit **`shift(i, stages=1)`** shifts any stream (including strictly
 subclocked streams) by `stages` ticks of its execution clock (`base` outside
 arm scopes, or the enclosing arm clock inside `match`/`automaton`), prepending
 `delay(stages)` (`f<stages>(t)*`) to the stream's clock and flushing in-flight
@@ -208,7 +208,7 @@ base `?b` and two boolean control symbols `(usup, vsup)`:
   `ClockSym`s.
 - **`lower_buffers(graph, clocks, *, sym_streams=None) -> Graph`**: First
   materializes any unifiers, then rewrites every `auto` node into a wire alias,
-  concrete `shift_reg`, or concrete 3-arg `buffer(x, i_p, o_p, size=L,
+  concrete `shift`, or concrete 3-arg `buffer(x, i_p, o_p, size=L,
   ordering=...)`. Returns `graph` unchanged when already concrete.
 
 ### Stage-2 Simulation
@@ -226,10 +226,10 @@ bit-for-bit identical traces across `Timing.SYNC` (`Domain.KAHN` and
 - [`psyre.clock`](clock.md) — Core synchronous clock calculus, `Clock`,
   `ClockAnalysis`, and `@psyre_node` signature dumps
 - [`psyre.analysis`](analysis.md) — Causality checking with cycle-breaking
-  Moore buffers and `shift_reg`
+  Moore buffers and `shift`
 - [`psyre.sync_primitives`](sync_primitives.md) &
-  [`psyre.async_primitives`](async_primitives.md) — Stage-2 `shift_reg` and
+  [`psyre.async_primitives`](async_primitives.md) — Stage-2 `shift` and
   `moore`/`mealy` `buffer` kernels
 - [`psyre.equations`](equations.md) — PEP 526 stream clock annotations
-- [`psyre.visualize`](visualize.md) — Rendering `shift_reg` and inferred
+- [`psyre.visualize`](visualize.md) — Rendering `shift` and inferred
   `BufferPlan` schematics

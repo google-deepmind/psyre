@@ -562,14 +562,14 @@ class GmoeTest(absltest.TestCase):
         for n in Scheduler.graph.nodes
         if n.is_auto()
     }
-    self.assertEqual(train_plans, {'prev_params': ('shift_reg', dim, True)})
+    self.assertEqual(train_plans, {'prev_params': ('shift', dim, True)})
     low_train = lower_buffers(Scheduler.graph, train_clks)
     self.assertEmpty([n for n in low_train.nodes if n.is_auto()])
     self.assertEqual(
         [
             (n.name, n.kwargs.get('stages'))
             for n in low_train.nodes
-            if n.op == 'shift_reg'
+            if n.op == 'shift'
         ],
         [('prev_params', dim)],
     )
@@ -659,13 +659,11 @@ class GmoeTest(absltest.TestCase):
         horizon=eval_horizon,
     )
     assert Scheduler.graph is not None
-    self.assertEmpty(
-        [
-            n
-            for n in Scheduler.graph.nodes
-            if n.is_auto() or n.op in ('shift_reg', 'buffer')
-        ]
-    )
+    self.assertEmpty([
+        n
+        for n in Scheduler.graph.nodes
+        if n.is_auto() or n.op in ('shift', 'buffer')
+    ])
     self.assertLen(
         [
             n
@@ -1124,14 +1122,14 @@ class GmoeTest(absltest.TestCase):
             for n in g_tr1.nodes
             if n.is_auto()
         },
-        {'prev_params': ('shift_reg', 1, True)},
+        {'prev_params': ('shift', 1, True)},
     )
     low_tr1 = lower_buffers(g_tr1, c_tr1)
     self.assertEqual(
         [
             (n.name, n.kwargs.get('stages'))
             for n in low_tr1.nodes
-            if n.op == 'shift_reg'
+            if n.op == 'shift'
         ],
         [('prev_params', 1)],
     )

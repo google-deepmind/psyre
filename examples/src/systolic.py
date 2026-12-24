@@ -20,7 +20,7 @@ solely through static synchronous clocks:
 - **Hardware (`systolic_pe`, `systolic_array`)**: operates on registered
   nearest-neighbor scalar wires on wavefront periodic clocks (`delay(i + j)` for
   PE `(i, j)`), inferred directly from each non-corner PE's single coalesced
-  1-stage `shift_reg` pipeline link (`pipe_reg`, carrying East/South data,
+  1-stage `shift` pipeline link (`pipe_reg`, carrying East/South data,
   control, and on non-bottom rows a coalesced 2-cycle/row `drain_delay` `fby`
   for OS readout and top-down weight-load capture). Each PE holds `acc_reg`
   (`fby`), while `os_clear_reg` (`fby`) is computed once at `pe_0_0` and
@@ -70,7 +70,7 @@ from psyre.common import (
     pack_stream,
     psyre_node,
     reset,
-    shift_reg,
+    shift,
     switch,
     to_bool,
     unpack_stream,
@@ -324,7 +324,7 @@ def systolic_pe(
       name='mode_acc_mux',
   )
 
-  # 2-cycle/row South readout (`drain_delay` fby + `pipe_reg` shift_reg(1)) on
+  # 2-cycle/row South readout (`drain_delay` fby + `pipe_reg` shift(1)) on
   # non-bottom PEs keeps all inter-PE edges registered while preventing OS
   # readout collisions (rows exit bottom-up on consecutive ticks) and stepping
   # the 1-cycle `load_weights` capture pulse South at 2 cycles/row (`t=2i+j`).
@@ -341,7 +341,7 @@ def systolic_pe(
         if valid_in is None
         else ifthenelse(is_ws_s, wave_s, valid_os, name='valid_mux')
     )
-    pipe = shift_reg(
+    pipe = shift(
         pack_stream(
             (row_in, col_in, is_ws_s, wave_s, load_s, os_clear),
             name='pipe_pack',
@@ -363,7 +363,7 @@ def systolic_pe(
         ),
         name='drain_delay',
     )
-    pipe = shift_reg(
+    pipe = shift(
         pack_stream(
             PEPipeline(
                 row_in,
@@ -414,7 +414,7 @@ def systolic_array(
   """Pure hardware `ARRAY_SIZE`x`ARRAY_SIZE` systolic PE mesh on wavefront clocks.
 
   PE `(i, j)` runs on `delay(i + j)`, inferred solely from each non-corner PE's
-  single coalesced 1-stage `shift_reg` (`pipe_reg`)—with zero `when(delay(1))`
+  single coalesced 1-stage `shift` (`pipe_reg`)—with zero `when(delay(1))`
   and zero top-level glue nodes inside `systolic_array/`. West `row_inputs[i]`
   (`delay(i)`), North `col_inputs[j]` (`delay(j)`), scalar `mode`/`is_ws`, a
   1-cycle `load_weights` capture pulse (propagating South along column 0 at

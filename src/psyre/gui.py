@@ -56,7 +56,7 @@ NodeKind = Literal[
     'current',
     'fby',
     'post',
-    'shift_reg',
+    'shift',
     'ifthenelse',
     'sigma',
     'fifo',
@@ -128,25 +128,38 @@ _TEMP_EXPORT_LOCK = threading.Lock()
 _TEMP_EXPORT_DIR: tempfile.TemporaryDirectory[str] | None = None
 
 _LEGEND_ITEMS: tuple[tuple[str, str], ...] = (
-    (f'background:{STYLE_SELECTOR[0]};border:1px solid {STYLE_SELECTOR[1]}',
-     'when'),
+    (
+        f'background:{STYLE_SELECTOR[0]};border:1px solid {STYLE_SELECTOR[1]}',
+        'when',
+    ),
     (f'background:{STYLE_MUX[0]};border:1px solid {STYLE_MUX[1]}', 'merge'),
     (f'background:{STYLE_MUX[0]};border:3px double {STYLE_MUX[1]}', 'current'),
-    (f'background:{STYLE_FBY[0]};border:1px solid {STYLE_FBY[1]}',
-     'fby/pre (∨)'),
+    (
+        f'background:{STYLE_FBY[0]};border:1px solid {STYLE_FBY[1]}',
+        'fby/pre (∨)',
+    ),
     (
         (
             f'background:linear-gradient(90deg,{STYLE_FBY[0]} 60%,'
             f'{STYLE_SELECTOR[0]} 60%);border:1px solid {STYLE_FBY[1]}'
         ),
-        'shift_reg (∨»)',
+        'shift (∨»)',
     ),
-    (f'background:{STYLE_POST[0]};border:1px solid {STYLE_POST[1]}',
-     'post (∧)'),
-    (f'background:{STYLE_STATEFUL[0]};border:1px solid {STYLE_STATEFUL[1]}',
-     'morph · Σ · FIFO'),
-    (f'background:{STYLE_STATIC_STREAM[0]};'
-     f'border:1px solid {STYLE_STATIC_STREAM[1]}', 'u(v)<sup>*</sup> static'),
+    (
+        f'background:{STYLE_POST[0]};border:1px solid {STYLE_POST[1]}',
+        'post (∧)',
+    ),
+    (
+        f'background:{STYLE_STATEFUL[0]};border:1px solid {STYLE_STATEFUL[1]}',
+        'morph · Σ · FIFO',
+    ),
+    (
+        (
+            f'background:{STYLE_STATIC_STREAM[0]};'
+            f'border:1px solid {STYLE_STATIC_STREAM[1]}'
+        ),
+        'u(v)<sup>*</sup> static',
+    ),
     (
         (
             'background:#F8FAFC;border:1px dashed #94A3B8;'
@@ -1276,12 +1289,12 @@ def _apply_custom_glyph(
     )
     sup.text = '*'
     elems = [badge, *pin_elems]
-  elif spec.kind in ('fby', 'post', 'shift_reg'):
+  elif spec.kind in ('fby', 'post', 'shift'):
     side = max(width, height)
     sx0, sx1 = cx - 0.5 * side, cx + 0.5 * side
     sy0, sy1 = cy - 0.5 * side, cy + 0.5 * side
     is_post = spec.kind == 'post'
-    is_sr = spec.kind == 'shift_reg'
+    is_sr = spec.kind == 'shift'
     hat_size = min(9.0, 0.21 * side)
     hat_cx = cx
     if is_sr:
@@ -1580,7 +1593,7 @@ def _apply_custom_glyph(
     return (x1, cy, cy) if rankdir == 'LR' else (cx, y1, y1)
   if rankdir == 'LR' and spec.kind in ('merge', 'current'):
     return (x1, y0 + 0.18 * height, y1 - 0.18 * height)
-  if rankdir == 'LR' and spec.kind == 'shift_reg':
+  if rankdir == 'LR' and spec.kind == 'shift':
     side = max(width, height)
     taper = 0.16 * side
     return (cx + 0.5 * side, cy - 0.5 * side + taper, cy + 0.5 * side - taper)

@@ -51,7 +51,7 @@ from psyre.common import (
     psyre_comb,
     psyre_node,
     push_prefix,
-    shift_reg,
+    shift,
     unpack_stream,
     when,
 )
@@ -492,12 +492,12 @@ class PsyreJaxJitTest(absltest.TestCase):
     _, i2 = pjax.fuse_jit_islands(f1, min_nodes=1)
     self.assertEmpty(i2)
 
-    # 5. `shift_reg` and `auto` behind `post` sit in distinct EOF cones so
+    # 5. `shift` and `auto` behind `post` sit in distinct EOF cones so
     #    sibling `post` EOF never truncates delayed defined ticks.
     def post_delayed_eof_prog(use_auto: bool):
       y = fby(jnp.array(1.0, jnp.float32), lambda: y + 1.0)
       p = post(y, 1)
-      delayed = auto(p, delay=1) if use_auto else shift_reg(p, stages=1)
+      delayed = auto(p, delay=1) if use_auto else shift(p, stages=1)
       p_sub = when(P('f(t)*'), p)
       v_del = pjax.jnp.sin(pjax.jnp.cos(delayed))
       v_sub = pjax.jnp.cos(pjax.jnp.sin(p_sub))

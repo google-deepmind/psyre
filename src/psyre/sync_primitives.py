@@ -14,7 +14,7 @@
 """Synchronous (Lustre-style) length-preserving Psyre node primitives.
 
 Implements the 5 timing-specific `Absent`-propagating synchronous kernels
-(`when`, `whennot`, `merge`, `buffer`, `shift_reg`) and re-exports the 20
+(`when`, `whennot`, `merge`, `buffer`, `shift`) and re-exports the 20
 timing-independent kernels from `psyre.common_primitives` (Halbwachs et al.,
 *Proc. IEEE* 1991; Caspi & Pouzet, *ICFP* 1996; Hamon & Pouzet, *PPDP* 2000;
 Potop-Butucaru, Cohen, Plotkin & Pompougnac, 2023, arXiv:2311.16977).
@@ -32,7 +32,7 @@ from psyre.common import (
     UNREADY,
     prepare_buffer,
     prepare_merge,
-    prepare_shift_reg,
+    prepare_shift,
     prepare_when,
     prepare_whennot,
     psyre_loop,
@@ -40,6 +40,7 @@ from psyre.common import (
     pull_unready,
     register_primitives,
 )
+
 # Re-export timing-independent primitives so `register_primitives(Timing.SYNC,
 # ...)` exposes them alongside the 5 SYNC-specific kernels.
 from psyre.common_primitives import (  # pylint: disable=unused-import
@@ -87,7 +88,7 @@ __all__ = (
     'pre',
     'prefix_sum',
     'scan',
-    'shift_reg',
+    'shift',
     'switch',
     'to_bool',
     'to_float',
@@ -180,8 +181,8 @@ def buffer(
   )
 
 
-@psyre_loop(prepare=prepare_shift_reg)
-async def shift_reg(
+@psyre_loop(prepare=prepare_shift)
+async def shift(
     o_stream: StreamPort,
     i_stream: StreamPort,
     *,

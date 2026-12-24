@@ -685,14 +685,14 @@ class BufferPlan:
   """Static synthesis plan inferred for an explicit clock-adapting `buffer`.
 
   Attributes:
-    kind: `'wire'` (zero registers), `'shift_reg'` (pure base-clock pipeline
-      delay with zero control wires), or `'fifo'` (bounded adaptive ring buffer
-      with `moore` or `mealy` ordering).
-    size: Minimum register capacity (`0` for `wire`, `stages` for `shift_reg`,
+    kind: `'wire'` (zero registers), `'shift'` (pure base-clock pipeline delay
+      with zero control wires), or `'fifo'` (bounded adaptive ring buffer with
+      `moore` or `mealy` ordering).
+    size: Minimum register capacity (`0` for `wire`, `stages` for `shift`,
       `UniversalBufferCap` `L` for `fifo`).
-    stages: Shift-register stage count (`> 0` for `shift_reg`, else `0`).
-    ordering: `'moore'` (strictly causal, cycle-breaking) or `'mealy'`
-      (requires empty bypass when write and read coincide).
+    stages: Shift-register stage count (`> 0` for `shift`, else `0`).
+    ordering: `'moore'` (strictly causal, cycle-breaking) or `'mealy'` (requires
+      empty bypass when write and read coincide).
     in_clock: Inferred producer `Clock` (or `DepSpine` before materialization).
     out_clock: Inferred consumer `Clock` (or `DepSpine` before materialization).
     in_word: Producer periodic sampling suffix `w1` on shared base `base_clock`.
@@ -720,15 +720,15 @@ class BufferPlan:
   def is_cycle_breaking(self) -> bool:
     """True when this buffer breaks synchronous feedback cycles."""
     return self.ordering == 'moore' or (
-        self.kind == 'shift_reg' and self.stages >= 1
+        self.kind == 'shift' and self.stages >= 1
     )
 
   def format_detail(self) -> str:
     """Returns concise plan summary for subgraph dumps and tooltips."""
     if self.kind == 'wire':
       return 'plan=wire'
-    if self.kind == 'shift_reg':
-      return f'plan=shift_reg(stages={self.stages})'
+    if self.kind == 'shift':
+      return f'plan=shift(stages={self.stages})'
     return f'plan=fifo(size={self.size}, {self.ordering})'
 
 
@@ -748,7 +748,7 @@ def analyze_dep_edge(
   Implements the universal dependent buffer sizing theorem:
   * Identical spines -> `wire` (`size=0`).
   * Shared base spine `B` with identical periodic suffixes `w1 == w2` and
-    `k2 > k1` -> `(k2 - k1)`-stage `shift_reg` (falling back to `fifo` only
+    `k2 > k1` -> `(k2 - k1)`-stage `shift` (falling back to `fifo` only
     when `max_size` is tighter than `k2 - k1` on sparse `w1`).
   * Shared base spine `B` with equal asymptotic rates `rate(w1) == rate(w2)` ->
     `fifo` of exact depth `universal_buffer_cap(k1, w1, k2, w2)` with
@@ -950,7 +950,7 @@ def analyze_dep_edge(
       )
 
   # Pure base-clock left shift (`w1 == w2`, `k2 > k1`, or reset-scoped
-  # `base -> fk(t)*`) -> zero-control `shift_reg(stages=...)` unless
+  # `base -> fk(t)*`) -> zero-control `shift(stages=...)` unless
   # `max_size` demands a smaller FIFO.
   sr_stages = 0
   if w1 == w2 and k2 > k1:
@@ -965,7 +965,7 @@ def analyze_dep_edge(
     sr_stages = w2.pure_left_shift
   if sr_stages > 0 and (max_size is None or sr_stages <= max_size):
     _check_node_reset()
-    return _make_plan('shift_reg', sr_stages, sr_stages, 'moore')
+    return _make_plan('shift', sr_stages, sr_stages, 'moore')
 
   # On concrete `base` (`b1 == ()`) with matching reset scopes, fold left
   # shifts directly into `w1`/`w2` before causality & sizing so shifted

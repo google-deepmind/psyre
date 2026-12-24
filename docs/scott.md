@@ -77,7 +77,7 @@ how each node executes during initialization:
   ticks and across incremental `advance()` horizons, on ports created once at
   index `0`. This applies to all `Domain.KAHN` nodes and to stateful /
   non-`any_order` `Domain.SCOTT` nodes (`fby`, `pre`, `counter`, `buffer`,
-  `shift_reg`, `@psyre_sequ`, `Stream.__setitem__`, impure lifted ops,
+  `shift`, `@psyre_sequ`, `Stream.__setitem__`, impure lifted ops,
   `static_stream`, `reset_latch`, and plain `@psyre_loop` operators).
 
 ### Pull-On-Demand Per-Slot Evaluation

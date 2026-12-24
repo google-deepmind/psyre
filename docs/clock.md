@@ -161,7 +161,7 @@ class ClockStep:
 ```
 
 Represents one `clock(<predicate>)` clock refinement step (optionally shifted
-left by `delay_offset` cycles via `shift_reg`). Equality and hashing key on
+left by `delay_offset` cycles via `shift`). Equality and hashing key on
 `(selector_id, values, negated, is_boolean, delay_offset)` because
 `Stream.__hash__` is disabled.
 
@@ -220,7 +220,7 @@ Immutable query table returned by `check_clocks(graph)`:
   `unifiers -> tuple[StreamUnifier, ...]`,
   `clock_context -> ClockContext | None`.
 - `buffer_plan(node: Node) -> BufferPlan | None`: Returns the inferred
-  [`BufferPlan`](periodic_clock.md#clock-adapting-auto--shift_reg) for an
+  [`BufferPlan`](periodic_clock.md#clock-adapting-auto--shift) for an
   `auto` node, or `None` for other nodes.
 - `stream_clock(stream: Stream) -> Clock`: Resolves stream aliases; raises
   `ValueError` if `stream` does not belong to `graph`.
@@ -273,7 +273,7 @@ Immutable query table returned by `check_clocks(graph)`:
 
 - `format_clock_step_expr(step, *, graph=None, enclosing_shift=0) -> str`:
   Formats one `ClockStep` in unified syntax (`clock(c)`, `clock(~c)`,
-  `clock(shift_reg(c, k))`, `clock(s == C)`, or a symbolic periodic boolean
+  `clock(shift(c, k))`, `clock(s == C)`, or a symbolic periodic boolean
   word `u(v)*`).
 - `format_clock_expr(clk, *, graph=None, var_map=None) -> str`: Formats a full
   `Clock` in unified syntax (`base`, `(f)*`, `?a`, or `>>`-chained steps).

@@ -23,7 +23,7 @@ ticks carry `Absent` tokens:
 
 Both `psyre.sync_primitives` and `psyre.async_primitives` import directly from
 `psyre.common_primitives` and define only their 5 timing-specific kernels
-(`when`, `whennot`, `merge`, `buffer`, `shift_reg`), keeping the two timing
+(`when`, `whennot`, `merge`, `buffer`, `shift`), keeping the two timing
 modules symmetric with zero cross-dependency.
 
 ## Design & Key Invariants

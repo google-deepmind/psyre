@@ -90,7 +90,7 @@ _SCALAR_STREAM_OPS = (
 _VALUE_FORWARD_PORTS: dict[str, tuple[slice, int]] = {
     'auto': (slice(0, 1), 1),
     'buffer': (slice(0, 1), 1),
-    'shift_reg': (slice(0, 1), 1),
+    'shift': (slice(0, 1), 1),
     'when': (slice(1, 2), 2),
     'whennot': (slice(1, 2), 2),
     'post': (slice(0, 1), 1),
@@ -473,19 +473,16 @@ class Node:
     """Returns True when this node is an explicit clock-adapting `auto` site."""
     return self.is_primitive('auto')
 
-  def is_positive_shift_reg(self) -> bool:
-    """Returns True for a stateful `shift_reg(..., stages >= 1)` node."""
-    return (
-        self.is_primitive('shift_reg')
-        and int(self.kwargs.get('stages', 1)) >= 1
-    )
+  def is_positive_shift(self) -> bool:
+    """Returns True for a stateful `shift(..., stages >= 1)` node."""
+    return self.is_primitive('shift') and int(self.kwargs.get('stages', 1)) >= 1
 
   def instantaneous_data_inputs(
       self, domain: Domain = Domain.KAHN
   ) -> tuple[Stream, ...]:
     """Returns positional input Streams read instantaneously by this node."""
     self._require_resolved()
-    if self.is_primitive('pre') or self.is_positive_shift_reg():
+    if self.is_primitive('pre') or self.is_positive_shift():
       return ()
     if self.is_primitive('fby'):
       return self.inputs[:1]
@@ -504,7 +501,7 @@ class Node:
     (`inputs[0]`) and enclosing `resets` are needed before the node emits its
     current output; the next-state stream `j_stream` (`inputs[1]`) is buffered
     for the following step and breaks instantaneous cycles. Similarly,
-    `pre(i_stream)` and `shift_reg(i_stream, stages >= 1)` emit their held
+    `pre(i_stream)` and `shift(i_stream, stages >= 1)` emit their held
     state before reading `i_stream`, so only their enclosing `resets` are
     instantaneous. Under `Domain.SCOTT`, the data input of `post(i_stream)`
     breaks instantaneous cycles too; its `resets` do not. All other primitives
@@ -523,7 +520,7 @@ class Node:
     self._require_resolved()
     if self.is_primitive('pre'):
       return self.inputs[:1]
-    if self.is_positive_shift_reg():
+    if self.is_positive_shift():
       return _unique_streams(self.inputs)
     if self.is_concrete_moore_buffer():
       return self.inputs[:1]

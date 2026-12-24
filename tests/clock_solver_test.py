@@ -69,7 +69,7 @@ from psyre.common import (
     psyre_node,
     push_prefix,
     reset,
-    shift_reg,
+    shift,
     when,
     whennot,
 )
@@ -238,12 +238,12 @@ class ClockSolverUnitTest(absltest.TestCase):
     p_wire = analyze_dep_edge(DepSpine((b,)), DepSpine((b,)))
     self.assertEqual(p_wire.kind, 'wire')
     self.assertEqual(p_wire.size, 0)
-    # 2. Pure base-clock left shift (`w1 == w2`) -> `shift_reg`.
+    # 2. Pure base-clock left shift (`w1 == w2`) -> `shift`.
     p_sr = analyze_dep_edge(
         DepSpine((PeriodicStep(delay(1)), b, s_fast)),
         DepSpine((PeriodicStep(delay(3)), b, s_fast)),
     )
-    self.assertEqual(p_sr.kind, 'shift_reg')
+    self.assertEqual(p_sr.kind, 'shift')
     self.assertEqual(p_sr.stages, 2)
     self.assertEqual(p_sr.ordering, 'moore')
     # 3. Polymorphic bypass FIFO: `f(t)* >> ?b >> (tf3)* -> ?b >> (ftff)*`.
@@ -291,11 +291,11 @@ class ExtendedClockInferenceTest(absltest.TestCase):
       d1 = when(P('(ftff)*'), x, name='d1')
       d2 = when(P('(fftf)*'), x, name='d2')
       d3 = when(P('(f3t)*'), x, name='d3')
-      acc0 = shift_reg(d0, stages=1, name='acc0')
+      acc0 = shift(d0, stages=1, name='acc0')
       buf0 = auto(acc0, name='buf0')
-      acc1 = shift_reg(d1 + buf0, stages=1, name='acc1')
+      acc1 = shift(d1 + buf0, stages=1, name='acc1')
       buf1 = auto(acc1, name='buf1')
-      acc2 = shift_reg(d2 + buf1, stages=1, name='acc2')
+      acc2 = shift(d2 + buf1, stages=1, name='acc2')
       buf2 = auto(acc2, name='buf2')
       out = check_clock(d3 + buf2, b >> P('(f3t)*'))
       return out
@@ -337,7 +337,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
         # repeater input `?s >> (tf)*` -> synthesizes `RIGHT_DRAIN`.
         with_clock(in_s, s >> P('(tf)*'))
         rep = Stream(name='rep', clock=s)
-        stutter = shift_reg(rep, stages=1, name='stutter')
+        stutter = shift(rep, stages=1, name='stutter')
         buf0 = auto(left2, delay=1, name='buf0')
         buf1 = auto(right1, delay=1, name='buf1')
         buf2 = auto(right2, delay=1, name='buf2')
@@ -361,7 +361,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
     for bn in bufs:
       plan = clks.buffer_plan(bn)
       assert plan is not None
-      self.assertEqual(plan.kind, 'shift_reg')
+      self.assertEqual(plan.kind, 'shift')
       self.assertEqual(plan.stages, 1)
       self.assertEqual(plan.ordering, 'moore')
     # Verify adjacent periodic fusion on `left2` and `right2`.
@@ -372,15 +372,15 @@ class ExtendedClockInferenceTest(absltest.TestCase):
     with self.assertRaisesRegex(ClockError, 'check_exclusive failed'):
       check_clocks(g_bad)
 
-  def test_fast_slow_diamond_shift_reg_and_partition(self):
-    # Concrete dynamic diamond with `merge(shift_reg(fast, 3), ...)`.
+  def test_fast_slow_diamond_shift_and_partition(self):
+    # Concrete dynamic diamond with `merge(shift(fast, 3), ...)`.
     def concrete_diamond():
       x = counter(1, name='x')
       fast = Stream.on_base([True, False, True, False, True], name='fast')
-      fast_y = shift_reg(when(fast, x), stages=1, name='fast_y')
-      slow_y = shift_reg(whennot(fast, x), stages=3, name='slow_y')
+      fast_y = shift(when(fast, x), stages=1, name='fast_y')
+      slow_y = shift(whennot(fast, x), stages=3, name='slow_y')
       fast_aligned = auto(fast_y, name='fast_buf')
-      fast_d3 = shift_reg(fast, stages=3, name='fast_d3')
+      fast_d3 = shift(fast, stages=3, name='fast_d3')
       out = merge(fast_d3, fast_aligned, slow_y, name='merged')
       check_partition(delay(3), clk(fast_aligned), clk(slow_y))
       return out
@@ -390,7 +390,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
     buf_n = next(n for n in g.nodes if n.is_auto())
     plan = clks.buffer_plan(buf_n)
     assert plan is not None
-    self.assertEqual(plan.kind, 'shift_reg')
+    self.assertEqual(plan.kind, 'shift')
     self.assertEqual(plan.stages, 2)
     self.assertEqual(plan.ordering, 'moore')
     self.assertEqual(str(clks.stream_clock(g.output)), 'f3(t)*')
@@ -411,7 +411,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
     p_buf = next(n for n in gp.nodes if n.is_auto())
     p_plan = clks_p.buffer_plan(p_buf)
     assert p_plan is not None
-    self.assertEqual(p_plan.kind, 'shift_reg')
+    self.assertEqual(p_plan.kind, 'shift')
     self.assertEqual(p_plan.stages, 2)
 
   def test_phase2_unannotated_reconvergent_joins_and_cyclic_checks(self):
@@ -420,7 +420,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
 
     def join_er_el():
       x = Stream(name='x', clock=b)
-      a = shift_reg(when(P('(tf3)*'), x), stages=1)
+      a = shift(when(P('(tf3)*'), x), stages=1)
       c = when(P('(ftff)*'), x)
       return auto(a, name='ba') + auto(c, name='bc')
 
@@ -439,8 +439,8 @@ class ExtendedClockInferenceTest(absltest.TestCase):
     # 2. Pure base-clock skew reconvergence (`f1` + `f3` -> `f3`).
     def join_skew():
       x = counter(1)
-      a = shift_reg(x, stages=1)
-      c = shift_reg(x, stages=3)
+      a = shift(x, stages=1)
+      c = shift(x, stages=3)
       return auto(a, name='ba') + auto(c, name='bc')
 
     g_sk = build_graph(join_skew, optimize=False)
@@ -451,14 +451,14 @@ class ExtendedClockInferenceTest(absltest.TestCase):
         for n in g_sk.nodes
         if n.is_auto()
     }
-    self.assertEqual(plans_sk['ba'].kind, 'shift_reg')
+    self.assertEqual(plans_sk['ba'].kind, 'shift')
     self.assertEqual(plans_sk['ba'].stages, 2)
     self.assertEqual(plans_sk['bc'].kind, 'wire')
 
     # 3. Unseeded positive-delay loop rejected by Phase 2b Bellman-Ford.
     def bad_pos_loop():
       a = auto(lambda: d, name='a')  # pylint: disable=undefined-variable
-      d = shift_reg(a, stages=1, name='d')
+      d = shift(a, stages=1, name='d')
       return d
 
     with self.assertRaisesRegex(ClockError, 'Non-causal cyclic'):
@@ -622,7 +622,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
     self.assertEqual(plan.ordering, 'moore')
 
   def test_soundness_and_completeness_regressions(self):
-    # `shift_reg(when(c, x), 1)` (`c[t-1]`) must NOT unify with
+    # `shift(when(c, x), 1)` (`c[t-1]`) must NOT unify with
     # `when(when(P('f(t)*'), c), when(P('f(t)*'), x))` (`c[t]`).
     def make_shifted_mismatch(*, extended: bool):
       def prog():
@@ -630,7 +630,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
         x = counter(1)
         if extended:
           with_clock(x, BASE_CLOCK_EXPR)
-        p1 = shift_reg(when(c, x), stages=1)
+        p1 = shift(when(c, x), stages=1)
         p2 = when(when(P('f(t)*'), c), when(P('f(t)*'), x))
         return p1 + p2
 
@@ -642,14 +642,14 @@ class ExtendedClockInferenceTest(absltest.TestCase):
             build_graph(make_shifted_mismatch(extended=ext), optimize=False)
         )
 
-    # Matching shifted selector `when(shift_reg(c, 1), shift_reg(x, 1))` DOES
-    # unify with `shift_reg(when(c, x), 1)`.
+    # Matching shifted selector `when(shift(c, 1), shift(x, 1))` DOES
+    # unify with `shift(when(c, x), 1)`.
     def shifted_match_ok():
       c = Stream.on_base([True, False, True, False], name='c')
       x = counter(1)
       with_clock(x, BASE_CLOCK_EXPR)
-      p1 = shift_reg(when(c, x), stages=1)
-      p2 = when(shift_reg(c, stages=1), shift_reg(x, stages=1))
+      p1 = shift(when(c, x), stages=1)
+      p2 = when(shift(c, stages=1), shift(x, stages=1))
       return p1 + p2
 
     check_clocks(build_graph(shifted_match_ok, optimize=False))
@@ -666,14 +666,14 @@ class ExtendedClockInferenceTest(absltest.TestCase):
 
     check_clocks(build_graph(deferred_not_when_prog, optimize=False))
 
-    # Reset-scoped `shift_reg` must not unify with unreset `shift_reg`.
+    # Reset-scoped `shift` must not unify with unreset `shift`.
     def reset_shift_mismatch():
       rst = Stream.on_base([False, True, False, False], name='rst')
       x = counter(1)
       with_clock(x, BASE_CLOCK_EXPR)
       with reset(rst):
-        a = shift_reg(x, stages=1)
-      b_sr = shift_reg(x, stages=1)
+        a = shift(x, stages=1)
+      b_sr = shift(x, stages=1)
       return a + b_sr
 
     with self.assertRaises(ClockError):
@@ -711,9 +711,9 @@ class ExtendedClockInferenceTest(absltest.TestCase):
     g_rst_d = build_graph(base_to_reset_delay_ok, optimize=False)
     clks_rst_d = check_clocks(g_rst_d)
     bn_rst_d = next(n for n in g_rst_d.nodes if n.is_auto())
-    self.assertEqual(clks_rst_d.buffer_plan(bn_rst_d).kind, 'shift_reg')
+    self.assertEqual(clks_rst_d.buffer_plan(bn_rst_d).kind, 'shift')
 
-    # `buffer(w >> clock(flag), delay=1)` sizes as `shift_reg(stages=1)`.
+    # `buffer(w >> clock(flag), delay=1)` sizes as `shift(stages=1)`.
     def periodic_flag_delay_ok():
       x = when(P('(tf)*'), counter(1))
       flag = x > 0
@@ -723,7 +723,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
     g_pflag = build_graph(periodic_flag_delay_ok, optimize=False)
     clks_pflag = check_clocks(g_pflag)
     bn_pflag = next(n for n in g_pflag.nodes if n.is_auto())
-    self.assertEqual(clks_pflag.buffer_plan(bn_pflag).kind, 'shift_reg')
+    self.assertEqual(clks_pflag.buffer_plan(bn_pflag).kind, 'shift')
     self.assertEqual(clks_pflag.buffer_plan(bn_pflag).stages, 1)
 
     # `parent.is_prefix_of(parent.on(step))` for `fk(t)*`.
@@ -874,7 +874,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
     )
     clks_sm = check_clocks(g_stat_m)
     bn_sm = next(n for n in g_stat_m.nodes if n.is_auto())
-    self.assertEqual(clks_sm.buffer_plan(bn_sm).kind, 'shift_reg')
+    self.assertEqual(clks_sm.buffer_plan(bn_sm).kind, 'shift')
 
     def pure_moore_cycle_no_fby():
       m_s = merge(  # pylint: disable=undefined-variable
@@ -906,7 +906,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
       p2 = Stream.periodic([], [True, False], name='p2')
       x = counter(1)
       a = when(p1, x)
-      b_sr = shift_reg(when(p2, x), stages=1)
+      b_sr = shift(when(p2, x), stages=1)
       return auto(a, to=clk(b_sr))
 
     g_sns = build_graph(shifted_named_static_prog, optimize=False)
@@ -942,15 +942,15 @@ class ExtendedClockInferenceTest(absltest.TestCase):
     with self.assertRaises(CausalityError):
       check_causality(g_mc, clocks=clks_mc)
 
-    # Phase 2 unshifts `delay_offset` cleanly for `buffer(shift_reg(when(c, x),
+    # Phase 2 unshifts `delay_offset` cleanly for `buffer(shift(when(c, x),
     # 2))` and reconvergent joins with shifted inputs.
     def shifted_reconvergent_prog():
       c = Stream.on_base([True, False, True, True], name='c')
       x = Stream.on_base([1, 2, 3, 4], name='x')
       y = Stream.on_base([10, 20, 30, 40], name='y')
       b1 = auto(when(c, x))
-      b2 = auto(shift_reg(when(c, y), stages=2))
-      single = auto(shift_reg(when(c, x), stages=2))
+      b2 = auto(shift(when(c, y), stages=2))
+      single = auto(shift(when(c, x), stages=2))
       return (b1 + b2, single)
 
     g_sr = build_graph(shifted_reconvergent_prog, optimize=False)
@@ -1176,8 +1176,8 @@ class ExtendedClockInferenceTest(absltest.TestCase):
     clks_rb = check_clocks(g_rb)
     b_nodes = [n for n in g_rb.nodes if n.is_auto()]
     self.assertLen(b_nodes, 2)
-    self.assertEqual(clks_rb.buffer_plan(b_nodes[0]).kind, 'shift_reg')
-    self.assertEqual(clks_rb.buffer_plan(b_nodes[1]).kind, 'shift_reg')
+    self.assertEqual(clks_rb.buffer_plan(b_nodes[0]).kind, 'shift')
+    self.assertEqual(clks_rb.buffer_plan(b_nodes[1]).kind, 'shift')
 
     # Multi-var `with_clock` (`p >> q1`, `p >> q2`) resolves LCP via P3.
     def multivar_with_clock_prog():
@@ -1214,13 +1214,13 @@ class ExtendedClockInferenceTest(absltest.TestCase):
 
     check_clocks(build_graph(reconvergent_phase2a, optimize=False))
 
-    # `_ClockAnalyzer` unifies `shift_reg(unbound_x, 2) + shift_reg(when(c, y),
+    # `_ClockAnalyzer` unifies `shift(unbound_x, 2) + shift(when(c, y),
     # 2)` without needing `_ExtendedClockSolver`.
     def classic_shift_unify():
       c = Stream.on_base([True, False, True, True], name='c')
       x = Stream(name='unbound_x')
       y = counter(1)
-      return shift_reg(x, stages=2) + shift_reg(when(c, y), stages=2)
+      return shift(x, stages=2) + shift(when(c, y), stages=2)
 
     g_csu = build_graph(classic_shift_unify, optimize=False)
     clks_csu = check_clocks(g_csu)
@@ -1330,15 +1330,15 @@ class ExtendedClockInferenceTest(absltest.TestCase):
     self.assertEqual(str(clks_pr.stream_clock(g_pr.output[3])), 'f(t)* >> ?b3')
 
     # 2. Structural `_ClockAnalyzer._decompose` preserves `_LeftShiftTerm`
-    #    prefix alignment when unifying a free stream with `shift_reg(when)`.
-    def free_stream_shift_reg_prog():
+    #    prefix alignment when unifying a free stream with `shift(when)`.
+    def free_stream_shift_prog():
       c = Stream.on_base([True, False, True, True], name='c')
       x = Stream.on_base([10, 20, 30, 40], name='x')
       free_s = Stream(name='free_s')
-      sr = shift_reg(when(c, x), stages=1)
+      sr = shift(when(c, x), stages=1)
       return sr + free_s, free_s
 
-    g_fs = build_graph(free_stream_shift_reg_prog, optimize=False)
+    g_fs = build_graph(free_stream_shift_prog, optimize=False)
     clks_fs = check_clocks(g_fs)
     fs_clk = clks_fs.stream_clock(g_fs.output[1])
     self.assertEqual(str(fs_clk), 'f(t)* >> clock(c)')
@@ -1372,16 +1372,16 @@ class ExtendedClockInferenceTest(absltest.TestCase):
     buf_nodes_sd = [n for n in g_sd.nodes if n.is_auto()]
     self.assertLen(buf_nodes_sd, 2)
     for bn in buf_nodes_sd:
-      self.assertEqual(clks_sd.buffer_plan(bn).kind, 'shift_reg')
+      self.assertEqual(clks_sd.buffer_plan(bn).kind, 'shift')
       self.assertEqual(clks_sd.buffer_plan(bn).stages, 1)
 
     # 4. `_edge_in_info` shifts upstream cluster bases by `+k` without double-
-    #    shifting on reconvergent joins with `shift_reg(when(c, x), stages=1)`.
+    #    shifting on reconvergent joins with `shift(when(c, x), stages=1)`.
     def cluster_shift_reconverge_prog():
       c = Stream.on_base([True, False, True, True], name='c')
       x = Stream.on_base([10, 20, 30, 40], name='x')
-      sr1 = shift_reg(auto(when(c, x)), stages=1)
-      sr2 = shift_reg(when(c, x), stages=1)
+      sr1 = shift(auto(when(c, x)), stages=1)
+      sr2 = shift(when(c, x), stages=1)
       j = auto(sr1) + auto(sr2)
       return j, sr1
 
@@ -1394,14 +1394,14 @@ class ExtendedClockInferenceTest(absltest.TestCase):
       self.assertEqual(cs_clk.steps[0].delay_offset, 1)
 
     # 5. `step_selector_stream` propagates `curr_clk`'s reset scope onto
-    #    synthesized `shift_reg` selectors during `lower_resets`.
+    #    synthesized `shift` selectors during `lower_resets`.
     def reset_scoped_shift_prog():
       rst = Stream.on_base([False, False, True, False, False], name='rst')
       c = Stream.on_base([True, True, True, True, False], name='c')
       x = Stream.on_base([10, 20, 30, 40, 50], name='x')
       p = Stream([1, 2])
       with reset(rst):
-        sr = shift_reg(when(c, x), stages=1)
+        sr = shift(when(c, x), stages=1)
         out = sr + p
         acc = fby(0, sr)
       return out, acc
@@ -1458,9 +1458,9 @@ class ExtendedClockInferenceTest(absltest.TestCase):
       clk_shifted = Clock(left_shift=1, steps=(step_c,))
       self.assertEqual(
           as_clock_expr(clk_periodic).format_expr(),
-          '(ft)* >> clock(shift_reg(c, 1))',
+          '(ft)* >> clock(shift(c, 1))',
       )
-      sr = shift_reg(when(c, x), stages=1)
+      sr = shift(when(c, x), stages=1)
       check_clock(sr, clk_shifted)
       b_rt = auto(src_tf, to=clk_periodic)
       check_clock(b_rt, clk_periodic)
@@ -1473,7 +1473,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
     self.assertEqual(sr_rt_clk.left_shift, 1)
     self.assertEqual(sr_rt_clk.steps[0].delay_offset, 1)
     b_rt_clk = clks_rt.stream_clock(g_rt.output[1])
-    self.assertEqual(str(b_rt_clk), '(ft)* >> clock(shift_reg(c, 1))')
+    self.assertEqual(str(b_rt_clk), '(ft)* >> clock(shift(c, 1))')
     self.assertEqual(b_rt_clk.steps[1].delay_offset, 1)
 
   def test_left_steps_activity_clocks_and_common_clock(self):
@@ -1552,7 +1552,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
     self.assertEqual(str(clks_tt.stream_clock(g_tt.output[0])), '(tf)*')
     self.assertEqual(str(clks_tt.stream_clock(g_tt.output[1])), '(tf)*')
 
-    # 3. Dependent-prefixed two-cluster cycle avoids spurious `shift_reg(d, 1)`.
+    # 3. Dependent-prefixed two-cluster cycle avoids spurious `shift(d, 1)`.
     def cyclic_dep_tf_ft():
       d = Stream.on_base([True, False, True, True, False, True], name='d')
       x = when(
@@ -1578,18 +1578,18 @@ class ExtendedClockInferenceTest(absltest.TestCase):
     )
 
     # 4. Free dynamic input grounded via `current` refreshes downstream
-    #    `shift_reg` `ClockStep.delay_offset` (including chained `shift_reg`).
-    def grounded_current_shift_reg():
+    #    `shift` `ClockStep.delay_offset` (including chained `shift`).
+    def grounded_current_shift():
       c = Stream.on_base([True, False, True, True], name='c')
       u = Stream(name='u')
       b = when(c, Stream.on_base([True, True, True, True], name='b'))
       with reset(False):
         cur = current(b, u, 0)
-      sr1 = shift_reg(u, stages=1)
-      sr2 = shift_reg(sr1, stages=2)
+      sr1 = shift(u, stages=1)
+      sr2 = shift(sr1, stages=2)
       return cur, sr1, sr2
 
-    g_sr = build_graph(grounded_current_shift_reg, optimize=False)
+    g_sr = build_graph(grounded_current_shift, optimize=False)
     clks_sr = check_clocks(g_sr)
     sr1_clk = clks_sr.stream_clock(g_sr.output[1])
     sr2_clk = clks_sr.stream_clock(g_sr.output[2])
@@ -1644,7 +1644,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
       c = Stream.on_base([True, False, True, False], name='c')
       x = Stream.on_base([1, 2, 3, 4], name='x')
       w = when(c, x)
-      sr = shift_reg(w, stages=1)
+      sr = shift(w, stages=1)
       b1 = ClockVar('b1')
       b2 = ClockVar('b2')
       clock_eq(b1, clock(c))
@@ -1654,7 +1654,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
       u = Stream(name='u', clock=b2)
       check_clock(u, clock(c))
       # S2-1b: subclocking a shifted stream does not shift its sub-selector.
-      s = shift_reg(x, stages=2)
+      s = shift(x, stages=2)
       d = s > 0
       y = when(d, s)
       v_sub = ClockVar('v_sub')
@@ -1682,13 +1682,13 @@ class ExtendedClockInferenceTest(absltest.TestCase):
     self.assertEqual(ctx_p2d.apply(lhs_p2d), ctx_p2d.apply(rhs_p2d))
     self.assertEqual(ctx_p2d.apply(rhs_p2d).parts[-1].delay_offset, 2)
 
-    # S2-1d: reset-scoped `shift_reg` with deferred selector binding.
+    # S2-1d: reset-scoped `shift` with deferred selector binding.
     def reset_deferred_sr():
       r = Stream.on_base([False, False, True, False], name='r')
       c = Stream.on_base([True, False, True, True], name='c')
       x = Stream(name='x')
       with reset(r):
-        sr = shift_reg(x, stages=2)
+        sr = shift(x, stages=2)
       clock_eq(clk(x), clock(c))
       return sr
 
@@ -1725,14 +1725,14 @@ class ExtendedClockInferenceTest(absltest.TestCase):
         (PeriodicStep(P('(f)*')),),
     )
 
-    # 3. `_ClockAnalyzer`: `shift_reg` on never-active periodic subclock
+    # 3. `_ClockAnalyzer`: `shift` on never-active periodic subclock
     #    absorbs `(f)*`; `(f)*` never unsafely links distinct vars;
     #    `_LeftShiftTerm` does not swap left/right; `_term_from_steps`
     #    preserves `delay_offset`.
     def false_sr_prog():
       x = Stream.on_base([1, 2, 3], name='x')
       never_x = when(P('f(t)*'), when(P('t(f)*'), x))
-      return shift_reg(never_x, stages=1) + never_x
+      return shift(never_x, stages=1) + never_x
 
     g_fsr = build_graph(false_sr_prog, optimize=False)
     self.assertTrue(check_clocks(g_fsr).stream_clock(g_fsr.output).is_never)
@@ -1752,7 +1752,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
     def left_right_swap_bad():
       c = Stream.on_base([True, False, True, False], name='c')
       x = Stream(name='x')
-      y = shift_reg(x, stages=2)
+      y = shift(x, stages=2)
       z = when(P('f2(t)*'), when(c, Stream(1)))
       return y + z
 
@@ -1763,9 +1763,9 @@ class ExtendedClockInferenceTest(absltest.TestCase):
       c = Stream.on_base([True, False, True, False], name='c')
       u = Stream.on_base([1, 2, 3, 4], name='u')
       x = Stream(name='x')
-      s1 = shift_reg(when(c, u), stages=3)
-      t1 = when(Stream(True), shift_reg(s1, stages=2))
-      t2 = shift_reg(x, stages=2)
+      s1 = shift(when(c, u), stages=3)
+      t1 = when(Stream(True), shift(s1, stages=2))
+      t2 = shift(x, stages=2)
       return t1 + t2
 
     check_clocks(build_graph(shifted_term_from_steps, optimize=False))
@@ -1804,10 +1804,10 @@ class ExtendedClockInferenceTest(absltest.TestCase):
       )
 
     # 6. Phase 2 per-SCC chaining, polymorphic static reconvergence, and
-    #    order-independent / unreset `shift_reg` reset scopes.
+    #    order-independent / unreset `shift` reset scopes.
     def chained_dep_buffers():
       x = Stream.on_base([1, 2, 3, 4], name='x')
-      b1 = auto(shift_reg(x, stages=2), ordering='moore')
+      b1 = auto(shift(x, stages=2), ordering='moore')
       d = b1 > 0
       b2 = auto(when(d, b1))
       return b2
@@ -1828,7 +1828,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
     def unreset_sr_into_reset_buf():
       u = Stream.on_base([1, 2, 3, 4], name='u')
       r = Stream.on_base([False, True, False, False], name='r')
-      x_sr = shift_reg(u, stages=2)
+      x_sr = shift(u, stages=2)
       with reset(r):
         b = auto(x_sr)
       return b
@@ -1885,7 +1885,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
       s = Stream.on_base([1, 2, 1, 2], name='s')
       x = Stream.on_base([10, 20, 30, 40], name='x')
       with reset(r):
-        y_r = shift_reg(when(c, x), stages=2)
+        y_r = shift(when(c, x), stages=2)
         check_clock(y_r, delay(2) >> clock(c))
       cond = s == 1
       y_eq = when(cond, x)
@@ -1954,10 +1954,10 @@ class ExtendedClockInferenceTest(absltest.TestCase):
     #       shifted (`f(t)* >> ?b1`) or refined (`?b1 >> (tf)*`) cluster vars.
     def shifted_target_buf_prog():
       x = Stream.on_base([1, 2, 3, 4], name='x')
-      y = shift_reg(x, stages=2)
+      y = shift(x, stages=2)
       b1 = auto(x)
       b2 = auto(y)
-      return shift_reg(b1, stages=1) + b2
+      return shift(b1, stages=1) + b2
 
     g_st = build_graph(shifted_target_buf_prog, optimize=False)
     clks_st = check_clocks(g_st)
@@ -1981,21 +1981,21 @@ class ExtendedClockInferenceTest(absltest.TestCase):
       with reset(r):
         ev = when(P('(tf)*'), x)
         b = auto(ev, ordering='moore')
-        return b + shift_reg(ev, stages=1)
+        return b + shift(ev, stages=1)
 
     g_rm = build_graph(reset_phase2_moore_prog, optimize=False)
     check_clocks(g_rm)
 
     # 16. Snapshot-10 review fixes:
-    #   (a) Nested `shift_reg` crossing reset boundaries chains per-scope
+    #   (a) Nested `shift` crossing reset boundaries chains per-scope
     #       selector shifts cleanly during `lower_resets`.
     def nested_reset_shift_prog():
       r = Stream.on_base([False, False, True, False, False, False], name='r')
       c = Stream.on_base([True, False, True, True, False, True], name='c')
       x = Stream.on_base([10, 20, 30, 40, 50, 60], name='x')
-      inner_sr = shift_reg(when(c, x), stages=1)
+      inner_sr = shift(when(c, x), stages=1)
       with reset(r):
-        outer_sr = shift_reg(inner_sr, stages=1)
+        outer_sr = shift(inner_sr, stages=1)
         return fby(0, outer_sr)
 
     g_nrs = build_graph(nested_reset_shift_prog, optimize=False)
@@ -2007,9 +2007,9 @@ class ExtendedClockInferenceTest(absltest.TestCase):
       r = Stream.on_base([False, False, True, False, False, False], name='r')
       x = Stream.on_base([10, 20, 30, 40, 50, 60], name='x')
       with reset(r):
-        s1 = shift_reg(x, stages=1)
+        s1 = shift(x, stages=1)
         c1 = s1 > 15
-        s2 = shift_reg(when(c1, s1), stages=1)
+        s2 = shift(when(c1, s1), stages=1)
         return fby(0, s2)
 
     g_mss = build_graph(mid_shift_sel_prog, optimize=False)
@@ -2023,7 +2023,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
       bv = ClockVar('bv')
       c = Stream.on_base([True, False, True, False], name='c')
       x = Stream.on_base([1, 2, 3, 4], name='x')
-      y = with_clock(shift_reg(when(c, x), stages=1), bv)
+      y = with_clock(shift(when(c, x), stages=1), bv)
       z = auto(y, to=delay(1) >> bv)
       return z
 
@@ -2061,7 +2061,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
     with self.assertRaises(ClockError):
       check_clocks(build_graph(non_delay_peel_prog, optimize=False))
 
-    # 17. Reset-scoped `P2d` unification across `auto()` + `shift_reg(1)`
+    # 17. Reset-scoped `P2d` unification across `auto()` + `shift(1)`
     #     (systolic-style skew/deskew under dynamic `reset(rst)`).
     def reset_systolic_skew_prog():
       r = Stream.on_base([False, False, False, False, True, False], name='r')
@@ -2072,11 +2072,11 @@ class ExtendedClockInferenceTest(absltest.TestCase):
       with reset(r):
         ri = auto((r0, r1), name='row_skew')
         ci = auto((c0, c1), name='col_skew')
-        # 2x2 systolic grid with `shift_reg(1)` inter-PE hops.
-        p00_r, p00_c = shift_reg(ri[0], 1), shift_reg(ri[0] * ci[0], 1)
-        p01_c = shift_reg(p00_r * ci[1], 1)
-        p10_r, p10_c = shift_reg(ri[1], 1), p00_c + ri[1] * shift_reg(ci[0], 1)
-        p11_c = p01_c + p10_r * shift_reg(ci[1], 1)
+        # 2x2 systolic grid with `shift(1)` inter-PE hops.
+        p00_r, p00_c = shift(ri[0], 1), shift(ri[0] * ci[0], 1)
+        p01_c = shift(p00_r * ci[1], 1)
+        p10_r, p10_c = shift(ri[1], 1), p00_c + ri[1] * shift(ci[0], 1)
+        p11_c = p01_c + p10_r * shift(ci[1], 1)
         out = auto((p10_c, p11_c), name='deskew')
       return out[0] + out[1]
 
@@ -2091,10 +2091,10 @@ class ExtendedClockInferenceTest(absltest.TestCase):
         plans_sys,
         {
             'row_skew_0': ('wire', 0),
-            'row_skew_1': ('shift_reg', 1),
+            'row_skew_1': ('shift', 1),
             'col_skew_0': ('wire', 0),
-            'col_skew_1': ('shift_reg', 1),
-            'deskew_0': ('shift_reg', 1),
+            'col_skew_1': ('shift', 1),
+            'deskew_0': ('shift', 1),
             'deskew_1': ('wire', 0),
         },
     )
@@ -2210,7 +2210,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
       def rst_scope(x):
         r_loc = x < 0
         with reset(r_loc):
-          sr = shift_reg(x, stages=1)
+          sr = shift(x, stages=1)
         clock_eq(b_top, clk(sr))
         return x + 1
 
@@ -2330,13 +2330,13 @@ class ExtendedClockInferenceTest(absltest.TestCase):
         self.assertEmpty(ctx_dr.unifiers)
 
   def test_pure_delay_shift_commutation(self):
-    # 1. Ungrounded feedback loop mixing `shift_reg(..., 1)` and
+    # 1. Ungrounded feedback loop mixing `shift(..., 1)` and
     #    `when(delay(1), ...)` + `merge(delay(2), ...)` + `auto()`, plus
     #    `lower_buffers` verification under `_ClockAnalyzer`.
     def prog_base_commute():
       s = fby(1, lambda: s + 1)
-      step1 = shift_reg(s, stages=1) + when(delay(1), s)
-      step2 = shift_reg(step1, stages=1) + when(delay(1), step1)
+      step1 = shift(s, stages=1) + when(delay(1), s)
+      step2 = shift(step1, stages=1) + when(delay(1), step1)
       aligned = auto(s) + step2
       lifted = merge(delay(2), aligned, Stream(0))
       return s, step1, step2, lifted
@@ -2349,7 +2349,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
     )
     auto_nodes = [n for n in g_base.nodes if n.is_auto()]
     self.assertLen(auto_nodes, 1)
-    self.assertEqual(clks_base.buffer_plan(auto_nodes[0]).kind, 'shift_reg')
+    self.assertEqual(clks_base.buffer_plan(auto_nodes[0]).kind, 'shift')
     self.assertEqual(clks_base.buffer_plan(auto_nodes[0]).stages, 2)
     low_base = lower_buffers(g_base, clks_base)
     low_clks = check_clocks(low_base)
@@ -2361,9 +2361,9 @@ class ExtendedClockInferenceTest(absltest.TestCase):
     # 2. Same commutation pattern driven by a shifted `auto()` input shifts
     #    automatically to `f2(t)*` / `f3(t)*`.
     def prog_shifted_commute():
-      src = shift_reg(counter(1), stages=2)
+      src = shift(counter(1), stages=2)
       s = auto(src)
-      step1 = shift_reg(s, stages=1) + when(delay(1), s)
+      step1 = shift(s, stages=1) + when(delay(1), s)
       return s, step1
 
     g_sh = build_graph(prog_shifted_commute, optimize=False)
@@ -2378,7 +2378,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
       r = Stream.on_base([False, False, True, False], name='r')
       with reset(r):
         s = fby(1, lambda: s + 1)
-        step1 = shift_reg(s, stages=1) + when(delay(1), s)
+        step1 = shift(s, stages=1) + when(delay(1), s)
         return auto(s) + step1
 
     g_rst = build_graph(prog_reset_commute, optimize=False)
@@ -2390,7 +2390,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
       r2 = Stream.on_base([False, False, True, False], name='r2')
       s = fby(1, lambda: s + 1)
       with reset(r1):
-        a = shift_reg(s, stages=1)
+        a = shift(s, stages=1)
       with reset(r2):
         b = when(delay(1), s)
       return auto(s), a + b
@@ -2402,7 +2402,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
     #    periodic clock (`(tf)*`) or dependent `clock(c)` rejects.
     def prog_bad_periodic():
       s = fby(1, lambda: s + 1)
-      step1 = shift_reg(s, stages=1) + when(delay(1), s)
+      step1 = shift(s, stages=1) + when(delay(1), s)
       return auto(s), step1, s + when(P('(tf)*'), counter(1))
 
     with self.assertRaises(ClockError):
@@ -2411,17 +2411,17 @@ class ExtendedClockInferenceTest(absltest.TestCase):
     def prog_bad_dependent():
       c = Stream.on_base([True, False, True, False], name='c')
       s = fby(1, lambda: s + 1)
-      step1 = shift_reg(s, stages=1) + when(delay(1), s)
+      step1 = shift(s, stages=1) + when(delay(1), s)
       return auto(s), step1, s + when(c, counter(1))
 
     with self.assertRaises(ClockError):
       check_clocks(build_graph(prog_bad_dependent, optimize=False))
 
-    # 5. Soundness: polymorphic user `ClockVar` never commutes with `shift_reg`.
+    # 5. Soundness: polymorphic user `ClockVar` never commutes with `shift`.
     def prog_bad_user_var():
       b = ClockVar('b')
       x = Stream(name='x', clock=b)
-      return shift_reg(x, stages=1) + when(delay(1), x)
+      return shift(x, stages=1) + when(delay(1), x)
 
     with self.assertRaises(ClockError):
       check_clocks(build_graph(prog_bad_user_var, optimize=False))
@@ -2431,7 +2431,7 @@ class ExtendedClockInferenceTest(absltest.TestCase):
       with self.subTest(case='delay_mismatch', use_auto=use_auto):
         def prog_bad_total(with_auto=use_auto):
           s = fby(1, lambda: s + 1)
-          bad = shift_reg(s, stages=1) + when(delay(2), s)
+          bad = shift(s, stages=1) + when(delay(2), s)
           return (auto(s), bad) if with_auto else bad
 
         with self.assertRaises(ClockError):

@@ -2,7 +2,7 @@
 
 Asynchronous Kahn Process Network (`Timing.ASYNC`) Stage-2 primitive kernels
 implementing the 5 dense, `Absent`-free rate-changing operators (`when`,
-`whennot`, `merge`, `buffer`, `shift_reg`) and re-exporting all 20
+`whennot`, `merge`, `buffer`, `shift`) and re-exporting all 20
 timing-independent kernels directly from
 [`psyre.common_primitives`](common_primitives.md).
 
@@ -72,8 +72,8 @@ implementations because they alter token counts instead of emitting `Absent`:
   on overflow/underflow. When `i_p_stream` or `o_p_stream` lies on a strict
   subclock of the buffer's execution clock, `builder.lower_resets` lifts it via
   nested `merge(..., False)` before Stage-2 execution.
-- **`shift_reg`**: `stages`-slot shift register (flushed to `Absent` on reset)
-  emitting only non-`Absent` tokens. For base-clock `shift_reg` consuming a
+- **`shift`**: `stages`-slot shift register (flushed to `Absent` on reset)
+  emitting only non-`Absent` tokens. For base-clock `shift` consuming a
   strictly subclocked stream, `builder.lower_resets` passes an explicit
   `present_stream` so finite-horizon token counts match `Timing.SYNC`
   identically.
@@ -87,7 +87,7 @@ All 25 symbols in `psyre.async_primitives.__all__`:
   - `whennot(o_stream, c_stream, i_stream)`
   - `merge(o_stream, s_stream, *arm_streams, lookup)`
   - `buffer(o_stream, i_stream, i_p_stream, o_p_stream, *, size=1, ordering='legacy')`
-  - `shift_reg(o_stream, i_stream, present_stream=None, *, stages=1)`
+  - `shift(o_stream, i_stream, present_stream=None, *, stages=1)`
 - **Re-exported from [`psyre.common_primitives`](common_primitives.md)**:
   - `auto`, `ifthenelse`, `is_`, `is_not`, `pack_stream`, `to_bool`, `to_float`,
     `to_int`, `unpack_stream`, `counter`, `current`, `fby`, `fby_step`,

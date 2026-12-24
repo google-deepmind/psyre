@@ -82,7 +82,7 @@ Post-run / paused traces (list[Any] / PyTree) + trace helpers [trace.py]
 | Initialization `x -> y` | `morph(x, y, n=1)` | Emits `x` for `n` active ticks after start/reset (skipping `y`), then `y` (skipping `x`). **Instantaneous** on both inputs (does not break cycles). |
 | Uninitialized delay `pre x` | `pre(x, n=1)` | **Cycle-breaking.** Emits Python `None` (not `nil`/`Bottom`) for the first `n` active ticks; no static init analysis (`pre(x) + 1` fails at Stage 2 tick 0). |
 | Initialized delay `v0 fby x` (`v0 -> pre x`) | `fby(init, x, n=1)` | `init` is **instantaneous** (sampled once on start/reset, repeated `n` times for `n >= 2`); `x` is **delayed / cycle-breaking**. Subclocked use requires enclosing `reset`/`match`/`automaton`. |
-| Synchronous pipeline shift register | `shift_reg(x, stages=1)` | **Cycle-breaking (`stages >= 1`).** Shifts raw `(value \| Absent)` slots by `stages` ticks, prepending `delay(stages)` (`f<stages>(t)*`) to `clk(x)` and flushing to `Absent` on reset. |
+| Synchronous pipeline shift register | `shift(x, stages=1)` | **Cycle-breaking (`stages >= 1`).** Shifts raw `(value \| Absent)` slots by `stages` ticks, prepending `delay(stages)` (`f<stages>(t)*`) to `clk(x)` and flushing to `Absent` on reset. |
 | *(No Lustre equiv.; bidirectional)* | `post(x, n=1)` | Lookahead `x[t + n]`; crosses reset boundaries; **instantaneous** under `Domain.KAHN` (negative delay `-n`, checked by `check_causality`); under `Domain.SCOTT`, its data input is **cycle-breaking** and the delay check is not applied; pads truncated `SYNC` tail with `Bottom`. |
 | Pointwise `if c then t else f` | `ifthenelse(c, t, f)` | Same-clock, strictly scalar Python truthiness on `c` (use `np.where` / `srjax.jnp.where` / `srlax.select` for arrays). |
 | Same-clock multi-way mux | `switch(sel, t, f)` or `switch(sel, {tag: arm}, default=...)` | Pulls **all** arms on the same clock. |
@@ -91,7 +91,7 @@ Post-run / paused traces (list[Any] / PyTree) + trace helpers [trace.py]
 | Clock merge `merge c (true -> t) (false -> f)` | `merge(c, t, f)` / `merge(s, {C1: e1}, default=...)` | Pulls **only** the selected subclocked arm; raises Stage-2 `KeyError` on unhandled tag without `default=`. |
 | Upsampling latch `current x` | `current(b, x, default=None)` | **Ternary, not unary.** `b` is a latch-enable gate with `clk(b).is_prefix_of(clk(x))`; holds `default` until first truthy `b`. |
 | Bounded N-synchronous FIFO | `buffer(x, i_p, o_p, size=1, *, ordering='legacy')` | Concrete 3-arg bounded lossless FIFO supporting `'legacy'` (write-before-read), `'moore'` (read-before-write, cycle-breaking), and `'mealy'` (empty bypass). |
-| Explicit clock-adapting bridge | `auto(x, *, to=..., delay=..., max_size=None, ordering='auto')` | Locally authorizes automatic `wire` / `shift_reg` / bounded `fifo` inference across mismatching periodic or shifted clocks during `check_clocks` (maps elementwise over PyTrees of streams; [`periodic_clock.md`](periodic_clock.md)). |
+| Explicit clock-adapting bridge | `auto(x, *, to=..., delay=..., max_size=None, ordering='auto')` | Locally authorizes automatic `wire` / `shift` / bounded `fifo` inference across mismatching periodic or shifted clocks during `check_clocks` (maps elementwise over PyTrees of streams; [`periodic_clock.md`](periodic_clock.md)). |
 | Modular reset `reset e every r` | `with reset(r): ...` | Resets stateful nodes and freshly constructed non-1-periodic `Stream`s inside the block (`with reset(False):` preserves static polymorphism). Ancestor resets auto-latch across subclocks. |
 | `match s with \| C1 -> ... \| _ -> ...` | `with match.match(s) as m:` + top-level `case`, `default` | Lowers to `when`/`merge`; supports pre-arm default outputs on `m`; checks exhaustiveness for single `Enum` or `bool`; `int`/`str` checked at runtime; no implicit `x = last x` hold. |
 | `automaton \| S1 -> ... unless c then S2 \| ... until d continue S1` | `with automaton.automaton(...) as a:` + top-level `state`, `unless`, `until` | `reset=True` (default) = `then`; `reset=False` = `continue`. Strong `unless(...)` passes to `state(tag, ...)` header; weak `until(...)` runs inside `state(...)` body. Supports pre-arm defaults on `a` and read-only `a.state`. |
@@ -112,7 +112,7 @@ facade:
   `StaticSequence`, `EMPTY_WORD`, `repeat`, `word_concat`, `Absent`, `Bottom`,
   `LazyThunk`, `is_thunk`, `force_thunk`, `__version__`
 - **Primitives & math**: `fby`, `fby_pytree`, `pre`, `post`, `morph`,
-  `shift_reg`, `when`, `whennot`, `merge`, `switch`, `ifthenelse`, `mux_pytree`,
+  `shift`, `when`, `whennot`, `merge`, `switch`, `ifthenelse`, `mux_pytree`,
   `is_`, `is_not`, `to_bool`, `to_float`, `to_int`, `pack_stream`,
   `unpack_stream`, `current`, `auto`, `buffer`, `counter`, `prefix_sum`, `scan`,
   `tree_reduce`, `reset`, `axpy`, `exp`, `sumprod`, `tanh`, `random_stream`,
@@ -161,8 +161,8 @@ their respective submodules.)*
 | `psyre.stream` | [stream.md](stream.md) | Pure Stage-1 `Stream` handles (`Stream.on_base`), operators, NEP-13/NEP-18 hooks, per-session `SlotChannel`, unified `StreamPort`, sliding-window eviction |
 | `psyre.math` | [math.md](math.md) | Scalar/tuple `axpy`, `exp`, `sumprod`, `tanh`, impure `random_stream`, sparse `top2_softmax`, and `grad_top2_softmax` |
 | `psyre.trace` | [trace.md](trace.md) | Post-run `is_present`, `is_absent`, `is_bottom`, `present_values`, `format_cell`, `format_chronogram`, `print_chronogram` |
-| `psyre.sync_primitives` | [sync_primitives.md](sync_primitives.md) | Synchronous `Absent`-propagating rate-changing kernels (`when`, `whennot`, `merge`, `buffer`, `shift_reg`) and `Timing.SYNC` registration |
-| `psyre.async_primitives` | [async_primitives.md](async_primitives.md) | Asynchronous KPN rate-changing kernels (`when`, `whennot`, `merge`, `buffer`, `shift_reg`) and `Timing.ASYNC` registration |
+| `psyre.sync_primitives` | [sync_primitives.md](sync_primitives.md) | Synchronous `Absent`-propagating rate-changing kernels (`when`, `whennot`, `merge`, `buffer`, `shift`) and `Timing.SYNC` registration |
+| `psyre.async_primitives` | [async_primitives.md](async_primitives.md) | Asynchronous KPN rate-changing kernels (`when`, `whennot`, `merge`, `buffer`, `shift`) and `Timing.ASYNC` registration |
 | `psyre.graph` | [graph.md](graph.md) | Pure Stage-1 `Graph`, `Node`, and `NodeScope` IR, alias compression, selector canonicalization, subgraph dumps, cloning |
 | `psyre.analysis` | [analysis.md](analysis.md) | Static instantaneous causality checking and topological ordering |
 | `psyre.clock` | [clock.md](clock.md) | Colaço-Pouzet & extended dependent/periodic clock unification, `Clock`, `ClockStep`, `ClockAnalysis`, `@psyre_node` signature & subgraph dumps |

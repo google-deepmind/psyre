@@ -1162,7 +1162,7 @@ def _simplify_static_stream(
   if not node_clk.is_base:
     for cons in graph.consumers(out_s):
       if (
-          cons.is_positive_shift_reg()
+          cons.is_positive_shift()
           and cons.inputs
           and cons.inputs[0] is out_s
           and clocks.node_clock(cons) != node_clk

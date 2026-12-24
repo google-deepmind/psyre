@@ -104,7 +104,7 @@ in [docs/README.md](docs/README.md).
   - *Systolic Array*: Decoupled hardware/software 4x4 weight- and
     output-stationary (`WS` / `OS`) tiled matrix multiplication in pure Psyre: a
     wavefront-clocked scalar hardware array (`systolic_pe`, `systolic_array`
-    with `shift_reg(1)` inter-PE hops) synchronized through static subclocks
+    with `shift(1)` inter-PE hops) synchronized through static subclocks
     with software array control (`software_controller`, `software_feed`, and
     `software_drain` using `auto()` for automatic skew/deskew buffer inference)
     and separate host boilerplate (`host_job_source`, bounded-`buffer`

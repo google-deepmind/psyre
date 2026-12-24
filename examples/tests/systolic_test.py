@@ -115,32 +115,32 @@ class SystolicTest(absltest.TestCase):
         plans,
         {
             'software_feed/row_skew_0': ('wire', 0),
-            'software_feed/row_skew_1': ('shift_reg', 1),
-            'software_feed/row_skew_2': ('shift_reg', 2),
-            'software_feed/row_skew_3': ('shift_reg', 3),
+            'software_feed/row_skew_1': ('shift', 1),
+            'software_feed/row_skew_2': ('shift', 2),
+            'software_feed/row_skew_3': ('shift', 3),
             'software_feed/col_skew_0': ('wire', 0),
-            'software_feed/col_skew_1': ('shift_reg', 1),
-            'software_feed/col_skew_2': ('shift_reg', 2),
-            'software_feed/col_skew_3': ('shift_reg', 3),
-            'software_drain/deskew_out_0': ('shift_reg', 3),
-            'software_drain/deskew_out_1': ('shift_reg', 2),
-            'software_drain/deskew_out_2': ('shift_reg', 1),
+            'software_feed/col_skew_1': ('shift', 1),
+            'software_feed/col_skew_2': ('shift', 2),
+            'software_feed/col_skew_3': ('shift', 3),
+            'software_drain/deskew_out_0': ('shift', 3),
+            'software_drain/deskew_out_1': ('shift', 2),
+            'software_drain/deskew_out_2': ('shift', 1),
             'software_drain/deskew_out_3': ('wire', 0),
         },
     )
     lowered = lower_buffers(g, clks)
     self.assertEmpty([n for n in lowered.nodes if n.is_auto()])
-    sw_shift_regs = {
+    sw_shifts = {
         n.name: n.kwargs.get('stages')
         for n in lowered.nodes
-        if n.op == 'shift_reg'
+        if n.op == 'shift'
         and (
             n.name.startswith('software_feed/')
             or n.name.startswith('software_drain/')
         )
     }
     self.assertEqual(
-        sw_shift_regs,
+        sw_shifts,
         {
             'software_feed/row_skew_1': 1,
             'software_feed/row_skew_2': 2,
@@ -211,7 +211,7 @@ class SystolicTest(absltest.TestCase):
         ],
     )
     self.assertCountEqual(
-        [n.name for n in Scheduler.graph.nodes if n.op == 'shift_reg'],
+        [n.name for n in Scheduler.graph.nodes if n.op == 'shift'],
         ['unit_pe/pipe_reg'],
     )
 
@@ -240,7 +240,7 @@ class SystolicTest(absltest.TestCase):
     self.assertEqual(ws_load_e, [Absent, True, False, False, False, False])
     self.assertEqual(ws_load_s, [Absent, False, True, False, False, False])
     self.assertCountEqual(
-        [n.name for n in Scheduler.graph.nodes if n.op == 'shift_reg'],
+        [n.name for n in Scheduler.graph.nodes if n.op == 'shift'],
         ['ws_pe/pipe_reg'],
     )
 
@@ -455,13 +455,13 @@ class SystolicTest(absltest.TestCase):
       )
     # Verify strict nearest-neighbor systolic topology: zero `when` nodes and
     # zero top-level nodes inside `systolic_array/`, exact coalesced register
-    # budget (29 `fby` + 15 `shift_reg`), and every inter-PE edge connecting
+    # budget (29 `fby` + 15 `shift`), and every inter-PE edge connecting
     # directly to a West or North neighbor PE.
     arr_nodes = [n for n in g.nodes if n.name.startswith('systolic_array/')]
     self.assertEmpty([n for n in arr_nodes if n.op == 'when'])
     self.assertEmpty([n for n in arr_nodes if len(n.name.split('/')) < 3])
     self.assertLen([n for n in arr_nodes if n.op == 'fby'], 29)
-    self.assertLen([n for n in arr_nodes if n.op == 'shift_reg'], 15)
+    self.assertLen([n for n in arr_nodes if n.op == 'shift'], 15)
     boundary_in_ids = {
         s.id
         for s in (
@@ -852,11 +852,11 @@ class SystolicTest(absltest.TestCase):
     pe11 = clks.scope_subgraph('systolic_array/pe_1_1')
     pe33 = clks.scope_subgraph('systolic_array/pe_3_3')
     self.assertLen([n for n in pe00.nodes if n.op == 'fby'], 3)
-    self.assertLen([n for n in pe00.nodes if n.op == 'shift_reg'], 1)
+    self.assertLen([n for n in pe00.nodes if n.op == 'shift'], 1)
     self.assertLen([n for n in pe11.nodes if n.op == 'fby'], 2)
-    self.assertLen([n for n in pe11.nodes if n.op == 'shift_reg'], 1)
+    self.assertLen([n for n in pe11.nodes if n.op == 'shift'], 1)
     self.assertLen([n for n in pe33.nodes if n.op == 'fby'], 1)
-    self.assertEmpty([n for n in pe33.nodes if n.op == 'shift_reg'])
+    self.assertEmpty([n for n in pe33.nodes if n.op == 'shift'])
     self.assertEqual(
         [(p.name, p.clock_expr) for p in pe33.signature.outputs[:2]],
         [('row_out', '<pruned>'), ('col_out', '<pruned>')],

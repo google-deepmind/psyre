@@ -35,17 +35,17 @@ pass:
    and `dst` are swapped back to true producer-to-consumer direction.
 3. **Custom schematic glyphs**: Replaces generic Graphviz boxes with domain
    symbols keyed by `NodeShapeSpec.kind`:
-   - `fby` / `post` / `shift_reg`: Centered square with a downward `∨` chevron
+   - `fby` / `post` / `shift`: Centered square with a downward `∨` chevron
      on the top wall (`fby`/`pre`, `STYLE_FBY`) or upward `∧` chevron on the
      bottom wall (`post`, dark violet `STYLE_POST` with white text and chevron).
-     `shift_reg` (`data-psyre-shape="shift-reg-trapezoid"`) combines the
+     `shift` (`data-psyre-shape="shift-reg-trapezoid"`) combines the
      lavender `fby`/`pre` register body and top `∨` notch with an amber
      (`STYLE_SELECTOR`) tapered output wing (`psyre-shift-reg-wing`) and dashed
      clock-crossing divider (`psyre-shift-reg-divider`, right side in `LR` with
      outgoing wire tails clamped onto the narrowed right vertical face, bottom
      side in `TB`) to distinguish its clock-shifting semantics. Counted
      `fby`/`pre`/`post`/`morph` nodes with `n > 1` append ` (n=k)` to the
-     right-hand side of their label (and `n=k` to tooltips), while `shift_reg`
+     right-hand side of their label (and `n=k` to tooltips), while `shift`
      displays ` (<stages>)`.
    - `when` / `whennot` / `merge` / `current`: Opposing trapezoids in `LR`
      layout (`when` flares left-to-right; `merge` and `current` narrow
@@ -83,7 +83,7 @@ pass:
    - `other`: Ordinary/double-bordered nodes (shifting labels right of left-side
      reset pins when present).
    - **Shared `LR` reset pin labels (`psyre-port-pin`)**: All non-`auto` /
-     non-`buffer` stateful glyphs (`fby`, `post`, `shift_reg`, `current` inside
+     non-`buffer` stateful glyphs (`fby`, `post`, `shift`, `current` inside
      its inner trapezoid wall, `sigma`, `static_stream_node`, and
      double-bordered stateful `other`) share `counter`'s left-side interior pin
      renderer in `LR` mode,

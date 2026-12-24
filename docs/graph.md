@@ -68,7 +68,7 @@ matching, preventing collisions with user `@psyre_comb`/`@psyre_sequ` functions
 named `merge`, `when`, `fby`, `ifthenelse`, etc.:
 
 - **Instantaneous vs. delayed edges**: `pre` treats `inputs[0]` as delayed
-  (`instantaneous=()`, `delayed=(inputs[0],)`); `shift_reg(..., stages >= 1)`
+  (`instantaneous=()`, `delayed=(inputs[0],)`); `shift(..., stages >= 1)`
   treats all data inputs as delayed (`instantaneous=()`, `delayed=inputs`);
   `fby` treats `inputs[0]` (init) as instantaneous and `inputs[1:]` as delayed;
   concrete Moore `buffer(..., ordering='moore')` treats data port `inputs[0]`
@@ -209,7 +209,7 @@ Re-exported from top-level `psyre`.
 - **Properties & methods**: `is_resolved`, `resolve(*, inputs, resets=())`,
   `input_streams()`, `rate_inputs()`, `is_primitive(*ops)`,
   `is_stream_op(*ops)`, `is_static_stream()`, `is_reset_latch()`,
-  `is_auto()`, `is_positive_shift_reg()`,
+  `is_auto()`, `is_positive_shift()`,
   `is_concrete_moore_buffer()`, `builtin_op()`, `arms_at_reset(reset_index)`,
   `prefixes_at_reset(reset_index)`, `scopes_at_reset(reset_index)`,
   `value_forward_args(args=None)`,

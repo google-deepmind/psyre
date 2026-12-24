@@ -392,7 +392,7 @@ class BpttTest(absltest.TestCase):
       self.assertEqual(step, out)
 
     # Also verifies `dimension == 1` (`every(1)` == `base`): `auto()` infers
-    # 3 cycle-breaking `shift_reg(1)` nodes (0 FIFOs) and matches `bptt.train`.
+    # 3 cycle-breaking `shift(1)` nodes (0 FIFOs) and matches `bptt.train`.
     for label, d1_samples in (
         ('two_samples', [([0.5], 0.4), ([-0.2], -0.3)]),
         ('one_sample', [([0.5], 0.4)]),
@@ -413,9 +413,9 @@ class BpttTest(absltest.TestCase):
                 if n.is_auto()
             },
             {
-                'params_auto_0': ('shift_reg', 1, True),
-                'params_auto_1': ('shift_reg', 1, True),
-                'params_auto_2': ('shift_reg', 1, True),
+                'params_auto_0': ('shift', 1, True),
+                'params_auto_1': ('shift', 1, True),
+                'params_auto_2': ('shift', 1, True),
             },
         )
         low_d1 = lower_buffers(g_d1, c_d1)
@@ -425,7 +425,7 @@ class BpttTest(absltest.TestCase):
             [
                 n
                 for n in low_d1.nodes
-                if n.op == 'shift_reg' and n.kwargs.get('stages') == 1
+                if n.op == 'shift' and n.kwargs.get('stages') == 1
             ],
             3,
         )

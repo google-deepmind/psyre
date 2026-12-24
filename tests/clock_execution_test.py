@@ -53,7 +53,7 @@ from psyre.common import (
     merge,
     post,
     reset,
-    shift_reg,
+    shift,
     tag_key,
     when,
     whennot,
@@ -271,7 +271,7 @@ class ClockExecutionTest(absltest.TestCase):
       clock_eq(clk(in_s), s >> P('(tf)*'))
       with reset(False):
         rep = with_clock(current(P('(tf)*'), in_s, 0), s)
-      stutter = shift_reg(rep, stages=1)
+      stutter = shift(rep, stages=1)
 
       # 1-stage shift register aligns right1 with stutter's +1 delay.
       d_right1 = auto(right1, delay=1)
@@ -283,7 +283,7 @@ class ClockExecutionTest(absltest.TestCase):
     self.assertLen(clk_sync.unifiers, 1)
     self.assertEqual(clk_sync.unifiers[0].kind, 'RIGHT_DRAIN')
     buf_node = next(n for n in g_sync.nodes if n.is_auto())
-    self.assertEqual(clk_sync.buffer_plan(buf_node).kind, 'shift_reg')
+    self.assertEqual(clk_sync.buffer_plan(buf_node).kind, 'shift')
     self.assertEqual(clk_sync.buffer_plan(buf_node).stages, 1)
 
     stutter_s, d_right1_s, weight_s = Scheduler.run_graph(
@@ -495,17 +495,17 @@ class ClockExecutionTest(absltest.TestCase):
       x = Stream([1, 2, 3, 4, 5, 6], period=[7], name='x')
       fast_in = when(fast, x)
       slow_in = whennot(fast, x)
-      fast_y = shift_reg(fast_in * 10, stages=1)
-      slow_y = shift_reg(slow_in * 100, stages=3)
+      fast_y = shift(fast_in * 10, stages=1)
+      slow_y = shift(slow_in * 100, stages=3)
       fast_aligned = auto(fast_y, delay=2)
-      fast_d3 = shift_reg(fast, stages=3)
+      fast_d3 = shift(fast, stages=3)
       return merge(fast_d3, fast_aligned, slow_y)
 
     g = build_graph(prog, timing=Timing.SYNC)
     clocks = check_clocks(g)
     buf_node = next(n for n in g.nodes if n.is_auto())
     plan = clocks.buffer_plan(buf_node)
-    self.assertEqual(plan.kind, 'shift_reg')
+    self.assertEqual(plan.kind, 'shift')
     self.assertEqual(plan.stages, 2)
 
     self._assert_full_parity(
@@ -514,7 +514,7 @@ class ClockExecutionTest(absltest.TestCase):
         expected_sync=[Absent, Absent, Absent, 10, 200, 30, 40, 500],
     )
 
-    # Base-left-shift `shift_reg` under SYNC does not attach an extra reader
+    # Base-left-shift `shift` under SYNC does not attach an extra reader
     # port to a dynamic `fast` stream, so `fast` evicts cleanly.
     observed_eviction: list[int] = []
 
@@ -522,10 +522,10 @@ class ClockExecutionTest(absltest.TestCase):
       fast = fby(True, lambda: ~fast)
       fast.name = 'dyn_fast'
       x = Stream([1, 2, 3, 4], period=[5], name='x')
-      fast_y = shift_reg(when(fast, x) * 10, stages=1)
-      slow_y = shift_reg(whennot(fast, x) * 100, stages=3)
+      fast_y = shift(when(fast, x) * 10, stages=1)
+      slow_y = shift(whennot(fast, x) * 100, stages=3)
       fast_aligned = auto(fast_y, delay=2)
-      return merge(shift_reg(fast, stages=3), fast_aligned, slow_y)
+      return merge(shift(fast, stages=3), fast_aligned, slow_y)
 
     g_dyn = build_graph(dyn_fast_prog, timing=Timing.SYNC)
     dyn_fast = g_dyn.resolve_named_streams(('dyn_fast',))['dyn_fast']
@@ -538,7 +538,7 @@ class ClockExecutionTest(absltest.TestCase):
 
     with mock.patch.object(SlotChannel, 'configure_eviction', spy_configure):
       Scheduler.run_graph(g_dyn, horizon=12)
-    # Only the 4 real graph consumers (`fby`, `when`, `whennot`, `shift_reg`),
+    # Only the 4 real graph consumers (`fby`, `when`, `whennot`, `shift`),
     # with zero extra lowered clock reader from `fast_aligned`.
     self.assertEqual(observed_eviction, [4])
     # Caller's Stage-1 graph stays intact with its `auto` node.
@@ -603,7 +603,7 @@ class ClockExecutionTest(absltest.TestCase):
     with self.assertRaises(CausalityError):
       check_causality(g, clocks=clocks)
 
-  # 5. Reset-scoped flushable auto-buffers & arm-local shift_reg
+  # 5. Reset-scoped flushable auto-buffers & arm-local shift
 
   def test_reset_scoped_flushable_auto_buffer(self):
     """`with reset(r):` flushes FIFO state and rewinds `w1`/`w2` in lockstep."""
@@ -624,8 +624,8 @@ class ClockExecutionTest(absltest.TestCase):
         expected_sync=[Absent, 10, Absent, Absent, 40, Absent, 60],
     )
 
-  def test_reset_scoped_arm_local_shift_reg_buffer(self):
-    """Arm-local `shift_reg` buffer under `with reset(r):`."""
+  def test_reset_scoped_arm_local_shift_buffer(self):
+    """Arm-local `shift` buffer under `with reset(r):`."""
     def prog():
       c = Stream([True, False, True, True, False, True, True, False], name='c')
       r = Stream(
@@ -641,7 +641,7 @@ class ClockExecutionTest(absltest.TestCase):
     clocks = check_clocks(g)
     buf_node = next(n for n in g.nodes if n.is_auto())
     plan = clocks.buffer_plan(buf_node)
-    self.assertEqual(plan.kind, 'shift_reg')
+    self.assertEqual(plan.kind, 'shift')
     self.assertEqual(plan.out_left_shift, 0)
     self.assertEqual(plan.stages, 1)
     # `c` active at ticks 0(10), 2(30), 3(40, reset!), 5(60), 6(70).
@@ -655,7 +655,7 @@ class ClockExecutionTest(absltest.TestCase):
     )
 
   def test_reset_scoped_shifted_dependent_fifo(self):
-    """Reset-scoped shifted dependent FIFO flushes `shift_reg` preds."""
+    """Reset-scoped shifted dependent FIFO flushes `shift` preds."""
     def prog():
       c = Stream([True, False, True, True, False, True, True, False], name='c')
       r = Stream(
@@ -702,14 +702,14 @@ class ClockExecutionTest(absltest.TestCase):
 
     self._assert_full_parity(prog, horizon=8)
 
-  # 6. Subclocked `shift_reg` & shifted dependent FIFOs
+  # 6. Subclocked `shift` & shifted dependent FIFOs
 
-  def test_subclocked_shift_reg_kahn_sync_parity(self):
-    """Base-clock `shift_reg` on subclocked inputs matches SYNC under KAHN."""
+  def test_subclocked_shift_kahn_sync_parity(self):
+    """Base-clock `shift` on subclocked inputs matches SYNC under KAHN."""
     cases = [
         (
             'bool_when',
-            lambda: shift_reg(
+            lambda: shift(
                 when(
                     Stream([True, False, True, False, True, False]),
                     Stream([1, 2, 3, 4, 5, 6]),
@@ -720,7 +720,7 @@ class ClockExecutionTest(absltest.TestCase):
         ),
         (
             'bool_whennot',
-            lambda: shift_reg(
+            lambda: shift(
                 whennot(
                     Stream([True, False, True, False, True, False]),
                     Stream([1, 2, 3, 4, 5, 6]),
@@ -731,7 +731,7 @@ class ClockExecutionTest(absltest.TestCase):
         ),
         (
             'tagged_enum',
-            lambda: shift_reg(
+            lambda: shift(
                 when(
                     Stream([_Tag.A, _Tag.B, _Tag.A, _Tag.B, _Tag.A, _Tag.B]),
                     Stream([10, 20, 30, 40, 50, 60]),
@@ -745,16 +745,16 @@ class ClockExecutionTest(absltest.TestCase):
             [Absent, Absent, Absent, 10, Absent, 30],
         ),
         (
-            'chained_shift_reg',
-            lambda: shift_reg(
-                shift_reg(Stream([1, 2, 3, 4, 5, 6]), stages=1), stages=2
+            'chained_shift',
+            lambda: shift(
+                shift(Stream([1, 2, 3, 4, 5, 6]), stages=1), stages=2
             ),
             [Absent, Absent, Absent, 1, 2, 3],
         ),
         (
             'nested_subclock',
             lambda: (
-                lambda c1, x: shift_reg(
+                lambda c1, x: shift(
                     when(
                         when(
                             c1,
@@ -783,8 +783,8 @@ class ClockExecutionTest(absltest.TestCase):
         out_kahn = Scheduler.run_graph(g_kahn, horizon=6, clocks=clk_kahn)
         self.assertEqual(out_kahn, present_values(expected_sync))
 
-  def test_subclocked_shift_reg_with_reset_and_monomorphic_selector(self):
-    """Reset-scoped chained `shift_reg` & monomorphic static selector."""
+  def test_subclocked_shift_with_reset_and_monomorphic_selector(self):
+    """Reset-scoped chained `shift` & monomorphic static selector."""
     def prog_reset():
       r = Stream(
           [False, True, False, False, False, False], period=[False], name='r'
@@ -792,7 +792,7 @@ class ClockExecutionTest(absltest.TestCase):
       c = Stream([True, False, True, False, True, False], name='c')
       x = when(c, Stream([10, 20, 30, 40, 50, 60]))
       with reset(r):
-        return shift_reg(x, stages=1)
+        return shift(x, stages=1)
 
     expected_sync = [Absent, Absent, Absent, 30, Absent, 50]
     self.assertEqual(
@@ -810,8 +810,8 @@ class ClockExecutionTest(absltest.TestCase):
       c = Stream([True, False, True, True, False, True], name='c')
       x = when(c, Stream([10, 20, 30, 40, 50, 60]))
       with reset(r):
-        s1 = shift_reg(x, stages=1)
-        return shift_reg(s1, stages=1)
+        s1 = shift(x, stages=1)
+        return shift(s1, stages=1)
 
     self.assertEqual(
         present_values(
@@ -829,7 +829,7 @@ class ClockExecutionTest(absltest.TestCase):
           clock(en),
       )
       on_en = when(en, Stream([10, 20, 30, 40, 50, 60]))
-      return shift_reg(when(sel, on_en), stages=1)
+      return shift(when(sel, on_en), stages=1)
 
     out_s = Scheduler.run(prog_mono_sel, horizon=6, timing=Timing.SYNC)
     out_k = Scheduler.run(prog_mono_sel, horizon=6, timing=Timing.ASYNC)
@@ -861,7 +861,7 @@ class ClockExecutionTest(absltest.TestCase):
       c = Stream([True, False, True, True, False, True, True, False], name='c')
       on_c = when(c, Stream([1, 2, 3, 4, 5, 6, 7, 8]))
       with reset(False):
-        in_s = shift_reg(when(P('(tf)*'), on_c), stages=1)
+        in_s = shift(when(P('(tf)*'), on_c), stages=1)
       return auto(in_s, to=P('f(t)*') >> clk(on_c) >> P('(ft)*'))
 
     g1 = build_graph(prog_k1_and_k2, timing=Timing.SYNC)
@@ -884,7 +884,7 @@ class ClockExecutionTest(absltest.TestCase):
       on_c = when(c, Stream([1, 2, 3, 4, 5, 6, 7, 8]))
       clock_eq(v, clk(on_c))
       with reset(False):
-        in_s = shift_reg(when(P('(tf)*'), on_c), stages=1)
+        in_s = shift(when(P('(tf)*'), on_c), stages=1)
       return auto(in_s, to=P('f(t)*') >> v >> P('(ft)*'))
 
     self._assert_full_parity(
@@ -909,7 +909,7 @@ class ClockExecutionTest(absltest.TestCase):
     """Polymorphic static `ClockStep` with `delay_offset > 0`."""
     def prog_sr():
       c = Stream([True, False, True, False], name='c')
-      x = shift_reg(when(c, Stream([10, 20, 30, 40, 50, 60])), stages=1)
+      x = shift(when(c, Stream([10, 20, 30, 40, 50, 60])), stages=1)
       return auto(x, delay=1)
 
     self._assert_full_parity(
@@ -922,7 +922,7 @@ class ClockExecutionTest(absltest.TestCase):
       c = Stream([True, False, True, True], name='c')
       on_c = when(c, Stream([10, 20, 30, 40, 50, 60, 70, 80]))
       with reset(False):
-        in_s = shift_reg(when(P('(tf)*'), on_c), stages=1)
+        in_s = shift(when(P('(tf)*'), on_c), stages=1)
       return auto(in_s, to=P('f(t)*') >> clk(on_c) >> P('(ft)*'))
 
     self._assert_full_parity(prog_fifo_on_shifted_poly, horizon=8)
@@ -972,7 +972,7 @@ class ClockExecutionTest(absltest.TestCase):
       clock_eq(clk(u_d), s >> P('(tf)*'))
       with reset(False):
         rep = with_clock(current(P('(tf)*'), u_d, 0), s)
-      return shift_reg(rep, stages=1)
+      return shift(rep, stages=1)
 
     self._assert_full_parity(prog, horizon=8)
 
@@ -1280,8 +1280,8 @@ class ClockExecutionTest(absltest.TestCase):
 
     self._assert_full_parity(prog_nested_unifier_subclock, horizon=6)
 
-    # `shift_reg` on unified domain bridges cleanly in `materialize_unifiers`.
-    def prog_shift_reg_bridge():
+    # `shift` on unified domain bridges cleanly in `materialize_unifiers`.
+    def prog_shift_bridge():
       m, s = ClockVar('m'), ClockVar('s')
       u = Stream([False, True, False, True], period=[False], name='u', clock=m)
       d_val = Stream([1, 2, 3, 4], period=[5], name='d_val', clock=m)
@@ -1289,21 +1289,19 @@ class ClockExecutionTest(absltest.TestCase):
       clock_eq(clk(u_d), s >> P('(tf)*'))
       with reset(False):
         rep = with_clock(current(P('(tf)*'), u_d, 0), s)
-      return shift_reg(u_d, stages=1) + shift_reg(
-          when(P('(tf)*'), rep), stages=1
-      )
+      return shift(u_d, stages=1) + shift(when(P('(tf)*'), rep), stages=1)
 
-    self._assert_full_parity(prog_shift_reg_bridge, horizon=6)
+    self._assert_full_parity(prog_shift_bridge, horizon=6)
 
   def test_shifted_poly_selector_and_reset_scoped_base_fifo(self):
     """Shifted polymorphic static selector on subclock + reset-scoped FIFO."""
     # Named polymorphic static selector `c_poly` on subclock `clock(a)` shifted
-    # by `shift_reg(..., 2)` must advance on `clock(a)`, not `BASE_CLOCK`.
+    # by `shift(..., 2)` must advance on `clock(a)`, not `BASE_CLOCK`.
     def prog_shifted_poly_subclock():
       a = Stream([True, False, True, True, False, True], name='a')
       c_poly = Stream([True, False, True, True], period=[False], name='c_poly')
       x = Stream([10, 20, 30, 40, 50, 60], name='x')
-      return shift_reg(when(c_poly, when(a, x)), stages=2)
+      return shift(when(c_poly, when(a, x)), stages=2)
 
     self._assert_full_parity(
         prog_shifted_poly_subclock,
@@ -1320,7 +1318,7 @@ class ClockExecutionTest(absltest.TestCase):
       )
       x = Stream([1, 2, 3, 4, 5, 6, 7, 8], name='x')
       with reset(r):
-        in_s = shift_reg(when(P('(tf)*'), x), stages=1)
+        in_s = shift(when(P('(tf)*'), x), stages=1)
         return auto(in_s, to=P('f(t)*') >> P('(ft)*'))
 
     self._assert_full_parity(prog_reset_base_shifted_fifo, horizon=8)
@@ -1380,7 +1378,7 @@ class ClockExecutionTest(absltest.TestCase):
     # Causal feedback loop whose `base_clock` has `ClockStep(c, delay_offset=1)`
     # under fused `f(tf)*` runs directly without tick-0 deadlock.
     def prog_delayed_base_feedback():
-      in_s = shift_reg(
+      in_s = shift(
           when(
               P('(tf)*'),
               when(lambda: c, Stream([10, 20, 30, 40, 50, 60])),  # pylint: disable=undefined-variable
@@ -1417,7 +1415,7 @@ class ClockExecutionTest(absltest.TestCase):
     g_opt = build_graph(prog_on_base_buf, optimize=True)
     clks_opt = check_clocks(g_opt)
     bn = next(n for n in g_opt.nodes if n.is_auto())
-    self.assertEqual(clks_opt.buffer_plan(bn).kind, 'shift_reg')
+    self.assertEqual(clks_opt.buffer_plan(bn).kind, 'shift')
     self.assertEqual(
         Scheduler.run_graph(g_opt, horizon=4, clocks=clks_opt),
         [Absent, 1, 2, 3],
@@ -1493,7 +1491,7 @@ class ClockExecutionTest(absltest.TestCase):
       with reset(r):
         p = Stream(period=[False, True])
         x = whennot(p, counter(1))
-        y = shift_reg(x, stages=1)
+        y = shift(x, stages=1)
         return auto(y, to=P('f(t)*') >> P('(ft)*'))
 
     self._assert_full_parity(prog_whennot_reset_shifted, horizon=6)
@@ -1505,7 +1503,7 @@ class ClockExecutionTest(absltest.TestCase):
       r = Stream([False, False, True, False, False, False], name='r')
       x = when(p, counter(10))
       with reset(r):
-        y = shift_reg(x, stages=1)
+        y = shift(x, stages=1)
       return auto(when(P('(tf)*'), y), to=clk(y) >> P('(ft)*'))
 
     self._assert_full_parity(
@@ -1519,7 +1517,7 @@ class ClockExecutionTest(absltest.TestCase):
       r = Stream([False, False, True, False, False, False], name='r')
       c = Stream([True, True, False, True, True, True], name='c')
       with reset(r):
-        y = shift_reg(when(c, counter(1)), stages=1)
+        y = shift(when(c, counter(1)), stages=1)
       return auto(Stream([10, 20, 30, 40]), to=clk(y))
 
     self._assert_full_parity(
@@ -1528,15 +1526,15 @@ class ClockExecutionTest(absltest.TestCase):
         expected_sync=[Absent, 10, Absent, Absent, 20, 30],
     )
 
-    # P0 #6: `shift_reg`-planned buffer on polymorphic static with
+    # P0 #6: `shift`-planned buffer on polymorphic static with
     # `in_clk != BASE_CLOCK` materializes its input on `in_clk`.
-    def prog_poly_static_shift_reg():
+    def prog_poly_static_shift():
       c = Stream([True, False, True, False], name='c')
       s = Stream([10, 20, 30, 40])
       return auto(s, to=P('f(t)*') >> clock(c))
 
     self._assert_full_parity(
-        prog_poly_static_shift_reg,
+        prog_poly_static_shift,
         horizon=4,
         expected_sync=[Absent, 10, Absent, 20],
     )
@@ -1657,58 +1655,56 @@ class ClockExecutionTest(absltest.TestCase):
     with self.assertRaises(ClockError):
       Scheduler.run_graph(g_usym_scott, horizon=4)
 
-    # Chained `shift_reg` on a polymorphic `fby` clock checks cleanly under the
+    # Chained `shift` on a polymorphic `fby` clock checks cleanly under the
     # basic `_ClockAnalyzer` (without any `auto()` or annotations).
-    def prog_chained_poly_shift_reg():
+    def prog_chained_poly_shift():
       fast = fby(True, lambda: ~fast)
       x = Stream([1, 2, 3, 4], period=[5])
-      fast_y = shift_reg(when(fast, x) * 10, stages=1)
-      fast_aligned = shift_reg(fast_y, stages=2)
-      slow_y = shift_reg(whennot(fast, x) * 100, stages=3)
-      return merge(shift_reg(fast, stages=3), fast_aligned, slow_y)
+      fast_y = shift(when(fast, x) * 10, stages=1)
+      fast_aligned = shift(fast_y, stages=2)
+      slow_y = shift(whennot(fast, x) * 100, stages=3)
+      return merge(shift(fast, stages=3), fast_aligned, slow_y)
 
-    g_csr = build_graph(prog_chained_poly_shift_reg, timing=Timing.SYNC)
+    g_csr = build_graph(prog_chained_poly_shift, timing=Timing.SYNC)
     check_clocks(g_csr)
     self.assertEqual(
         Scheduler.run_graph(g_csr, horizon=6),
         [Absent, Absent, Absent, 10, 200, 30],
     )
 
-    # Chained `shift_reg` on `base` unifies with an equal-delay `shift_reg` on a
+    # Chained `shift` on `base` unifies with an equal-delay `shift` on a
     # polymorphic root under the basic `_ClockAnalyzer`.
-    def prog_chained_base_vs_poly_shift_reg():
+    def prog_chained_base_vs_poly_shift():
       x = counter(1)
       s = fby(10, lambda: s + 10)
-      return shift_reg(shift_reg(x, stages=1), stages=1) + shift_reg(
-          s, stages=2
-      )
+      return shift(shift(x, stages=1), stages=1) + shift(s, stages=2)
 
-    g_cbp = build_graph(prog_chained_base_vs_poly_shift_reg, timing=Timing.SYNC)
+    g_cbp = build_graph(prog_chained_base_vs_poly_shift, timing=Timing.SYNC)
     check_clocks(g_cbp)
     self.assertEqual(
         Scheduler.run_graph(g_cbp, horizon=5),
         [Absent, Absent, 11, 22, 33],
     )
 
-    # Nested `shift_reg`s under distinct `reset(...)` scopes over a polymorphic
+    # Nested `shift`s under distinct `reset(...)` scopes over a polymorphic
     # root exercise recursive `_LeftShiftTerm` comparison, decomposition, and
     # selector unwrapping in `_ClockAnalyzer`.
-    def prog_nested_reset_poly_shift_reg():
+    def prog_nested_reset_poly_shift():
       r1 = Stream([False, False, True, False, False, False], period=[False])
       r2 = Stream([False, False, False, True, False, False], period=[False])
       fast = fby(True, lambda: ~fast)
       x = Stream([1, 2, 3, 4], period=[5])
       with reset(r1):
-        f1 = shift_reg(fast, stages=1)
-        a1 = shift_reg(when(fast, x) * 10, stages=1)
-        b1 = shift_reg(whennot(fast, x) * 100, stages=1)
+        f1 = shift(fast, stages=1)
+        a1 = shift(when(fast, x) * 10, stages=1)
+        b1 = shift(whennot(fast, x) * 100, stages=1)
       with reset(r2):
-        f2 = shift_reg(f1, stages=1)
-        a2 = shift_reg(a1, stages=1)
-        b2 = shift_reg(b1, stages=1)
+        f2 = shift(f1, stages=1)
+        a2 = shift(a1, stages=1)
+        b2 = shift(b1, stages=1)
         return merge(f2, a2, b2)
 
-    g_nrp = build_graph(prog_nested_reset_poly_shift_reg, timing=Timing.SYNC)
+    g_nrp = build_graph(prog_nested_reset_poly_shift, timing=Timing.SYNC)
     check_clocks(g_nrp)
     self.assertEqual(
         Scheduler.run_graph(g_nrp, horizon=6),
@@ -1730,7 +1726,7 @@ class ClockExecutionTest(absltest.TestCase):
     self._assert_full_parity(prog_unifier_poly_reset, horizon=6)
 
   def test_scott_domain_periodic_post_and_auto(self):
-    """Tests `Domain.SCOTT` with periodic `post`, `shift_reg`, and `auto`."""
+    """Tests `Domain.SCOTT` with periodic `post`, `shift`, and `auto`."""
 
     # 1. `post` on a periodic subclock (`P('(tf)*')`) + `auto()`.
     def prog_periodic_post():
@@ -1747,12 +1743,12 @@ class ClockExecutionTest(absltest.TestCase):
     self.assertEqual(out_kahn, [Absent, 30, Absent, 50, Absent, Bottom])
     self.assertEqual(out_scott, out_kahn)
 
-    # 2. `post` on a shifted + reset-scoped clock (`shift_reg` inside `reset`).
+    # 2. `post` on a shifted + reset-scoped clock (`shift` inside `reset`).
     def prog_shifted_reset_post():
       r = Stream([False, False, False, True, False, False], name='r')
       x = Stream([1, 2, 3, 4, 5, 6], name='x')
       with reset(r):
-        sr = shift_reg(x, stages=1)
+        sr = shift(x, stages=1)
         return post(sr, 1)
 
     out_sr_kahn = Scheduler.run(
@@ -1819,9 +1815,9 @@ class ClockExecutionTest(absltest.TestCase):
       a = fby(1, lambda: a + 1)
       b = fby(10, lambda: b + 10)
       with reset(r1):
-        s1 = shift_reg(a, stages=1)
+        s1 = shift(a, stages=1)
       with reset(r2):
-        s2_inner = shift_reg(b, stages=1)
+        s2_inner = shift(b, stages=1)
       with reset(r1):
         s2 = when(P('f(t)*'), s2_inner)
       return (s1 + s2, a + counter(1))
@@ -1838,7 +1834,7 @@ class ClockExecutionTest(absltest.TestCase):
           c = Stream([True, False, True, False], name='c')
           a = fby(1, lambda: a + 1)
           b = fby(10, lambda: b + 10)
-          s1 = shift_reg(a, stages=1)
+          s1 = shift(a, stages=1)
           if wrap_lhs:
             s1 = when(P('f(t)*'), s1)
             s2 = when(P('ff(t)*'), b)
@@ -1855,7 +1851,7 @@ class ClockExecutionTest(absltest.TestCase):
     # Positive control: peeling against a grounded `_BaseTerm` succeeds.
     def prog_base_root_delay():
       a = fby(1, lambda: a + 1)
-      s1 = when(P('f(t)*'), shift_reg(a, stages=1))
+      s1 = when(P('f(t)*'), shift(a, stages=1))
       s2 = when(P('ff(t)*'), counter(10))
       return s1 + s2
 

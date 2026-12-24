@@ -40,7 +40,7 @@ from psyre.common import (
     psyre_loop,
     psyre_sequ,
     pull,
-    shift_reg,
+    shift,
     wait_horizon,
     when,
     whennot,
@@ -188,7 +188,7 @@ class IncrementalEquivalenceTest(absltest.TestCase):
       return {
           'buf_concrete': buffer(when(w, src), w, r, size=4),
           'buf_abstract': auto(when(w, src), to=P('0(1.1.0)*')),
-          'sreg': shift_reg(src, stages=2),
+          'sreg': shift(src, stages=2),
       }
 
     def prog_match_and_automaton() -> dict[str, Stream]:

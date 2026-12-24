@@ -975,7 +975,7 @@ def _node_palette(node: graph_lib.Node, in_cycle: bool) -> tuple[str, str, str]:
     return gui.STYLE_SELECTOR
   if node.is_primitive(*_MUX_OPS, 'current'):
     return gui.STYLE_MUX
-  if node.is_primitive(*_FBY_LIKE_OPS, 'shift_reg'):
+  if node.is_primitive(*_FBY_LIKE_OPS, 'shift'):
     return gui.STYLE_FBY
   if node.is_primitive('post'):
     return gui.STYLE_POST
@@ -1019,7 +1019,7 @@ def _node_tooltip(
     parts.append(f'match={sel_lbl}')
   if (n_val := _counted_delay(node)) is not None:
     parts.append(f'n={n_val}')
-  if node.is_primitive('shift_reg'):
+  if node.is_primitive('shift'):
     parts.append(f"stages={node.kwargs.get('stages', 1)}")
   if buf_plan is not None:
     parts.append(buf_plan.format_detail())
@@ -1048,7 +1048,7 @@ def _format_fifo_label(
     return disp_name
   if buf_plan.kind == 'wire':
     return f'{disp_name} (wire)'
-  if buf_plan.kind == 'shift_reg':
+  if buf_plan.kind == 'shift':
     return f'{disp_name} (sr:{buf_plan.stages})'
   return f'{disp_name} ({buf_plan.size}, {buf_plan.ordering})'
 
@@ -1107,7 +1107,7 @@ def _make_op_node_attrs(
       'penwidth': '1.6',
   }
   kind: gui.NodeKind = 'other'
-  if node.is_primitive('shift_reg'):
+  if node.is_primitive('shift'):
     display_label = f"{disp_name} ({node.kwargs.get('stages', 1)})"
   elif n_val is not None:
     display_label = f'{disp_name} (n={n_val})'
@@ -1124,16 +1124,16 @@ def _make_op_node_attrs(
   )
   set_wh = False
 
-  if node.is_primitive(*_FBY_LIKE_OPS, 'post', 'shift_reg'):
+  if node.is_primitive(*_FBY_LIKE_OPS, 'post', 'shift'):
     if node.op == 'post':
       kind = 'post'
-    elif node.op == 'shift_reg':
-      kind = 'shift_reg'
+    elif node.op == 'shift':
+      kind = 'shift'
     else:
       kind = 'fby'
     n_lines, max_len = _label_line_metrics(display_label)
     text_w_in = 0.095 * max_len + (0.22 if has_pin_labels else 0.34)
-    if kind == 'shift_reg':
+    if kind == 'shift':
       # Reserve ~20% on the output side for the tapered clock-shift wing.
       body_w_in = (left_col_in + text_w_in) / 0.80
       cap_in = 2.05 if has_pin_labels else 1.75
@@ -2470,7 +2470,7 @@ class _DotBuilder:
           or (
               self.opts.rankdir == 'LR'
               and ':' not in src_ep
-              and src_spec.kind in ('merge', 'current', 'shift_reg')
+              and src_spec.kind in ('merge', 'current', 'shift')
           )
       ):
         src_ep = f'{base_src}:{self.out_port}'
@@ -2528,7 +2528,7 @@ class _DotBuilder:
             node.is_primitive('post')
             and self.graph.domain is common.Domain.SCOTT
         )
-        or node.is_positive_shift_reg()
+        or node.is_positive_shift()
         or (node.is_concrete_moore_buffer() and port_idx == 0)
         or (port_idx == 0 and ctx.is_cycle_breaking_buf(node))
     )
@@ -3115,7 +3115,7 @@ class _DotBuilder:
     # `<TABLE>` anchor and the grid boundary so `mincross`'s `medianvalue()`
     # pass sees distinct strictly ordered neighbor indices per lane (rather than
     # one shared table node), sorting lanes globally across interleaved glue
-    # nodes (`when`, `shift_reg`) that would otherwise trap adjacent-only
+    # nodes (`when`, `shift`) that would otherwise trap adjacent-only
     # `transpose_step()` swaps. Avoid setting `group` on lanes: `dot` gives
     # same-group edges `ED_xpenalty = CL_CROSS (1000)`, locking sweeps into
     # scrambled initial BFS permutations. Tapering parallel lane-edge counts

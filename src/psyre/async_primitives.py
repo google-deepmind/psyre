@@ -29,7 +29,7 @@ from psyre.common import (
     UNREADY,
     prepare_buffer,
     prepare_merge,
-    prepare_shift_reg,
+    prepare_shift,
     prepare_when,
     prepare_whennot,
     psyre_loop,
@@ -82,7 +82,7 @@ __all__ = (
     'pre',
     'prefix_sum',
     'scan',
-    'shift_reg',
+    'shift',
     'switch',
     'to_bool',
     'to_float',
@@ -146,17 +146,15 @@ def buffer(
   )
 
 
-@psyre_loop(prepare=prepare_shift_reg)
-async def shift_reg(
-    o_stream, i_stream, present_stream=None, *, stages: int = 1
-):
+@psyre_loop(prepare=prepare_shift)
+async def shift(o_stream, i_stream, present_stream=None, *, stages: int = 1):
   """`stages`-slot shift register under `Timing.ASYNC` (flushes on reset).
 
   Static clock checking (`psyre.clock`) enforces `delay(stages) >> clk(i)` on
   the output and requires activation/reset scopes on subclocked consumers, so
   eliding leading `Absent` slots preserves exact finite-horizon parity with
   `Timing.SYNC`. When `present_stream` is provided (inserted by
-  `lower_resets()` for a base-clock `shift_reg` consuming a strictly subclocked
+  `lower_resets()` for a base-clock `shift` consuming a strictly subclocked
   input under `Timing.ASYNC`), pulls `(val, present)` each base tick and shifts
   `val` when `present` is truthy or `Absent` otherwise.
   """

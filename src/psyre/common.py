@@ -923,11 +923,11 @@ def prepare_auto(
   return (i_stream,), kwargs
 
 
-def prepare_shift_reg(
+def prepare_shift(
     i_stream: Any, stages: int = 1
 ) -> tuple[tuple[Any, ...], dict[str, Any]]:
-  """Validates `shift_reg(i_stream, stages=1)` arguments."""
-  validate_non_negative_int(stages, 'shift_reg stages')
+  """Validates `shift(i_stream, stages=1)` arguments."""
+  validate_non_negative_int(stages, 'shift stages')
   return (i_stream,), {'stages': stages}
 
 
@@ -2079,7 +2079,7 @@ def auto(
 
   Bridges mismatching periodic or shifted clocks (`clk_in <= clk_out`, equal
   asymptotic rate, shared dependent base spine, matching reset scope) by
-  inferring the minimal causal `BufferPlan` (`wire`, `shift_reg`, or `fifo`) in
+  inferring the minimal causal `BufferPlan` (`wire`, `shift`, or `fifo`) in
   `check_clocks()` and lowering it in `lower_buffers()`. When `x` is a PyTree
   (tuple, list, dict, NamedTuple, or registered type) containing `Stream` or
   thunk leaves, maps elementwise across all leaves and reconstructs the
@@ -2254,16 +2254,16 @@ scan = make_primitive(
     ),
     signature=_sig_from(prepare_scan),
 )
-shift_reg = make_primitive(
-    'shift_reg',
+shift = make_primitive(
+    'shift',
     doc=(
-        'Cycle-breaking `stages`-cycle shift register `shift_reg(i_stream, '
+        'Cycle-breaking `stages`-cycle shift register `shift(i_stream, '
         'stages=1)`: shifts raw `(value | Absent)` slots by `stages` active '
         'ticks of its execution clock under `Timing.SYNC` (flushing to '
         '`Absent` on reset) and tracks presence identically under '
         '`Timing.ASYNC`.'
     ),
-    signature=_sig_from(prepare_shift_reg),
+    signature=_sig_from(prepare_shift),
 )
 switch = make_primitive(
     'switch',

@@ -54,7 +54,7 @@ from psyre.common import (
     psyre_node,
     psyre_sequ,
     reset,
-    shift_reg,
+    shift,
     switch,
     when,
     whennot,
@@ -3100,14 +3100,14 @@ class VisualizeTest(absltest.TestCase):
     self.assertIn('mclimit=0.25', dot_big)
     self.assertNotIn('_tap"', dot_big)
 
-  def test_shift_reg_and_auto_buffer_visualization(self):
-    """Renders `shift_reg (k)`, `auto` buffer plans, and Moore cycles."""
+  def test_shift_and_auto_buffer_visualization(self):
+    """Renders `shift (k)`, `auto` buffer plans, and Moore cycles."""
     def prog():
       data = Stream([1, 2, 3, 4], period=[5], name='data')
       c = Stream([True, False, True, True], name='c')
       x = when(P('(tftffttf)*'), data)
       fifo_y = auto(x, to=P('(ft)*'), name='adapt_fifo')
-      sr_y = shift_reg(fifo_y, stages=2, name='pipe_sr')
+      sr_y = shift(fifo_y, stages=2, name='pipe_sr')
       buf_sr = auto(when(c, data), delay=1, name='align_sr')
       wire_y = auto(buf_sr, name='wire_buf')
       # Cyclic pure Moore buffer (must NOT be highlighted as a causality cycle).
@@ -3125,7 +3125,7 @@ class VisualizeTest(absltest.TestCase):
 
     sr_el = g_by_id[f"psyre_n_{by_name['pipe_sr'].id}"]
     self.assertIn('stages=2', sr_el.get('data-psyre-info', ''))
-    self.assertEqual(sr_el.get('data-psyre-kind'), 'shift_reg')
+    self.assertEqual(sr_el.get('data-psyre-kind'), 'shift')
     sr_text = ''.join(sr_el.itertext())
     self.assertIn('pipe_sr (2)', sr_text)
     sr_poly = sr_el.find(f'{_SVG_NS}polygon')
@@ -3139,7 +3139,7 @@ class VisualizeTest(absltest.TestCase):
     self.assertIn('data-psyre-shape="shift-reg-trapezoid"', svg_tb)
     self.assertIn('psyre-shift-reg-wing', svg_tb)
     html_out = visualize.render_html(g, collapse_automata=False)
-    self.assertIn('shift_reg (∨»)', html_out)
+    self.assertIn('shift (∨»)', html_out)
 
     fifo_el = g_by_id[f"psyre_n_{by_name['adapt_fifo'].id}"]
     self.assertIn(
@@ -3148,9 +3148,7 @@ class VisualizeTest(absltest.TestCase):
     self.assertIn('adapt_fifo (1, mealy)', ''.join(fifo_el.itertext()))
 
     buf_sr_el = g_by_id[f"psyre_n_{by_name['align_sr'].id}"]
-    self.assertIn(
-        'plan=shift_reg(stages=1)', buf_sr_el.get('data-psyre-info', '')
-    )
+    self.assertIn('plan=shift(stages=1)', buf_sr_el.get('data-psyre-info', ''))
     self.assertIn('align_sr (sr:1)', ''.join(buf_sr_el.itertext()))
 
     wire_el = g_by_id[f"psyre_n_{by_name['wire_buf'].id}"]
@@ -3159,7 +3157,7 @@ class VisualizeTest(absltest.TestCase):
     self.assertIn('wire_buf (wire)', ''.join(wire_el.itertext()))
     # Activity cluster label must match node clock without double-printing it.
     self.assertIn('clock: f(t)* &gt;&gt; clock(c)', svg)
-    self.assertNotIn('shift_reg(c, 1)', svg)
+    self.assertNotIn('shift(c, 1)', svg)
 
     # Scoped @psyre_node on a left-shifted dependent clock keeps cluster labels,
     # expanded scope tooltips, and collapsed box tooltips consistent.
@@ -3170,7 +3168,7 @@ class VisualizeTest(absltest.TestCase):
     def scoped_shifted_prog():
       data = Stream([1, 2, 3, 4], period=[5], name='data')
       c = Stream([True, False, True, True], name='c')
-      shifted = shift_reg(when(c, data), stages=1, name='sr_c')
+      shifted = shift(when(c, data), stages=1, name='sr_c')
       return shifted_scope(shifted)
 
     g_scoped = build_graph(scoped_shifted_prog, timing=Timing.SYNC)
@@ -3178,7 +3176,7 @@ class VisualizeTest(absltest.TestCase):
         g_scoped, rankdir='LR', collapse_automata=False
     )
     self.assertIn('clock: f(t)* &gt;&gt; clock(c)', svg_expanded)
-    self.assertNotIn('shift_reg(c, 1)', svg_expanded)
+    self.assertNotIn('shift(c, 1)', svg_expanded)
     root_exp = ET.fromstring(svg_expanded)
     scope_cluster = next(
         el
@@ -3192,7 +3190,7 @@ class VisualizeTest(absltest.TestCase):
     svg_collapsed = visualize.render_svg(
         g_scoped, rankdir='LR', collapse_automata=True
     )
-    self.assertNotIn('shift_reg(c, 1)', svg_collapsed)
+    self.assertNotIn('shift(c, 1)', svg_collapsed)
     root_col = ET.fromstring(svg_collapsed)
     scope_box = next(
         el
@@ -3204,20 +3202,20 @@ class VisualizeTest(absltest.TestCase):
     )
 
     # Polymorphic left-shifted dependent clock suppresses matching shift, while
-    # reset-scoped leading delay preserves `shift_reg` to match node tooltips.
+    # reset-scoped leading delay preserves `shift` to match node tooltips.
     def poly_and_reset_shifted_prog():
       a = ClockVar('a')
       c = Stream([True, False, True, True], name='c')
       s = Stream([1, 2, 3], period=[4], name='s', clock=a)
-      poly_shifted = shift_reg(when(c, s), stages=1, name='poly_sr') + 1
+      poly_shifted = shift(when(c, s), stages=1, name='poly_sr') + 1
       r = Stream.on_base([False, False, True, False], name='r')
       c_base = Stream.on_base([True, False, True, True], name='c_base')
       x_base = Stream.on_base([1, 2, 3, 4], name='x_base')
       with reset(r):
         rst_shifted = (
             when(
-                shift_reg(c_base, stages=1),
-                shift_reg(x_base, stages=1),
+                shift(c_base, stages=1),
+                shift(x_base, stages=1),
             )
             + 1
         )
@@ -3228,10 +3226,8 @@ class VisualizeTest(absltest.TestCase):
     )
     svg_pr = visualize.render_svg(g_pr, rankdir='LR')
     self.assertIn('clock: f(t)* &gt;&gt; ?a &gt;&gt; clock(c)', svg_pr)
-    self.assertNotIn('shift_reg(c, 1)', svg_pr)
-    self.assertIn(
-        'clock: f(t)* &gt;&gt; clock(shift_reg(c_base, 1))', svg_pr
-    )
+    self.assertNotIn('shift(c, 1)', svg_pr)
+    self.assertIn('clock: f(t)* &gt;&gt; clock(shift(c_base, 1))', svg_pr)
 
     # Cyclic Moore buffers break causality cycles cleanly (no CAUSALITY_CYCLE).
     for nm in ('moore_b1', 'moore_b2'):
@@ -3259,10 +3255,10 @@ class VisualizeTest(absltest.TestCase):
     self.assertIn('clock: (tf)*', svg_poly)
 
     # Concrete Moore buffer data edge is delayed, and collapsed @psyre_node box
-    # breaking a feedback loop via shift_reg marks the incoming edge back-edge.
+    # breaking a feedback loop via shift marks the incoming edge back-edge.
     @psyre_node('stage')
     def delayed_stage(inp):
-      return shift_reg(inp, stages=1, name='inner_sr')
+      return shift(inp, stages=1, name='inner_sr')
 
     def box_prog():
       p_in = Stream.on_base(
@@ -3305,7 +3301,7 @@ class VisualizeTest(absltest.TestCase):
     )
 
     # Collapsed `@psyre_node('stage')` box breaking a feedback loop via
-    # `shift_reg` marks its incoming feedback edge as a dashed `#7C3AED`
+    # `shift` marks its incoming feedback edge as a dashed `#7C3AED`
     # back-edge (`is_box_back_edge`).
     svg_col = visualize.render_svg(
         g_box, rankdir='LR', collapse_automata=True
@@ -3337,19 +3333,19 @@ class VisualizeTest(absltest.TestCase):
       row_in = [
           Stream([1, 2], name=f'r{i}')
           if i == 0
-          else shift_reg(Stream([1, 2], name=f'r{i}'), stages=i)
+          else shift(Stream([1, 2], name=f'r{i}'), stages=i)
           for i in range(4)
       ]
       col_in = [
           Stream([3, 4], name=f'c{j}')
           if j == 0
-          else shift_reg(Stream([3, 4], name=f'c{j}'), stages=j)
+          else shift(Stream([3, 4], name=f'c{j}'), stages=j)
           for j in range(4)
       ]
       mode = Stream([True, False], name='mode')
       mode_row = [mode]
       for j in range(1, 4):
-        mode_row.append(shift_reg(mode_row[-1], stages=1, name=f'mode_col_{j}'))
+        mode_row.append(shift(mode_row[-1], stages=1, name=f'mode_col_{j}'))
 
       with reset(Stream(False)):
         grid = []
@@ -3368,8 +3364,8 @@ class VisualizeTest(absltest.TestCase):
               acc = fby(0, lambda: nxt, name='acc')
               val = ifthenelse(m, a + b, acc)
               nxt = val if ps is None else val + ps
-              out_r = shift_reg(a, stages=1, name='row_reg') if east else a
-              out_c = shift_reg(b, stages=1, name='col_reg') if south else b
+              out_r = shift(a, stages=1, name='row_reg') if east else a
+              out_c = shift(b, stages=1, name='col_reg') if south else b
               return out_r, out_c, nxt
 
             row_out.append(pe(r_s, c_s, m_s, ps_s))
@@ -3379,7 +3375,7 @@ class VisualizeTest(absltest.TestCase):
     g = build_graph(wavefront_mesh, timing=Timing.SYNC)
     # Expanding `mesh` shows all 16 PEs plus >20 `when(delay(1), ...)` glue
     # nodes; `pe_3_3` has `base_act = f6(t)*` while `pe_0_0..pe_3_2` have
-    # `base` due to their `shift_reg` outputs.
+    # `base` due to their `shift` outputs.
     svg = visualize.render_svg(
         g, rankdir='LR', collapse_automata=True, expanded_automata=('mesh',)
     )
