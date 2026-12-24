@@ -1163,6 +1163,17 @@ class CapturedEnv:
         node_scopes=node_scope_stack.get(),
     )
 
+  def at_reset(self, reset_index: int) -> 'CapturedEnv':
+    """Slices all captured stacks to entries active at `resets[reset_index]`."""
+    return CapturedEnv(
+        arms=tuple(a for a in self.arms if a.reset_depth <= reset_index),
+        prefixes=tuple(p for p in self.prefixes if p[1] <= reset_index),
+        resets=self.resets[:reset_index],
+        node_scopes=tuple(
+            sc for sc in self.node_scopes if sc[1] <= reset_index
+        ),
+    )
+
   @contextlib.contextmanager
   def restore(self) -> Generator[None, None, None]:
     """Temporarily restores the captured Stage-1 context stacks."""

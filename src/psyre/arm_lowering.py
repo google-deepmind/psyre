@@ -141,7 +141,9 @@ def lower_arms(builder: Any) -> None:
   #      for every node.
   #   3. Nested `ArmScope` condition alignment so `node.arms` stays synced with
   #      inner `merge` selector streams after `optimize_graph` folds.
-  if not any(node.arms or node.merge_arms for node in graph.nodes):
+  if not any(
+      node.arms or node.merge_arms for node in graph.nodes
+  ) and not any(len(d.arms) > 1 for d in graph.clock_predicates):
     return
 
   def resolve_scope_cond(scope: ArmScope) -> Stream:
@@ -405,13 +407,13 @@ def lower_arms(builder: Any) -> None:
     if node.is_stateful and (node.resets or node_arms):
       has_full_depth = False
       for r_idx, r_s in enumerate(node.resets):
-        r_arms = node.arms_at_reset(r_idx)
-        r_pfxs = node.prefixes_at_reset(r_idx)
-        r_scopes = node.scopes_at_reset(r_idx)
-        new_resets.append(lower_stream(r_s, r_arms, r_pfxs, r_scopes))
+        r_env = node.env_at_reset(r_idx)
+        new_resets.append(
+            lower_stream(r_s, r_env.arms, r_env.prefixes, r_env.node_scopes)
+        )
         has_full_depth = has_full_depth or (
             not graph.is_polymorphic_static(r_s)
-            and len(r_arms) == len(node_arms)
+            and len(r_env.arms) == len(node_arms)
         )
       if node_arms and not has_full_depth and scopes_to_steps(node_arms):
         # Anchor activation-clock cadence on stateful subclocked nodes so
@@ -460,13 +462,13 @@ def lower_arms(builder: Any) -> None:
   # `when(Stream(True), seq)` to polymorphic `seq`) keep `node.arms` aligned
   # with the corresponding inner `merge` selector stream.
   scope_cache: dict[ArmScope, ArmScope] = {}
-  node_idx = 0
-  while node_idx < len(graph.nodes):
-    node = graph.nodes[node_idx]
-    node_idx += 1
-    if len(node.arms) <= 1:
-      continue
-    orig_arms = node.arms
+
+  def _lower_arm_stack(
+      orig_arms: tuple[ArmScope, ...],
+  ) -> tuple[ArmScope, ...]:
+    """Lowers nested `ArmScope` selectors onto their enclosing arm prefixes."""
+    if len(orig_arms) <= 1:
+      return orig_arms
     new_arms: list[ArmScope] = [orig_arms[0]]
     arms_changed = False
     for idx in range(1, len(orig_arms)):
@@ -486,8 +488,34 @@ def lower_arms(builder: Any) -> None:
       if cached is not scope:
         arms_changed = True
       new_arms.append(cached)
-    if arms_changed:
-      node.arms = tuple(new_arms)
+    return tuple(new_arms) if arms_changed else orig_arms
+
+  node_idx = 0
+
+  def _drain_nodes() -> None:
+    """Lowers nested arm stacks on any newly visited or appended nodes."""
+    nonlocal node_idx
+    while node_idx < len(graph.nodes):
+      node = graph.nodes[node_idx]
+      node_idx += 1
+      lowered_arms = _lower_arm_stack(node.arms)
+      if lowered_arms is not node.arms:
+        node.arms = lowered_arms
+
+  _drain_nodes()
+  if graph.clock_predicates:
+    new_preds: list[Any] = []
+    preds_changed = False
+    for directive in graph.clock_predicates:
+      lowered_arms = _lower_arm_stack(directive.arms)
+      if lowered_arms is not directive.arms:
+        new_preds.append(dataclasses.replace(directive, arms=lowered_arms))
+        preds_changed = True
+      else:
+        new_preds.append(directive)
+    if preds_changed:
+      graph.replace_clock_predicates(new_preds)
+    _drain_nodes()
 
   # All arm merges have been lowered to explicit `when`/`whennot` nodes; clear
   # temporary `merge_arms` stacks so finalized nodes drop stale references.

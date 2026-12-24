@@ -561,3 +561,25 @@ class _DirectiveNamespace:
 
 assume = _DirectiveNamespace('assume')
 check = _DirectiveNamespace('check')
+
+
+def clock_spec_to_predicate(
+    stream: Any,
+    spec: Any,
+    *,
+    allow_stream: bool = False,
+    label: str = 'Stream(clock=...)',
+) -> ClockPredicate:
+  """Converts a `ClockRef`, `PeriodicWord`, or optional `Stream` clock spec."""
+  if isinstance(spec, PeriodicWord):
+    return make_periodic(clock(stream), spec)
+  if isinstance(spec, ClockRef):
+    return EqPredicate(clock(stream), spec)
+  if allow_stream and is_stream_obj(spec):
+    return EqPredicate(clock(stream), clock(spec))
+  expected = (
+      'a ClockRef, PeriodicWord, or Stream'
+      if allow_stream
+      else 'a ClockRef or PeriodicWord'
+  )
+  raise TypeError(f'{label} expects {expected}, got {type(spec).__name__}.')

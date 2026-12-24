@@ -38,7 +38,8 @@ Its two primary responsibilities are:
 - `resolve_pending_nodes()` loops dynamically until `idx >= len(graph.nodes)`
   because forcing a thunk may append new nodes. For stateful resets, each
   reset `raw_r` at `r_idx` is resolved inside only the scopes strictly enclosing
-  that reset (`resets[:r_idx]`, `arms_at_reset(r_idx)`, `prefixes_at_reset(r_idx)`).
+  that reset (`env_at_reset(r_idx)`, covering `resets[:r_idx]`,
+  `arms_at_reset(r_idx)`, and the enclosing prefixes and node scopes).
 - On user non-boolean `merge`/`switch` nodes (`node.merge_arms is None`),
   `_dedup_mux_arms` deduplicates shared resolved arm streams after thunk forcing
   so `{0: lambda: w, 1: lambda: w}` shares a single `StreamPort` (skipped when

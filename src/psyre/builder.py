@@ -50,6 +50,7 @@ from psyre.clock import (
     ground_polymorphic_clock,
     needs_extended_solver,
     node_reset_scope,
+    resolve_clock_selector,
     validate_clock_analysis,
 )
 from psyre.clock_expr import (
@@ -70,6 +71,11 @@ from psyre.clock_expr import (
     remap_clock_annotation,
     remap_clock_constraint,
     resolve_clock_expr,
+)
+from psyre.clock_predicates import (
+    PredicateDirective,
+    clock_spec_to_predicate,
+    remap_predicate_directive,
 )
 from psyre.clock_solver import (
     ClockSymStep,
@@ -398,6 +404,12 @@ class GraphBuilder:
     self._pending_clock_constraints: list[
         tuple[ClockConstraint, CapturedEnv]
     ] = []
+    self._pending_clock_predicates: list[
+        tuple[PredicateDirective, CapturedEnv]
+    ] = []
+    self._pending_stream_clock_thunks: list[tuple[Stream, Any, CapturedEnv]] = (
+        []
+    )
     self._next_fsm_id = 0
     self.scoped_lasts: list[tuple[Stream, tuple[ArmScope, ...]]] = []
 
@@ -439,6 +451,16 @@ class GraphBuilder:
   def add_clock_constraint(self, constraint: ClockConstraint) -> None:
     """Queues a Stage-1 clock constraint resolved at `finalize()`."""
     self._pending_clock_constraints.append((constraint, CapturedEnv.capture()))
+
+  def record_clock_predicate(self, directive: PredicateDirective) -> None:
+    """Queues a Stage-1 `assume(...)` / `check(...)` directive until finalize."""
+    self._pending_clock_predicates.append((directive, CapturedEnv.capture()))
+
+  def record_stream_clock_thunk(self, stream: Stream, thunk: Any) -> None:
+    """Queues a deferred `Stream(..., clock=thunk)` annotation for finalize."""
+    self._pending_stream_clock_thunks.append(
+        (stream, thunk, CapturedEnv.capture())
+    )
 
   def add_stream(
       self, stream: Stream, *, created_here: bool = False
@@ -600,21 +622,10 @@ class GraphBuilder:
       reset_index: int | None = None,
   ) -> Iterator[None]:
     """Restores a node's (or reset entry's) Stage-1 scope stacks."""
-    resets = raw_resets if reset_index is None else raw_resets[:reset_index]
-    arms = node.arms if reset_index is None else node.arms_at_reset(reset_index)
-    pfxs = (
-        node.prefixes
-        if reset_index is None
-        else node.prefixes_at_reset(reset_index)
-    )
-    scopes = (
-        node.node_scopes
-        if reset_index is None
-        else node.scopes_at_reset(reset_index)
-    )
-    with CapturedEnv(
-        arms=arms, prefixes=pfxs, resets=resets, node_scopes=scopes
-    ).restore():
+    env = node.captured_env(raw_resets)
+    if reset_index is not None:
+      env = env.at_reset(reset_index)
+    with env.restore():
       yield
 
   def bind_output(self, output: Any) -> None:
@@ -811,6 +822,30 @@ class GraphBuilder:
   ) -> None:
     """Resolves pending clock annotations and constraints onto `self._graph`."""
     try:
+      for stream, thunk, env in self._pending_stream_clock_thunks:
+        with env.restore():
+          spec = self._force_clock_thunk(thunk)
+          pred = clock_spec_to_predicate(
+              stream,
+              spec,
+              allow_stream=True,
+              label='Stream(clock=thunk) thunk',
+          )
+          self._graph.add_stream(stream)
+          resolved_s = self._graph.resolve_stream(stream)
+          if resolved_s.static:
+            self._graph.mark_clock_annotated(resolved_s)
+          self._pending_clock_predicates.append((
+              PredicateDirective(
+                  kind='assume',
+                  predicate=pred,
+                  arms=env.arms,
+                  resets=env.resets,
+                  label='stream_clock',
+              ),
+              env,
+          ))
+
       def _res_stream(raw: Any) -> Stream:
         return self._resolve_clock_stream(raw, resolve_fn)
 
@@ -818,15 +853,7 @@ class GraphBuilder:
           env: CapturedEnv,
       ) -> Callable[[int, Any], Stream]:
         def _res_reset(r_idx: int, raw_r: Any) -> Stream:
-          r_env = CapturedEnv(
-              arms=tuple(a for a in env.arms if a.reset_depth <= r_idx),
-              prefixes=tuple(p for p in env.prefixes if p[1] <= r_idx),
-              resets=env.resets[:r_idx],
-              node_scopes=tuple(
-                  sc for sc in env.node_scopes if sc[1] <= r_idx
-              ),
-          )
-          with r_env.restore():
+          with env.at_reset(r_idx).restore():
             return _res_stream(raw_r)
 
         return _res_reset
@@ -851,9 +878,34 @@ class GraphBuilder:
           )
         if remapped is not None:
           self._graph.add_clock_constraint(remapped)
+      arm_cache: dict[int, ArmScope] = {}
+      for directive, env in self._pending_clock_predicates:
+        with env.restore():
+          # Resolve `ArmScope.cond` in place (matching `arm_lowering`) so
+          # directives keep `ArmScope` identity with `Node.arms` instead of
+          # cloning a separate scope when `_deferred_selector` thunks unwrap.
+          for scope in directive.arms:
+            if is_thunk(scope.cond):
+              raw_c = self._force_clock_thunk(scope.cond)
+              scope.cond = (
+                  _res_stream(raw_c) if isinstance(raw_c, Stream) else raw_c
+              )
+            elif isinstance(scope.cond, Stream):
+              scope.cond = _res_stream(scope.cond)
+          remapped = remap_predicate_directive(
+              directive,
+              _res_stream,
+              resolve_reset_fn=_make_reset_resolver(env),
+              force_fn=self._force_clock_thunk,
+              arm_cache=arm_cache,
+          )
+        if remapped is not None:
+          self._graph.add_clock_predicate(remapped)
     finally:
       self._pending_clock_annotations.clear()
       self._pending_clock_constraints.clear()
+      self._pending_stream_clock_thunks.clear()
+      self._pending_clock_predicates.clear()
 
   def finalize(
       self, resolve_fn: Callable[[Any], Stream] = resolve_stream
@@ -1374,8 +1426,8 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
         if lift_ip or lift_op:
           subclock_buffers[n.id] = (lift_ip, lift_op)
   arm_cond_ids: set[int] = set()
-  for n in graph.nodes:
-    for arm in n.arms:
+  for owner in itertools.chain(graph.nodes, graph.clock_predicates):
+    for arm in owner.arms:
       if isinstance(arm.cond, Stream):
         arm_cond_ids.add(graph.resolve_stream(arm.cond).id)
   output_ids = {graph.resolve_stream(s).id for s in graph.output_streams()}
@@ -1408,6 +1460,75 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
         i_clk = _sclk(n.inputs[0])
         if i_clk != BASE_CLOCK:
           subclock_shifts.add(n.id)
+  def _advance_directive_arm_clk(
+      base_clk: Clock, cond_s: Stream, selector: WhenSelector | None
+  ) -> Clock:
+    """Advances `base_clk` past a directive-only `ArmScope`."""
+
+    def _can_unwrap_when(prod: Node) -> bool:
+      payload = prod.inputs[1]
+      if graph.is_polymorphic_static(payload) and not payload.is_one_periodic:
+        return False
+      return _sclk(prod.output).is_prefix_of(base_clk)
+
+    def _can_unwrap_node(prod: Node) -> bool:
+      return _nclk(prod).is_prefix_of(base_clk)
+
+    def _can_unwrap_poly(sel_s: Stream, prod: Node) -> bool:
+      if not graph.is_polymorphic_static(sel_s) or sel_s.is_one_periodic:
+        return True
+      return _nclk(prod) == base_clk
+
+    step = resolve_clock_selector(
+        graph,
+        cond_s,
+        selector,
+        lambda s: s.name or f'S_{s.id}',
+        can_unwrap_when=_can_unwrap_when,
+        can_unwrap_node=_can_unwrap_node,
+        can_unwrap_poly=_can_unwrap_poly,
+        base_steps=BASE_CLOCK.relative_steps(base_clk) or (),
+    )
+    return base_clk if step is None else base_clk.on(step)
+
+  scope_after_clk: dict[int, Clock] = {}
+  directive_poly_arms: list[tuple[Stream, Clock]] = []
+  if graph.clock_predicates:
+    for n in graph.nodes:
+      if not n.arms:
+        continue
+      p_clks = tuple(
+          ground_polymorphic_clock(p) for p in clocks.arm_prefix_clocks(n)
+      )
+      for idx in range(len(p_clks) - 1):
+        scope_after_clk.setdefault(id(n.arms[idx]), p_clks[idx + 1])
+      arms_clk = clocks.arms_clock(n)
+      if arms_clk is not None:
+        scope_after_clk.setdefault(
+            id(n.arms[-1]), ground_polymorphic_clock(arms_clk)
+        )
+    for directive in graph.clock_predicates:
+      cur_clk = BASE_CLOCK
+      for scope in directive.arms:
+        cond_s = (
+            graph.resolve_stream(scope.cond)
+            if isinstance(scope.cond, Stream)
+            else None
+        )
+        if cond_s is not None:
+          if graph.is_polymorphic_static(cond_s):
+            if cur_clk != BASE_CLOCK:
+              directive_poly_arms.append((cond_s, cur_clk))
+          else:
+            cond_clk = _sclk(cond_s)
+            if cur_clk.is_prefix_of(cond_clk):
+              cur_clk = cond_clk
+        after_clk = scope_after_clk.get(id(scope))
+        if after_clk is not None:
+          cur_clk = after_clk
+        elif cond_s is not None:
+          cur_clk = _advance_directive_arm_clk(cur_clk, cond_s, scope.selector)
+
   if not (
       needs_reset_lowering
       or node_static_inputs
@@ -1416,6 +1537,7 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
       or subclock_currents
       or subclock_buffers
       or subclock_shifts
+      or directive_poly_arms
   ):
     graph.mark_resets_lowered(timing)
     return graph
@@ -2031,8 +2153,21 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
           lowered.rewire_node(
               cloned_node, inputs=new_inputs, resets=new_resets
           )
+      for cond_s, p_clk in directive_poly_arms:
+        get_static(cond_s, p_clk)
       if static_map:
         arm_scope_cache: dict[tuple[int, int], ArmScope] = {}
+        remapped_by_scope: dict[int, ArmScope] = {}
+
+        def _remap_arm_scope(scope: ArmScope, mapped: Stream) -> ArmScope:
+          cache_key = (id(scope), mapped.id)
+          remapped = arm_scope_cache.get(cache_key)
+          if remapped is None:
+            remapped = dataclasses.replace(scope, cond=mapped)
+            arm_scope_cache[cache_key] = remapped
+          remapped_by_scope.setdefault(id(scope), remapped)
+          return remapped
+
         for orig_node, cloned_node in zip(graph.nodes, orig_cloned):
           if not orig_node.arms:
             continue
@@ -2046,17 +2181,61 @@ def lower_resets(graph: Graph, clocks: ClockAnalysis) -> Graph:
             cond_s = graph.resolve_stream(scope.cond)
             mapped = static_map.get((cond_s.id, prefix_clk))
             if mapped is not None:
-              cache_key = (id(scope), mapped.id)
-              remapped = arm_scope_cache.get(cache_key)
-              if remapped is None:
-                remapped = dataclasses.replace(scope, cond=mapped)
-                arm_scope_cache[cache_key] = remapped
-              updated_arms.append(remapped)
+              updated_arms.append(_remap_arm_scope(scope, mapped))
               arms_changed = True
             else:
               updated_arms.append(scope)
           if arms_changed:
             cloned_node.arms = tuple(updated_arms)
+        if lowered.clock_predicates:
+          updated_preds: list[PredicateDirective] = []
+          preds_changed = False
+          for directive in lowered.clock_predicates:
+            if not directive.arms:
+              updated_preds.append(directive)
+              continue
+            d_arms: list[ArmScope] = []
+            d_changed = False
+            cur_clk = BASE_CLOCK
+            for scope in directive.arms:
+              cond_s = (
+                  graph.resolve_stream(scope.cond)
+                  if isinstance(scope.cond, Stream)
+                  else None
+              )
+              cached_scope = remapped_by_scope.get(id(scope))
+              if cached_scope is not None:
+                d_arms.append(cached_scope)
+                d_changed = True
+              elif cond_s is not None:
+                if not graph.is_polymorphic_static(cond_s):
+                  cond_clk = _sclk(cond_s)
+                  if cur_clk.is_prefix_of(cond_clk):
+                    cur_clk = cond_clk
+                mapped = static_map.get((cond_s.id, cur_clk))
+                if mapped is not None:
+                  d_arms.append(_remap_arm_scope(scope, mapped))
+                  d_changed = True
+                else:
+                  d_arms.append(scope)
+              else:
+                d_arms.append(scope)
+              after_clk = scope_after_clk.get(id(scope))
+              if after_clk is not None:
+                cur_clk = after_clk
+              elif cond_s is not None:
+                cur_clk = _advance_directive_arm_clk(
+                    cur_clk, cond_s, scope.selector
+                )
+            if d_changed:
+              updated_preds.append(
+                  dataclasses.replace(directive, arms=tuple(d_arms))
+              )
+              preds_changed = True
+            else:
+              updated_preds.append(directive)
+          if preds_changed:
+            lowered.replace_clock_predicates(updated_preds)
         for scope, sel_id, prefix_clk in unmapped_synth_scopes:
           mapped = static_map.get((sel_id, prefix_clk))
           if mapped is not None:

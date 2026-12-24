@@ -28,6 +28,7 @@ from typing import Any
 from psyre import analysis
 from psyre import clock
 from psyre import clock_expr
+from psyre import clock_predicates
 from psyre import common
 from psyre import graph as graph_lib
 from psyre import payload
@@ -151,11 +152,35 @@ def _collect_clock_metadata_ids(graph: Graph) -> frozenset[int]:
   for con in graph.clock_constraints:
     for ref in _iter_constraint_streams(con):
       ids.add(graph.resolve_stream(ref).id)
+  for directive in graph.clock_predicates:
+    for ref in clock_predicates.iter_directive_streams(directive):
+      if isinstance(ref, Stream):
+        ids.add(graph.resolve_stream(ref).id)
   for node in graph.nodes:
     if node.is_auto() and 'to' in node.kwargs:
       for ref in clock_expr.iter_clock_expr_streams(node.kwargs['to']):
         ids.add(graph.resolve_stream(ref).id)
   return frozenset(ids)
+
+
+def _stream_clock_target(
+    directive: clock_predicates.PredicateDirective,
+) -> Stream | None:
+  """Returns the target stream of an `assume` `stream_clock` directive."""
+  if directive.kind != 'assume' or directive.label != 'stream_clock':
+    return None
+  pred = directive.predicate
+  if isinstance(pred, clock_predicates.EqPredicate):
+    ref = pred.lhs
+  elif isinstance(pred, clock_predicates.PeriodicPredicate):
+    ref = pred.target
+  else:
+    return None
+  if len(ref.parts) == 1 and ref.parts[0].is_presence:
+    target = ref.parts[0].stream
+    if isinstance(target, Stream):
+      return target
+  return None
 
 
 def find_live_nodes(
@@ -189,6 +214,18 @@ def find_live_nodes(
   for ann in graph.clock_annotations:
     sid = graph.resolve_stream(ann.stream).id
     anns_by_stream.setdefault(sid, []).append(ann)
+  stream_clocks_by_sid: dict[
+      int, list[clock_predicates.PredicateDirective]
+  ] = {}
+  unconditional_preds: list[clock_predicates.PredicateDirective] = []
+  for directive in graph.clock_predicates:
+    target = _stream_clock_target(directive)
+    if target is not None:
+      stream_clocks_by_sid.setdefault(
+          graph.resolve_stream(target).id, []
+      ).append(directive)
+    else:
+      unconditional_preds.append(directive)
   visited_ids: set[int] = set()
   queue: collections.deque[Stream] = collections.deque()
   live_ids: set[int] = set()
@@ -203,6 +240,10 @@ def find_live_nodes(
           enqueue(ref)
         for rst in ann.resets:
           enqueue(rst)
+      for directive in stream_clocks_by_sid.get(resolved.id, ()):
+        for ref in clock_predicates.iter_directive_streams(directive):
+          if isinstance(ref, Stream):
+            enqueue(ref)
 
   for root in root_streams:
     enqueue(root)
@@ -212,6 +253,10 @@ def find_live_nodes(
   for con in graph.clock_constraints:
     for ref in _iter_constraint_streams(con):
       enqueue(ref)
+  for directive in unconditional_preds:
+    for ref in clock_predicates.iter_directive_streams(directive):
+      if isinstance(ref, Stream):
+        enqueue(ref)
 
   while queue:
     stream = queue.popleft()

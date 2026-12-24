@@ -211,7 +211,7 @@ Re-exported from top-level `psyre`.
   `is_stream_op(*ops)`, `is_static_stream()`, `is_reset_latch()`,
   `is_auto()`, `is_positive_shift()`,
   `is_concrete_moore_buffer()`, `builtin_op()`, `arms_at_reset(reset_index)`,
-  `prefixes_at_reset(reset_index)`, `scopes_at_reset(reset_index)`,
+  `captured_env(resets=())`, `env_at_reset(reset_index)`,
   `value_forward_args(args=None)`,
   `instantaneous_data_inputs(domain=Domain.KAHN)`,
   `instantaneous_input_streams(domain=Domain.KAHN)`, `delayed_input_streams()`.

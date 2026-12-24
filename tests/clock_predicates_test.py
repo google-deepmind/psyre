@@ -29,6 +29,7 @@ from psyre.clock_predicates import (
     assume,
     check,
     clock,
+    clock_spec_to_predicate,
     iter_directive_streams,
     iter_predicate_streams,
     on,
@@ -253,6 +254,31 @@ class ClockPredicatesTest(absltest.TestCase):
         )
     )
 
+  def test_clock_spec_to_predicate(self):
+    s = Stream(True, name='s')
+    en = Stream(True, name='en')
+    self.assertEqual(
+        clock_spec_to_predicate(s, P('(tf)*')),
+        PeriodicPredicate(clock(s), P('(tf)*'), within=BASE_CLOCK_REF),
+    )
+    self.assertEqual(
+        clock_spec_to_predicate(s, P('(t)*')),
+        EqPredicate(clock(s), BASE_CLOCK_REF),
+    )
+    self.assertEqual(
+        clock_spec_to_predicate(s, on(en)),
+        EqPredicate(clock(s), on(en)),
+    )
+    self.assertEqual(
+        clock_spec_to_predicate(s, en, allow_stream=True),
+        EqPredicate(clock(s), clock(en)),
+    )
+    with self.assertRaisesRegex(TypeError, 'ClockRef or PeriodicWord'):
+      clock_spec_to_predicate(s, en)
+    with self.assertRaisesRegex(TypeError, 'custom expects'):
+      clock_spec_to_predicate(s, '(tf)*', label='custom')
+    with self.assertRaisesRegex(TypeError, 'PeriodicWord, or Stream'):
+      clock_spec_to_predicate(s, '(tf)*', allow_stream=True)
 
 if __name__ == '__main__':
   absltest.main()

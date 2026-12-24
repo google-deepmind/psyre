@@ -776,6 +776,22 @@ class SlotChannel:
       seq[pos] = None
     self._head = rel
 
+  def slot_at(self, index: int) -> Any:
+    """Returns the value stored at `index`, or `Bottom` if not yet filled."""
+    if self._sparse:
+      assert self._slots is not None
+      return self._slots.get(index, Bottom)
+    assert self._seq is not None
+    pos = index - self._seq_base
+    if index >= 0 and pos < self._head:
+      raise RuntimeError(
+          f'Cannot read evicted slot {index} on channel '
+          f'(earliest retained slot is {self._seq_base + self._head}).'
+      )
+    if pos < 0 or pos >= len(self._seq):
+      return Bottom
+    return self._seq[pos]
+
   def trace(
       self,
       horizon: int,

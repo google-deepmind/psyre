@@ -39,10 +39,15 @@ from psyre.clock_expr import (
     remap_clock_constraint,
     resolve_clock_expr,
 )
+from psyre.clock_predicates import (
+    PredicateDirective,
+    remap_predicate_directive,
+)
 from psyre.common import (
     ArmScope,
     BOOL_BINARY_OPS,
     BOOL_PRODUCER_OPS,
+    CapturedEnv,
     Domain,
     MergeSelector,
     TagKey,
@@ -415,15 +420,18 @@ class Node:
     """Returns `self.arms` entries opened at or before `resets[reset_index]`."""
     return tuple(a for a in self.arms if a.reset_depth <= reset_index)
 
-  def prefixes_at_reset(
-      self, reset_index: int
-  ) -> tuple[tuple[str, int], ...]:
-    """Returns `self.prefixes` entries active at `resets[reset_index]`."""
-    return tuple(p for p in self.prefixes if p[1] <= reset_index)
+  def captured_env(self, resets: tuple[Any, ...] = ()) -> CapturedEnv:
+    """Returns a `CapturedEnv` snapshot of this node's scope stacks."""
+    return CapturedEnv(
+        arms=self.arms,
+        prefixes=self.prefixes,
+        resets=resets,
+        node_scopes=self.node_scopes,
+    )
 
-  def scopes_at_reset(self, reset_index: int) -> tuple[tuple[int, int], ...]:
-    """Returns `self.node_scopes` entries active at `resets[reset_index]`."""
-    return tuple(s for s in self.node_scopes if s[1] <= reset_index)
+  def env_at_reset(self, reset_index: int) -> CapturedEnv:
+    """Returns this node's `CapturedEnv` sliced at `resets[reset_index]`."""
+    return self.captured_env(self.resets).at_reset(reset_index)
 
   def value_forward_args(
       self, args: Sequence[Any] | None = None
@@ -576,6 +584,7 @@ class Graph:
     self._arm_remap_cache: dict[int, ArmScope] = {}
     self._clock_annotations: list[ClockAnnotation] = []
     self._clock_constraints: list[ClockConstraint] = []
+    self._clock_predicates: list[PredicateDirective] = []
     self._finalized = False
 
   @property
@@ -1102,13 +1111,40 @@ class Graph:
       constraints: Sequence[ClockConstraint] = (),
   ) -> None:
     """Replaces clock annotations and constraints and refreshes indexes."""
-    self._clock_annotations = list(annotations)
-    self._clock_constraints = list(constraints)
-    self._clock_annotated_streams = {
+    old_ann_ids = {
         self.resolve_stream(ann.stream).id
         for ann in self._clock_annotations
         if not ann.check_only
     }
+    standalone = {
+        sid
+        for sid in self._clock_annotated_streams
+        if sid not in old_ann_ids and sid in self._streams
+    }
+    self._clock_annotations = list(annotations)
+    self._clock_constraints = list(constraints)
+    self._clock_annotated_streams = standalone | {
+        self.resolve_stream(ann.stream).id
+        for ann in self._clock_annotations
+        if not ann.check_only
+    }
+    self._lowered_timings.clear()
+
+  @property
+  def clock_predicates(self) -> tuple[PredicateDirective, ...]:
+    """Scoped `assume(...)` and `check(...)` clock predicates on this Graph."""
+    return tuple(self._clock_predicates)
+
+  def add_clock_predicate(self, directive: PredicateDirective) -> None:
+    """Records a resolved `PredicateDirective` on this Graph."""
+    self._clock_predicates.append(directive)
+    self._lowered_timings.clear()
+
+  def replace_clock_predicates(
+      self, directives: Sequence[PredicateDirective]
+  ) -> None:
+    """Replaces all recorded clock predicate directives on this Graph."""
+    self._clock_predicates = list(directives)
     self._lowered_timings.clear()
 
   def pin_base_clock(self, stream: Stream) -> None:
@@ -1116,9 +1152,18 @@ class Graph:
     self._base_clock_streams.add(stream.id)
     self._lowered_timings.clear()
 
+  def mark_clock_annotated(self, stream: Stream) -> None:
+    """Marks an explicitly clock-annotated static `stream` as monomorphic."""
+    self._clock_annotated_streams.add(stream.id)
+    self._lowered_timings.clear()
+
   def is_base_clock_pinned(self, stream: Stream) -> bool:
     """Returns True if `stream` is pinned to the base clock `.`."""
     return stream.id in self._base_clock_streams
+
+  def is_clock_annotated(self, stream: Stream) -> bool:
+    """Returns True if `stream` is marked clock-annotated (monomorphic)."""
+    return stream.id in self._clock_annotated_streams
 
   def mark_lifted_bool_merge(self, stream: Stream) -> None:
     """Marks a synthetic ASYNC-lifted `merge(..., False)` predicate stream."""
@@ -1501,6 +1546,7 @@ class Graph:
     cloned._lifted_bool_merge_streams.update(self._lifted_bool_merge_streams)  # pylint: disable=protected-access
     cloned._clock_annotations.extend(self._clock_annotations)  # pylint: disable=protected-access
     cloned._clock_constraints.extend(self._clock_constraints)  # pylint: disable=protected-access
+    cloned._clock_predicates.extend(self._clock_predicates)  # pylint: disable=protected-access
     if self._output is not None:
       cloned.set_output(self._output)
     return cloned
@@ -1544,6 +1590,8 @@ class Graph:
           )
       if self.is_base_clock_pinned(stream):
         new_graph.pin_base_clock(stream_map[stream.id])
+      if stream.id in self._clock_annotated_streams:
+        new_graph.mark_clock_annotated(stream_map[stream.id])
       if self.is_lifted_bool_merge(stream):
         new_graph.mark_lifted_bool_merge(stream_map[stream.id])
       if s_scopes := self._stream_node_scopes.get(stream.id):
@@ -1609,6 +1657,19 @@ class Graph:
       )
       if remapped is not None:
         new_graph.add_clock_constraint(remapped)
+    for pred_dir in self._clock_predicates:
+      remapped = remap_predicate_directive(
+          pred_dir,
+          _remap_stream,
+          is_live=new_graph.has_stream,
+          arm_cache=new_graph._arm_remap_cache,  # pylint: disable=protected-access
+      )
+      if remapped is not None:
+        if pred_dir.arms:
+          remapped = dataclasses.replace(
+              remapped, arms=new_graph.remap_arms(pred_dir.arms, stream_map)
+          )
+        new_graph.add_clock_predicate(remapped)
     return new_graph, stream_map
 
   def collect_root_streams(
@@ -1664,9 +1725,12 @@ class Graph:
     for sc in scopes:
       mapped = cache.get(id(sc))
       if mapped is None:
-        mapped = dataclasses.replace(
-            sc, cond=stream_map.get(sc.cond.id, sc.cond)
+        cond = (
+            stream_map.get(sc.cond.id, sc.cond)
+            if isinstance(sc.cond, Stream)
+            else sc.cond
         )
+        mapped = dataclasses.replace(sc, cond=cond)
         cache[id(sc)] = mapped
       out.append(mapped)
     return tuple(out)
@@ -2199,6 +2263,8 @@ class Graph:
           is not None
       ]
     self._clock_annotated_streams = {
+        sid for sid in self._clock_annotated_streams if sid in self._streams
+    } | {
         self.resolve_stream(ann.stream).id
         for ann in self._clock_annotations
         if not ann.check_only
@@ -2210,6 +2276,21 @@ class Graph:
           if (
               remapped := remap_clock_constraint(
                   con, self.resolve_stream, is_live=self.has_stream
+              )
+          )
+          is not None
+      ]
+    if self._clock_predicates:
+      arm_cache: dict[int, ArmScope] = {}
+      self._clock_predicates = [
+          remapped
+          for pred_dir in self._clock_predicates
+          if (
+              remapped := remap_predicate_directive(
+                  pred_dir,
+                  self.resolve_stream,
+                  is_live=self.has_stream,
+                  arm_cache=arm_cache,
               )
           )
           is not None

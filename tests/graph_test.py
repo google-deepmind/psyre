@@ -4033,6 +4033,288 @@ class GraphTest(absltest.TestCase):
     self.assertEqual(Scheduler.run_graph(g_scoped, horizon=4), expected)
     self.assertEqual(Scheduler.run_graph(g_direct, horizon=4), expected)
 
+  def test_clock_predicate_plumbing_and_slot_at(self):
+    from psyre import clock_predicates as cp  # pylint: disable=g-import-not-at-top
+
+    def prog():
+      inp = Stream([1, 2, 3, 4], name='inp')
+      s = Stream([True, False], period=[True, False], name='sel')
+      cp.assume.eq(cp.on(s), cp.on(s), label='self_eq')
+      return inp + 1, when(s, inp)
+
+    g = build_graph(prog, optimize=True)
+    self.assertLen(g.clock_predicates, 1)
+    self.assertEqual(g.clock_predicates[0].label, 'self_eq')
+    cloned, smap = g.clone_streams()
+    self.assertLen(cloned.clock_predicates, 1)
+    orig_sel = next(cp.iter_directive_streams(g.clock_predicates[0]))
+    cloned_sel = next(cp.iter_directive_streams(cloned.clock_predicates[0]))
+    self.assertIs(cloned_sel, smap[orig_sel.id])
+    # SlotChannel.slot_at works for dense, sparse, and evicted dense channels.
+    dense = SlotChannel(Stream(), sparse=False)
+    dense.push(10, 0)
+    dense.push(20, 1)
+    self.assertEqual(dense.slot_at(0), 10)
+    self.assertEqual(dense.slot_at(1), 20)
+    self.assertIs(dense.slot_at(2), Bottom)
+    dense._evict_before(1)  # pylint: disable=protected-access
+    with self.assertRaisesRegex(RuntimeError, 'evicted slot 0'):
+      dense.slot_at(0)
+    self.assertEqual(dense.slot_at(1), 20)
+    sparse = SlotChannel(Stream(), sparse=True)
+    sparse.push(99, 3)
+    self.assertIs(sparse.slot_at(0), Bottom)
+    self.assertEqual(sparse.slot_at(3), 99)
+
+    g_meta = g.clone_unfinalized()
+    anchor = Stream(False, name='anchor')
+    g_meta.add_stream(anchor)
+    g_meta.mark_clock_annotated(anchor)
+    g_meta.replace_clock_metadata(())
+    self.assertTrue(g_meta.is_clock_annotated(anchor))
+    self.assertFalse(g_meta.is_polymorphic_static(anchor))
+
+    # Pruning or excluding an ArmScope.cond stream drops its PredicateDirective.
+    def arm_pred_prog():
+      raw = Stream.on_base([True, False, True])
+      sel = ~raw
+      b = Stream.on_base([True, True, False])
+      with match(sel) as m:
+        with case(True):
+          cp.assume.eq(cp.on(b), cp.on(b), label='arm_eq')
+          m.out = Stream([1, 2]) + 1
+        with case(False):
+          m.out = 0
+      return b, m.out
+
+    g_arm = build_graph(arm_pred_prog, optimize=False)
+    self.assertLen(g_arm.clock_predicates, 1)
+    cloned_arm, arm_smap = g_arm.clone_streams()
+    for nd in g_arm.nodes:
+      cloned_arm.copy_node_into(nd, arm_smap)
+    arm_node = next(n for n in cloned_arm.nodes if n.arms)
+    self.assertIs(cloned_arm.clock_predicates[0].arms[0], arm_node.arms[0])
+    arm_cond = g_arm.clock_predicates[0].arms[0].cond
+    cloned_pruned, _ = g_arm.clone_streams(exclude_ids={arm_cond.id})
+    self.assertEmpty(cloned_pruned.clock_predicates)
+    g_arm.retain_nodes(
+        [n for n in g_arm.nodes if n.output.id != arm_cond.id]
+    )
+    self.assertEmpty(g_arm.clock_predicates)
+
+    # Literal non-Stream resets in PredicateDirective survive clone/retain.
+    g_lit = g_arm.clone_unfinalized()
+    b_s = g_arm.output[0]
+    g_lit.add_clock_predicate(
+        cp.PredicateDirective(
+            kind='assume',
+            predicate=cp.EqPredicate(cp.on(b_s), cp.on(b_s)),
+            resets=(False,),
+        )
+    )
+    g_lit.mark_finalized()
+    cloned_lit, _ = g_lit.clone_streams()
+    self.assertLen(cloned_lit.clock_predicates, 1)
+    self.assertEqual(cloned_lit.clock_predicates[0].resets, (False,))
+
+  def test_clock_predicate_thunk_arms_and_dce(self):
+    from psyre import clock_predicates as cp  # pylint: disable=g-import-not-at-top
+
+    # 1. `record_stream_clock_thunk` registers and marks static streams.
+    recorded: list[Stream] = []
+
+    def thunk_prog():
+      b = active_builder.get()
+      assert b is not None
+      en_holder: list[Stream] = []
+      s = Stream([1, 2], period=[1, 2], name='s_thunk')
+      recorded.append(s)
+      b.record_stream_clock_thunk(s, lambda: cp.on(en_holder[0]))
+      en = Stream.on_base([True, False], name='en')
+      en_holder.append(en)
+      return en
+
+    g_th = build_graph(thunk_prog, optimize=False)
+    s_th = recorded[0]
+    self.assertTrue(g_th.has_stream(s_th))
+    self.assertTrue(g_th.is_clock_annotated(s_th))
+    self.assertFalse(g_th.is_polymorphic_static(s_th))
+    self.assertLen(g_th.clock_predicates, 1)
+    self.assertEqual(g_th.clock_predicates[0].label, 'stream_clock')
+
+    def bad_thunk_prog():
+      b = active_builder.get()
+      assert b is not None
+      b.record_stream_clock_thunk(Stream(1), lambda: 'bad')
+      return Stream.on_base(True)
+
+    with self.assertRaisesRegex(TypeError, 'ClockRef, PeriodicWord, or Stream'):
+      build_graph(bad_thunk_prog, optimize=False)
+
+    # 2. `clone_streams` keeps `ArmScope` identity for static selectors too.
+    def static_arm_prog():
+      sel = Stream([True, False], period=[True, False], name='sel_s')
+      with match(sel) as m:
+        with case(True):
+          cp.assume.eq(cp.on(sel), cp.on(sel), label='s_eq')
+          m.out = Stream([1, 2]) + 1
+        with case(False):
+          m.out = 0
+      return m.out
+
+    g_sa = build_graph(static_arm_prog, optimize=False)
+    c_sa, sa_map = g_sa.clone_streams()
+    for nd in g_sa.nodes:
+      c_sa.copy_node_into(nd, sa_map)
+    sa_node = next(n for n in c_sa.nodes if n.arms)
+    self.assertIs(c_sa.clock_predicates[0].arms[0], sa_node.arms[0])
+
+    # 3. `arm_lowering` lowers directive-only nested `ArmScope.cond` streams.
+    def dir_only_nested():
+      outer = Stream.on_base([True, False, True, False], name='outer')
+      inner = when(Stream(True), [True, True, False, True], name='inner')
+      with match(outer):
+        with case(True):
+          with match(inner):
+            with case(True):
+              cp.assume.eq(cp.on(outer), cp.on(outer), label='dir_only')
+            with case(False):
+              pass
+        with case(False):
+          pass
+      return outer, inner
+
+    g_dir = build_graph(dir_only_nested, optimize=False)
+    inner_cond = g_dir.clock_predicates[0].arms[1].cond
+    self.assertIsNot(inner_cond, g_dir.output[1])
+    self.assertEqual(g_dir.producer(inner_cond).op, 'when')
+
+    # 4. `lower_resets` remaps directive arms when `static_map` materializes.
+    def reset_arm_prog():
+      outer = Stream.on_base([True, False, True, False], name='outer')
+      inner_s = Stream([True, False], period=[True, False], name='inner_s')
+      with match(outer) as mo:
+        with case(True):
+          with match(inner_s) as mi:
+            with case(True):
+              cp.assume.eq(cp.on(outer), cp.on(outer), label='shared_static')
+              mi.out = Stream([1, 2]) + 1
+            with case(False):
+              cp.assume.eq(cp.on(outer), cp.on(outer), label='dir_only_static')
+              mi.out = 0
+          mo.out = mi.out
+        with case(False):
+          mo.out = 0
+      return mo.out
+
+    g_ra = build_graph(reset_arm_prog, timing=Timing.SYNC, optimize=False)
+    low_ra = lower_resets(g_ra, check_clocks(g_ra))
+    by_label = {d.label: d for d in low_ra.clock_predicates}
+    add_node = next(n for n in low_ra.nodes if n.op == '__add__')
+    self.assertIs(by_label['shared_static'].arms[1], add_node.arms[1])
+    self.assertEqual(
+        low_ra.producer(by_label['shared_static'].arms[1].cond).op,
+        'static_stream',
+    )
+    self.assertIs(
+        by_label['dir_only_static'].arms[1].cond,
+        by_label['shared_static'].arms[1].cond,
+    )
+
+    # Directive-only unnamed periodic outer arm + monomorphic static selector.
+    def dir_only_periodic_and_mono_prog():
+      outer_p = Stream([True, False], period=[True, False])
+      inner_p = Stream([True, False], period=[True, False], name='inner_p')
+      en = Stream.on_base([True, False, True, False], name='en_mono')
+      mono_sel = Stream(
+          [True, False], period=[True, False], clock=psyre.clock_on(en)
+      )
+      with match(outer_p):
+        with case(True):
+          with match(inner_p):
+            with case(True):
+              cp.assume.eq(cp.on(inner_p), cp.on(inner_p), label='anon_nested')
+            with case(False):
+              pass
+        with case(False):
+          pass
+      with match(mono_sel):
+        with case(True):
+          cp.assume.eq(cp.on(en), cp.on(en), label='mono_arm')
+        with case(False):
+          pass
+      return when(outer_p, Stream([True, False])) & inner_p, en
+
+    g_dm = build_graph(
+        dir_only_periodic_and_mono_prog, timing=Timing.SYNC, optimize=False
+    )
+    low_dm = lower_resets(g_dm, check_clocks(g_dm))
+    dm_by_label = {d.label: d for d in low_dm.clock_predicates}
+    self.assertEqual(
+        low_dm.producer(dm_by_label['anon_nested'].arms[1].cond).op,
+        'static_stream',
+    )
+    self.assertEqual(
+        low_dm.producer(dm_by_label['mono_arm'].arms[0].cond).op,
+        'static_stream',
+    )
+
+    # Directive-only subclocked polymorphic arm still lowers under optimize=True
+    # when no other node requires lowering (no premature early return).
+    def opt_poly_dir_only_prog():
+      outer_o = Stream.on_base([True, False, True, False], name='outer_o')
+      inner_o = Stream([True, False], period=[True, False], name='inner_o')
+      with match(outer_o):
+        with case(True):
+          with match(inner_o):
+            with case(True):
+              cp.assume.eq(cp.on(outer_o), cp.on(outer_o), label='opt_poly')
+            with case(False):
+              pass
+        with case(False):
+          pass
+      return outer_o
+
+    g_op = build_graph(
+        opt_poly_dir_only_prog, timing=Timing.SYNC, optimize=True
+    )
+    low_op = lower_resets(g_op, check_clocks(g_op))
+    self.assertIsNot(low_op, g_op)
+    self.assertEqual(
+        low_op.producer(low_op.clock_predicates[0].arms[1].cond).op,
+        'static_stream',
+    )
+
+    # 5. DCE prunes dead `stream_clock` targets and their thunk-only deps.
+    def dce_thunk_prog():
+      b = active_builder.get()
+      assert b is not None
+      raw_dead = Stream(name='raw_dead')
+      dead_dep = ~raw_dead
+      dead_dep.name = 'dead_dep'
+      dead_node = fby(0, 1, name='dead_node')
+      b.record_stream_clock_thunk(dead_node, lambda: cp.on(dead_dep))
+      dead_s_dep = ~raw_dead
+      dead_s_dep.name = 'dead_s_dep'
+      b.record_stream_clock_thunk(
+          Stream([1, 2], period=[1, 2]), lambda: cp.on(dead_s_dep)
+      )
+      raw_live = Stream(name='raw_live')
+      live_dep = ~raw_live
+      live_dep.name = 'live_dep'
+      live_node = fby(0, 1, name='live_node')
+      b.record_stream_clock_thunk(live_node, lambda: cp.on(live_dep))
+      return live_node
+
+    g_dce = build_graph(dce_thunk_prog, optimize=True)
+    live_names = {n.output.name for n in g_dce.nodes}
+    self.assertNotIn('dead_node', live_names)
+    self.assertNotIn('dead_dep', live_names)
+    self.assertNotIn('dead_s_dep', live_names)
+    self.assertIn('live_node', live_names)
+    self.assertIn('live_dep', live_names)
+    self.assertLen(g_dce.clock_predicates, 1)
+
 
 if __name__ == '__main__':
   absltest.main()
