@@ -262,6 +262,7 @@ BOOL_BINARY_OPS = frozenset({
 
 TagKey = tuple[bool, Any]
 BOOL_DOMAIN: frozenset[TagKey] = frozenset({(True, True), (True, False)})
+BOOL_TRUE_VALUES: frozenset[TagKey] = frozenset({(True, True)})
 
 
 def _normalize_bool_tag(value: Any) -> Any:
@@ -351,6 +352,31 @@ def tag_sort_key(item: TagKey) -> tuple[str, str]:
   return ('0' if is_bool else '1', format_tag(val))
 
 
+def format_stream_step(
+    sel_label: str,
+    values: frozenset[TagKey],
+    *,
+    is_boolean: bool = True,
+    negated: bool = False,
+    prefix: str = 'clock',
+) -> str:
+  """Formats a dependent stream sampling step in unified Psyre clock syntax."""
+  if not values:
+    return 'base' if negated else '(f)*'
+  canon_vals, eff_neg = canonicalize_bool_step(
+      values, is_boolean=is_boolean, negated=negated
+  )
+  if is_boolean and canon_vals == BOOL_TRUE_VALUES:
+    return f'{prefix}(~{sel_label})' if eff_neg else f'{prefix}({sel_label})'
+  formatted = [format_tag(val) for _, val in sorted(values, key=tag_sort_key)]
+  if len(formatted) == 1:
+    op = '!=' if negated else '=='
+    return f'{prefix}({sel_label} {op} {formatted[0]})'
+  vals = ', '.join(formatted)
+  op = 'not in' if negated else 'in'
+  return f'{prefix}({sel_label} {op} {{{vals}}})'
+
+
 class _StreamPort(Protocol):
   """Structural protocol for Stage-2 `StreamPort` cursors used by primitives."""
 
@@ -433,12 +459,93 @@ class WhenSelector:
   values: frozenset[TagKey] = frozenset()
   negated: bool = False
 
+  def __post_init__(self) -> None:
+    if self.is_boolean:
+      if not self.values:
+        object.__setattr__(self, 'values', BOOL_TRUE_VALUES)
+      else:
+        vals, neg = canonicalize_bool_step(
+            self.values, is_boolean=True, negated=self.negated
+        )
+        if vals != self.values:
+          object.__setattr__(self, 'values', vals)
+        if neg != self.negated:
+          object.__setattr__(self, 'negated', neg)
+
+  def negate(self) -> 'WhenSelector':
+    """Returns the complementary selector."""
+    return WhenSelector(
+        is_boolean=self.is_boolean, values=self.values, negated=not self.negated
+    )
+
+  def is_disjoint_from(self, other: 'WhenSelector') -> bool:
+    """True when `self` and `other` cannot both match the same tag value."""
+    if self.is_boolean != other.is_boolean:
+      return (not self.negated and not self.values) or (
+          not other.negated and not other.values
+      )
+    if not self.negated and not other.negated:
+      return self.values.isdisjoint(other.values)
+    if not self.negated and other.negated:
+      return self.values <= other.values
+    if self.negated and not other.negated:
+      return other.values <= self.values
+    return False
+
+  def is_complement_of(self, other: 'WhenSelector') -> bool:
+    """True when `self` and `other` partition their shared selector domain."""
+    return (
+        self.is_boolean == other.is_boolean
+        and self.negated != other.negated
+        and self.values == other.values
+    )
+
+  def format(self, sel_label: str, *, prefix: str = 'clock') -> str:
+    """Formats this selector on `sel_label` using unified Psyre clock syntax."""
+    return format_stream_step(
+        sel_label,
+        self.values,
+        is_boolean=self.is_boolean,
+        negated=self.negated,
+        prefix=prefix,
+    )
+
   def __call__(self, tag: Any) -> bool:
     """Returns True when tag passes this when filter."""
     if self.is_boolean:
       return (not bool(tag)) if self.negated else bool(tag)
     matched = tag_key(tag) in self.values
     return (not matched) if self.negated else matched
+
+
+def canonicalize_bool_step(
+    values: frozenset[TagKey],
+    *,
+    is_boolean: bool,
+    negated: bool,
+) -> tuple[frozenset[TagKey], bool]:
+  """Normalizes single-boolean step polarity to `(BOOL_TRUE_VALUES, negated)`."""
+  if is_boolean and len(values) == 1:
+    is_b, truth = next(iter(values))
+    if is_b and isinstance(truth, bool):
+      return BOOL_TRUE_VALUES, negated ^ (not truth)
+  return values, negated
+
+
+def step_to_when_selector(
+    values: frozenset[TagKey],
+    *,
+    is_boolean: bool,
+    negated: bool,
+) -> WhenSelector:
+  """Converts step `(values, is_boolean, negated)` into a `WhenSelector`."""
+  if is_boolean:
+    canon_vals, eff_neg = canonicalize_bool_step(
+        values, is_boolean=True, negated=negated
+    )
+    if canon_vals == BOOL_TRUE_VALUES:
+      return WhenSelector(is_boolean=True, negated=eff_neg)
+  return WhenSelector(is_boolean=False, values=values, negated=negated)
 
 
 def normalize_when_selector(
