@@ -35,6 +35,7 @@ from psyre.common import (
     CapturedEnv,
     MergeSelector,
     TagKey,
+    Thunk,
     UNSET,
     WhenSelector,
     active_builder,
@@ -363,14 +364,9 @@ def make_arm_selector(
 def bind_thunk_env(
     val: Any,
     env: CapturedEnv,
-) -> Callable[[], Stream]:
+) -> Thunk:
   """Wraps a Stage-1 thunk so forcing it restores `env` and returns a Stream."""
-
-  def evaluate() -> Stream:
-    with env.restore():
-      return resolve_stream(val)
-
-  return evaluate
+  return Thunk(lambda: resolve_stream(val), env=env, allow_literal=False)
 
 
 def merge_arm_outputs(

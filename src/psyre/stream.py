@@ -51,7 +51,7 @@ from psyre.clock_expr import (
 from psyre.common import (
     Absent,
     Bottom,
-    LazyThunk,
+    Thunk,
     UNREADY,
     UNSET,
     active_builder,
@@ -308,7 +308,7 @@ class Stream:
 
     Raises:
       TypeError: On extra positional arguments, unexpected keyword arguments,
-        `Absent`/`Bottom` sentinels, or unresolved `LazyThunk` arguments.
+        `Absent`/`Bottom` sentinels, or unresolved `Thunk` arguments.
       ValueError: When a static stream has an empty value sequence or an empty
         `period`.
       RuntimeError: When `clock=` is passed outside an active Stage-1
@@ -534,7 +534,7 @@ class Stream:
     if method not in NUMPY_UFUNC_METHODS:
       return NotImplemented
     if any(
-        isinstance(arg, LazyThunk)
+        isinstance(arg, Thunk)
         and getattr(type(arg), '__array_ufunc__', None) is not None
         for arg in (*inputs, *kwargs.values())
     ):
@@ -559,7 +559,7 @@ class Stream:
     """Auto-lifts NumPy array functions (NEP-18) to pure comb or impure sequ."""
     reject_numpy_mutating_func(func, kwargs)
     if any(
-        issubclass(t, LazyThunk)
+        issubclass(t, Thunk)
         and getattr(t, '__array_function__', None) is not None
         for t in types_arg
     ):

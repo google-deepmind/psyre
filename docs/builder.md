@@ -17,7 +17,7 @@ Its two primary responsibilities are:
 1. **Stage-1 elaboration (`GraphBuilder`, `build_graph`)**: Runs a user function
    under an active `active_builder` `ContextVar`, records unresolved nodes along
    with their lexical `arm_stack`, `prefix_stack`, and `reset_stack`, forces
-   deferred `lambda:` / `LazyThunk` references inside their captured scopes,
+   deferred `lambda:` / `Thunk` references inside their captured scopes,
    invokes [`psyre.arm_lowering.finalize_arms`](arm_lowering.md) for arm
    confinement checking and subclock lowering, finalizes the `Graph`, and
    optionally runs [`optimize_graph`](optimization.md).
@@ -36,7 +36,11 @@ Its two primary responsibilities are:
   enclosing `with reset(r):`, `with match(...):`, and `@psyre_node` scopes where
   the node was constructed.
 - `resolve_pending_nodes()` loops dynamically until `idx >= len(graph.nodes)`
-  because forcing a thunk may append new nodes. For stateful resets, each
+  because forcing a thunk may append new nodes, and memoizes resolved thunks
+  (including bare `lambda:`s) in `_resolved_thunks` by object identity so shared
+  thunks are not re-evaluated on fan-out (bare `lambda:`s adopt the first
+  resolved consumer's scope; wrap cross-scope references in `Thunk` to bind
+  their definition scope). For stateful resets, each
   reset `raw_r` at `r_idx` is resolved inside only the scopes strictly enclosing
   that reset (`env_at_reset(r_idx)`, covering `resets[:r_idx]`,
   `arms_at_reset(r_idx)`, and the enclosing prefixes and node scopes).
@@ -118,8 +122,8 @@ producing wrong token counts.
 
 ## Public API Reference
 
-`GraphBuilder`, `build_graph`, and `lower_resets` are re-exported from top-level
-`psyre`.
+`GraphBuilder`, `lazy`, `build_graph`, and `lower_resets` are re-exported from
+top-level `psyre`.
 
 ### `GraphBuilder`
 
@@ -147,6 +151,10 @@ class GraphBuilder:
   - `next_fsm_id() -> int`: Allocates sequential IDs for anonymous `automaton()`
     prefixes (`fsm_0`, `fsm_1`, …).
   - `add_stream(stream: Stream) -> Stream`
+  - `add_lazy_stream(thunk: Thunk, *, name: str = '') -> Stream`:
+    Registers a detached placeholder `Stream` forced and aliased directly to its
+    resolved target during `finalize()` (raising `RecursionError` on pure lazy
+    cycles).
   - `resolve_stream(stream_or_thunk: Any) -> Stream` (staticmethod delegating to
     `psyre.stream.resolve_stream`)
   - `add_loop_node(step_func, *args, _prepare=None, **kwargs) -> Stream`:
@@ -163,6 +171,18 @@ class GraphBuilder:
   - `bind_output(output: Any) -> None`
   - `resolve_pending_nodes(start_idx: int, resolve_fn: Callable[[Any], Stream]) -> int`
   - `finalize(resolve_fn: Callable[[Any], Stream] = resolve_stream) -> Graph`
+
+### `lazy`
+
+```python
+def lazy(fn: Callable[[], Any] | Thunk, *, name: str = '') -> Any
+```
+
+Inside an active `GraphBuilder`, allocates a deferred placeholder `Stream` (via
+`GraphBuilder.add_lazy_stream`) usable directly in operators (`~x`, `x + 1`),
+combinators, or graph outputs, and aliased to its target stream during
+`finalize()` with zero added nodes. Outside an active build, returns a memoized
+`Thunk` (or `fn` unchanged when already a `Thunk`).
 
 ### `build_graph`
 

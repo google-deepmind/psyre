@@ -27,11 +27,13 @@ from typing import Any, NamedTuple
 from absl.testing import absltest
 
 # pylint: disable=g-importing-member,g-multiple-import
+from psyre import equations as equations_pkg
 from psyre.analysis import check_causality
 from psyre.automaton import automaton, state, unless, until
 from psyre.clock import check_clocks
 from psyre.common import (
     Absent,
+    Thunk,
     Timing,
     fby,
     is_building,
@@ -44,9 +46,9 @@ from psyre.common import (
 from psyre.equations import (
     CircularEquationError,
     Equations,
-    Thunk,
     psyre_equations,
 )
+from psyre.equations import equations as equations_lib
 from psyre.match import case, last, match
 from psyre.scheduler import Scheduler
 from psyre.stream import Stream
@@ -330,7 +332,9 @@ class EquationsTest(absltest.TestCase):
     self.assertEqual(nt_res.b[:4], [20, 30, 40, 50])
     self.assertEqual(scaled, [10] * 6)
 
-  def test_stream_init_guards_against_lazy_thunk(self):
+  def test_stream_init_guards_against_thunk(self):
+    for hidden in ('Thunk', '_EquationProxy'):
+      self.assertNotIn(hidden, equations_pkg.__all__)
     thunk = Thunk(lambda: Stream(1), desc='x')
     existing = Stream([1, 2])
     for bad_call in (
@@ -340,11 +344,11 @@ class EquationsTest(absltest.TestCase):
         lambda: Stream(existing, period=thunk),
         lambda: Stream(existing, period=[thunk]),
     ):
-      with self.assertRaisesRegex(TypeError, 'LazyThunk'):
+      with self.assertRaisesRegex(TypeError, 'Thunk'):
         bad_call()
 
     orig_build_class = builtins.__build_class__
-    with self.assertRaisesRegex(TypeError, 'LazyThunk'):
+    with self.assertRaisesRegex(TypeError, 'Thunk'):
       with psyre_equations():
 
         class _:
@@ -370,7 +374,7 @@ class EquationsTest(absltest.TestCase):
     self.assertFalse(is_building())
     self.assertIs(builtins.__build_class__, orig_build_class)
 
-    # 2. Pure Thunk cycle caught cleanly.
+    # 2. Pure proxy cycle caught cleanly.
     with self.assertRaises(CircularEquationError):
       with psyre_equations():
 
@@ -395,8 +399,8 @@ class EquationsTest(absltest.TestCase):
     self.assertFalse(is_building())
     self.assertIs(builtins.__build_class__, orig_build_class)
 
-    # 4. Unpacking / truthiness / mutation of unresolved Thunk rejected cleanly.
-    t = Thunk(lambda: (1, 2), desc='pair')
+    # 4. Unpacking / truthiness / mutation of unresolved proxy rejected.
+    t = equations_lib._EquationProxy(lambda: (1, 2), desc='pair')  # pylint: disable=protected-access
     with self.assertRaisesRegex(TypeError, 'Truth value'):
       bool(t)
     with self.assertRaisesRegex(TypeError, 'Cannot iterate or unpack'):
@@ -571,7 +575,7 @@ class EquationsTest(absltest.TestCase):
           __output__ = y
 
     # 2. Binding a forward-referenced name to a callable without calling it
-    #    (via EquationScope or container indexing via Thunk.__psyre_force__)
+    #    (via EquationScope or container indexing via proxy forcing)
     #    must also fail cleanly.
     def bind_callable_in_fby():
       with psyre_equations():
@@ -601,7 +605,7 @@ class EquationsTest(absltest.TestCase):
       with self.subTest(case=bad_case.__name__):
         _assert_rejected(bad_case)
 
-    # Passing an unhashable forward-referenced Thunk as scan(op=...) fails.
+    # Passing an unhashable forward-ref proxy as scan(op=...) fails.
     with self.assertRaises(TypeError):
       with psyre_equations():
 
@@ -702,8 +706,8 @@ class EquationsTest(absltest.TestCase):
           b = (a, 2)
           __output__ = a
 
-    # 5. Deep diamond Thunk._desc stays bounded instead of O(2^d) blowup.
-    t = Thunk(lambda: 1, desc='x')
+    # 5. Deep diamond proxy _desc stays bounded instead of O(2^d).
+    t = equations_lib._EquationProxy(lambda: 1, desc='x')  # pylint: disable=protected-access
     for _ in range(25):
       t = t + t
     self.assertLessEqual(len(t._desc), 120)  # pylint: disable=protected-access

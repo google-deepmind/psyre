@@ -47,9 +47,9 @@ from psyre.payload import (
     BUILTIN_SCALAR_TYPES,
     is_block_handle_obj,
     is_callable_target,
-    is_lazy_thunk_obj,
     is_sentinel_obj,
     is_stream_obj,
+    is_thunk_obj,
     register_array_like_predicate,
 )
 # pylint: enable=g-import-not-at-top,g-importing-member,g-multiple-import
@@ -100,7 +100,7 @@ def typeof_hival(val: Any) -> Any | None:
       or isinstance(val, _NON_HIVAL_FAST_TYPES)
       or is_stream_obj(val)
       or is_sentinel_obj(val)
-      or is_lazy_thunk_obj(val)
+      or is_thunk_obj(val)
       or is_block_handle_obj(val)
       or is_hitype(val)
       or is_hiprim(val)

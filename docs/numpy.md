@@ -72,7 +72,7 @@ and shared backend lifting and batching factories (`LiftedNamespace`,
 ### NEP-13 / NEP-18 Delegation & Multi-Output Unpacking
 
 - **CSE parity with bare `np.<op>`**: When top-level `Stream` or
-  `__array_ufunc__`/`__array_function__`-capable `LazyThunk` arguments are
+  `__array_ufunc__`/`__array_function__`-capable `Thunk` arguments are
   passed without custom `lift` overrides, `LiftedUfunc` and `lift` delegate
   through NumPy's NEP-13 / NEP-18 hooks (falling back cleanly to
   `emit_comb_node` on nested containers, `lambda:` thunks, or non-NEP-18

@@ -425,7 +425,7 @@ def combine_experts(
 
 
 def relu(v: Any) -> Stream:
-  """Pointwise rectified linear unit over a Stream, LazyThunk, or scalar."""
+  """Pointwise rectified linear unit over a Stream, Thunk, or scalar."""
   return Stream.max(v, 0.0)
 
 

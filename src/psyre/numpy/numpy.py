@@ -30,7 +30,7 @@ except ImportError as err:  # pragma: no cover
 
 # pylint: disable=g-importing-member,g-multiple-import
 from psyre.common import (
-    LazyThunk,
+    Thunk,
     emit_comb_node,
     is_building,
     make_comb_step_func,
@@ -134,7 +134,7 @@ def _has_stream_or_ufunc_thunk(inputs: Iterable[Any]) -> bool:
   return any(
       is_stream_obj(x)
       or (
-          isinstance(x, LazyThunk)
+          isinstance(x, Thunk)
           and getattr(type(x), '__array_ufunc__', None) is not None
       )
       for x in inputs
@@ -149,7 +149,7 @@ class LiftedUfunc:
   """Stream-lifted proxy around a NumPy `np.ufunc` (rejects `.at` and `out=`).
 
   Delegates plain NumPy/Python arguments eagerly to `ufunc` (zero-stream
-  polymorphic fast path), delegates top-level `Stream` / `LazyThunk` inputs via
+  polymorphic fast path), delegates top-level `Stream` / `Thunk` inputs via
   NEP-13, and handles nested/zero-arg thunk inputs via `CombCallPlan`.
   """
 
@@ -175,21 +175,19 @@ class LiftedUfunc:
     if not dyn_inputs:
       return target(*args, **clean_kwargs)
     # Delegate straight through NumPy NEP-13 when all dynamic leaves are
-    # top-level `Stream`/`LazyThunk` (no bare `lambda:` thunks).
+    # top-level `Stream`/`Thunk` (no bare `lambda:` thunks).
     top_vals = (
         (*args, clean_kwargs['where']) if 'where' in clean_kwargs else args
     )
     if (
         not _contains_zero_arg_thunk(dyn_inputs)
         and _has_stream_or_ufunc_thunk(top_vals)
-        and sum(
-            1 for a in top_vals if is_stream_obj(a) or isinstance(a, LazyThunk)
-        )
+        and sum(1 for a in top_vals if is_stream_obj(a) or isinstance(a, Thunk))
         == len(dyn_inputs)
         and all(
             is_stream_obj(x)
             or (
-                isinstance(x, LazyThunk)
+                isinstance(x, Thunk)
                 and getattr(type(x), '__array_ufunc__', None) is not None
             )
             for x in dyn_inputs
@@ -269,7 +267,7 @@ def _can_delegate_nep18(
   return all(
       is_stream_obj(x)
       or (
-          isinstance(x, LazyThunk)
+          isinstance(x, Thunk)
           and getattr(type(x), '__array_function__', None) is not None
       )
       for x in dyn_inputs
@@ -421,7 +419,7 @@ def lift(
         msg = str(exc)
         if not (
             'Cannot convert a Psyre Stream' in msg
-            or 'Cannot convert unresolved Thunk' in msg
+            or 'Cannot convert unresolved forward reference' in msg
             or 'no implementation found for' in msg
         ):
           raise

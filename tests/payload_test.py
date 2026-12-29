@@ -53,8 +53,8 @@ from psyre.clock import check_clocks
 from psyre.common import (
     Absent,
     Bottom,
-    LazyThunk,
     MergeSelector,
+    Thunk,
     Timing,
     fby,
     format_tag,
@@ -187,7 +187,7 @@ class _CallableObj:
     return x
 
 
-class _MinimalThunk(LazyThunk):
+class _MinimalThunk(Thunk):
 
   def __init__(self, val: Any):
     self._val = val
@@ -316,7 +316,7 @@ class PayloadTest(absltest.TestCase):
         [1, 2, 6, 24],
     )
 
-    # Nested `Stream` rejection preserves `LazyThunk` error precedence.
+    # Nested `Stream` rejection preserves `Thunk` error precedence.
     existing = Stream([1, 2])
     thunk = _MinimalThunk(1)
     for bad_thunk in (
@@ -325,7 +325,7 @@ class PayloadTest(absltest.TestCase):
         lambda: Stream(existing, period=thunk),
         lambda: Stream(existing, period=[thunk]),
     ):
-      with self.assertRaisesRegex(TypeError, 'LazyThunk'):
+      with self.assertRaisesRegex(TypeError, 'Thunk'):
         bad_thunk()
     for bad_stream in (
         lambda: Stream.constant(existing),

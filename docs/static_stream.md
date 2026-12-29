@@ -70,7 +70,8 @@ overflow):
   recompression, keeping equality simple and fast `O(|DAG|)` while accepting
   that differently factored multi-element repeats may compare unequal.
 - `+`, `*`, and reflected `*` return `NotImplemented` when the other operand is
-  a `Stream` or `LazyThunk` so `Stream` / `Thunk` operators take precedence.
+  a `Stream` or `Thunk` so `Stream` / equation-proxy operators take
+  precedence.
 - All atoms are validated with `reject_sentinel` and
   `reject_callable(..., reject_streams=True)` (`TypeError`). Passing a `list` to
   `StaticWord(val)` unpacks its elements; pass `StaticWord.atom(val)` to keep a
@@ -109,7 +110,7 @@ canonicalizes three invariants on construction:
 `StaticSequence.once(k)` builds `word_concat(repeat(False, k), True)` followed by
 `LiteralWord((False,))` in **`O(1)`** time and space, even for `k = 10**9`.
 `StaticSequence.from_parts(prefix, period)` validates `period` before `prefix`
-so an unresolved `LazyThunk` in `period` reports before any `Stream` prefix
+so an unresolved `Thunk` in `period` reports before any `Stream` prefix
 error.
 
 ### Resettable `static_stream` Stage-2 Kernel

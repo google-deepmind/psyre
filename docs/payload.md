@@ -19,8 +19,8 @@ sit directly above `psyre.payload` in [`psyre.lifting`](lifting.md).
 ### Zero-Import & Zero-Transfer Inspection
 
 - **Marker-attribute type checks**: `is_stream_obj`, `is_sentinel_obj`,
-  `is_lazy_thunk_obj`, and `is_block_handle_obj` inspect class attributes
-  (`_psyre_is_stream`, `_psyre_is_sentinel`, `_psyre_is_lazy_thunk`,
+  `is_thunk_obj`, and `is_block_handle_obj` inspect class attributes
+  (`_psyre_is_stream`, `_psyre_is_sentinel`, `_psyre_is_thunk`,
   `_psyre_is_block_handle`) on `type(value)` rather than importing `Stream` or
   calling `getattr` on instances, avoiding both circular imports and custom
   `__getattr__` side effects.
@@ -44,9 +44,9 @@ sentinels inside containers. `reject_callable` runs an iterative, cycle-safe DFS
 (both keys and values), and registered custom PyTrees, fast-pathing top-level
 sentinels and `BUILTIN_SCALAR_TYPES`.
 
-- **Error precedence**: `LazyThunk` proxies and user callables raise `TypeError`
+- **Error precedence**: `Thunk` proxies and user callables raise `TypeError`
   immediately. When `reject_streams=True`, encountering a nested `Stream` or
-  `BlockHandle` continues scanning the container so an unresolved `LazyThunk` or
+  `BlockHandle` continues scanning the container so an unresolved `Thunk` or
   callable elsewhere in the structure still reports first before raising the
   nested-stream error.
 
@@ -108,7 +108,7 @@ custom registered PyTrees mixing `Stream` leaves with static data:
 
 - `STREAM_MARKER_ATTR = '_psyre_is_stream'`
 - `SENTINEL_MARKER_ATTR = '_psyre_is_sentinel'`
-- `LAZY_THUNK_MARKER_ATTR = '_psyre_is_lazy_thunk'`
+- `THUNK_MARKER_ATTR = '_psyre_is_thunk'`
 - `BLOCK_HANDLE_MARKER_ATTR = '_psyre_is_block_handle'`
 - `CALL_PLAN_KWARG = '_psyre_call_plan'`
 - `BUILTIN_SCALAR_TYPES`: `frozenset({type(None), bool, int, float, complex, str, bytes, bytearray})`
@@ -121,12 +121,12 @@ custom registered PyTrees mixing `Stream` leaves with static data:
 
 - `is_stream_obj(value: Any) -> bool`
 - `is_sentinel_obj(value: Any) -> bool`
-- `is_lazy_thunk_obj(value: Any) -> bool`
+- `is_thunk_obj(value: Any) -> bool`
 - `is_block_handle_obj(value: Any) -> bool`
 - `is_callable_target(value: Any) -> bool`: True when callable and not a
-  `LazyThunk`.
+  `Thunk`.
 - `is_dynamic_leaf(val: Any) -> bool`: True when `val` is a `Stream`,
-  `LazyThunk`, or strictly zero-argument Python function.
+  `Thunk`, or strictly zero-argument Python function.
 - `is_zero_arg_function(val: Any) -> bool`: True for plain 0-arg `FunctionType`
   (rejecting `*args`, `**kwargs`, generators, coroutines, async generators).
 - `is_namedtuple(value: Any) -> bool`, `is_namedtuple_type(cls: Any) -> bool`:

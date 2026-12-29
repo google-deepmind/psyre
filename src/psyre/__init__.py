@@ -51,7 +51,8 @@ Top-level export tiers (see `__all__`):
   `eliminate_dead_code`, `find_live_nodes`, `find_dead_nodes`.
 - **Trace Formatting:** `is_present`, `is_absent`, `is_bottom`,
   `present_values`, `format_cell`, `format_chronogram`, `print_chronogram`.
-- **Extension Hooks:** `LazyThunk`, `is_thunk`, `force_thunk`, `resolve_stream`,
+- **Extension Hooks:** `Thunk`, `lazy`, `is_thunk`, `force_thunk`,
+  `resolve_stream`,
   `is_building`, `is_pure_step_func`, `register_primitives`,
   `require_sync_semantics`, `register_pytree_node`, `unregister_pytree_node`,
   `logger`, `__version__`.
@@ -73,7 +74,7 @@ from psyre.analysis import (
     topological_sort,
 )
 from psyre.automaton import state, unless, until
-from psyre.builder import GraphBuilder, build_graph, lower_resets
+from psyre.builder import GraphBuilder, build_graph, lazy, lower_resets
 from psyre.clock import (
     BASE_CLOCK,
     BufferPlan,
@@ -122,7 +123,7 @@ from psyre.common import (
     Absent,
     Bottom,
     Domain,
-    LazyThunk,
+    Thunk,
     Timing,
     auto,
     buffer,
@@ -358,12 +359,13 @@ __all__ = (
     'print_chronogram',
     'slice_trace_at',
     # Extension Hooks & Metadata
-    'LazyThunk',
+    'Thunk',
     '__version__',
     'force_thunk',
     'is_building',
     'is_pure_step_func',
     'is_thunk',
+    'lazy',
     'logger',
     'register_primitives',
     'register_pytree_node',

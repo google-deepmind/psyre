@@ -15,6 +15,7 @@
 
 import asyncio
 import enum
+import functools
 import gc
 import inspect
 import logging
@@ -41,7 +42,7 @@ from psyre.clock import check_clocks
 from psyre.common import (
     Absent,
     Bottom,
-    LazyThunk,
+    Thunk,
     Timing,
     active_builder,
     active_scheduler,
@@ -1328,7 +1329,7 @@ class GraphTest(absltest.TestCase):
     )
 
   def test_thunk_must_resolve_to_non_callable_stream(self):
-    class _ConstThunk(LazyThunk):
+    class _ConstThunk(Thunk):
 
       def __init__(self, value: Any):
         self._value = value
@@ -1370,7 +1371,7 @@ class GraphTest(absltest.TestCase):
       with self.subTest(case='non_stream_lambda', bad_val=repr(bad_val)):
         with self.assertRaisesRegex(TypeError, 'Stream instance'):
           resolve_stream(make_zero_arg(bad_val))
-      with self.subTest(case='non_stream_lazy_thunk', bad_val=repr(bad_val)):
+      with self.subTest(case='non_stream_thunk', bad_val=repr(bad_val)):
         with self.assertRaisesRegex(TypeError, 'Stream instance'):
           resolve_stream(_ConstThunk(bad_val))
 
@@ -1888,8 +1889,10 @@ class GraphTest(absltest.TestCase):
       self.assertTrue(hasattr(psyre, sym))
     self.assertTrue(hasattr(psyre.match, 'match'))
     self.assertTrue(hasattr(psyre.automaton, 'automaton'))
-    for exp_sym in ('Equations', 'psyre_equations', 'Thunk'):
+    for exp_sym in ('Equations', 'psyre_equations', 'LazyThunk'):
       self.assertFalse(hasattr(psyre, exp_sym))
+    self.assertIn('Thunk', psyre.__all__)
+    self.assertIn('lazy', psyre.__all__)
     self.assertFalse(hasattr(optimization, 'dce'))
     self.assertFalse(hasattr(clock, 'infer_clocks'))
 
@@ -2189,7 +2192,7 @@ class GraphTest(absltest.TestCase):
     self.assertFalse(Stream.periodic([], [a_mut, b_mut]).is_one_periodic)
     self.assertTrue(Stream.periodic([], [a_mut, a_mut]).is_one_periodic)
 
-    # Reject Stream / LazyThunk side effects without triggering Stream.__eq__.
+    # Reject Stream / Thunk side effects without triggering Stream.__eq__.
     dyn1, dyn2 = Stream(), Stream()
     self.assertTrue(static_stream_lib.same_const_value(dyn1, dyn1))
     self.assertFalse(static_stream_lib.same_const_value(dyn1, dyn2))
@@ -4314,6 +4317,188 @@ class GraphTest(absltest.TestCase):
     self.assertIn('live_node', live_names)
     self.assertIn('live_dep', live_names)
     self.assertLen(g_dce.clock_predicates, 1)
+
+  def test_concrete_thunk_and_fanout_memoization(self):
+    calls = 0
+
+    def compute(val: int) -> int:
+      nonlocal calls
+      calls += 1
+      return val * 10
+
+    items = [Thunk(lambda i=i: i + 1) for i in range(3)]
+    self.assertEqual([force_thunk(t) for t in items], [1, 2, 3])
+    pt = Thunk(functools.partial(compute, 4), desc='p')
+    self.assertFalse(pt.is_resolved)
+    self.assertEqual((force_thunk(pt), force_thunk(pt), calls), (40, 40, 1))
+    self.assertTrue(pt.is_resolved)
+    self.assertIn('40', repr(pt))
+
+    for bad in (42, pt, lambda x: x, lambda x, y=1: x + y, lambda: (yield 1)):
+      with self.assertRaises(TypeError):
+        Thunk(bad)
+    for fn, pat in (
+        (bool, 'Truth value'),
+        (iter, 'Cannot iterate or unpack'),
+        (lambda x: x(), 'define callables before use'),
+    ):
+      with self.assertRaisesRegex(TypeError, pat):
+        fn(pt)
+    self.assertTrue(resolve_stream(Thunk(lambda: 7)).static)
+    with self.assertRaisesRegex(TypeError, 'Stream instance'):
+      resolve_stream(Thunk(lambda: 7, allow_literal=False))
+
+    nested = Thunk(lambda: Thunk(lambda: Thunk(lambda: 9)))
+    self.assertEqual(force_thunk(nested), 9)
+    cyc_a = Thunk(lambda: cyc_b)
+    cyc_b = Thunk(lambda: cyc_a)
+    with self.assertRaisesRegex(RecursionError, 'circular reference'):
+      force_thunk(cyc_a)
+    with self.assertRaisesRegex(TypeError, 'Nested Stage-1 thunks'):
+      force_thunk(Thunk(lambda: lambda: 1))
+
+    # Bare-lambda fan-out memoizes in GraphBuilder; Thunk preserves reset.
+    def prog():
+      src = Stream([1, 2, 3, 4])
+
+      def shared():
+        return compute(1) + src
+
+      with psyre.reset(Stream([False, False, True, False])):
+        scoped = Thunk(lambda: counter(0))
+      return fby(0, shared), fby(10, shared), fby(99, scoped)
+
+    g = build_graph(prog, optimize=False)
+    self.assertEqual(calls, 2)
+    self.assertEqual(
+        Scheduler.run_graph(g, horizon=4),
+        ([0, 11, 12, 13], [10, 11, 12, 13], [99, 0, 1, 0]),
+    )
+
+  def test_lazy_stream_placeholder_and_cycles(self):
+    outside = psyre.lazy(lambda: 5, name='ext')
+    self.assertIsInstance(outside, Thunk)
+    self.assertIs(psyre.lazy(outside), outside)
+    self.assertEqual(force_thunk(outside), 5)
+    with self.assertRaises(TypeError):
+      psyre.lazy(lambda: 1, name=123)  # type: ignore[arg-type]
+
+    def feedback_prog():
+      nxt = psyre.lazy(lambda: acc, name='nxt')
+      acc = fby(0, nxt + 1)
+      inv = ~psyre.lazy(lambda: raw_flag)
+      raw_flag = Stream([True, False, True, False])
+      lit = psyre.lazy(lambda: 42)
+      with psyre.reset(psyre.lazy(lambda: raw_rst)):
+        cnt = counter(0)
+        seq = psyre.lazy(lambda: [1, 2, 3])
+      raw_rst = Stream([False, False, True, False])
+      with psyre.match.match(psyre.lazy(lambda: cond)) as m:
+        with psyre.case(True):
+          m.out = Stream([1, 2, 3])
+        with psyre.default():
+          m.out = Stream([10, 20, 30])
+      cond = Stream([True, False, True, False])
+      with psyre.automaton.automaton(init='A') as a:
+        with psyre.state('A'):
+          cur = psyre.lazy(lambda: counter(0))
+          a.out = cur
+          psyre.until(cur == 1, 'B')
+        with psyre.state('B'):
+          a.out = 9
+          psyre.until(True, 'A')
+      return acc, inv, lit, cnt, seq, nxt, m.out, a.out
+
+    g = build_graph(feedback_prog, optimize=False)
+    self.assertEmpty(g.input_streams())
+    self.assertIn('nxt', g.stream_names(g.output[0]))
+    self.assertEmpty(g.stream_names(g.output[2]))
+    self.assertEqual(
+        Scheduler.run_graph(g, horizon=4),
+        (
+            [0, 1, 2, 3],
+            [False, True, False, True],
+            [42] * 4,
+            [0, 1, 0, 1],
+            [1, 2, 1, 2],
+            [0, 1, 2, 3],
+            [1, 10, 2, 20],
+            [0, 1, 9, 0],
+        ),
+    )
+
+    def chained_prog():
+      a = psyre.lazy(lambda: b)
+      b = psyre.lazy(lambda: src)
+      src = Stream([7, 8, 9])
+      return a
+
+    g_chain = build_graph(chained_prog, optimize=False)
+    self.assertEmpty(g_chain.nodes)
+    self.assertLen(g_chain.streams, 1)
+    self.assertEqual(Scheduler.run_graph(g_chain, horizon=3), [7, 8, 9])
+
+    # Dead lazy placeholder eliminated by DCE leaves no phantom input or name.
+    def dead_lazy_prog():
+      dead_ref = psyre.lazy(lambda: dead_val, name='dead_ref')
+      dead_val = counter(0)
+      _ = dead_ref + 1
+      return Stream(1)
+
+    g_dead = build_graph(dead_lazy_prog, optimize=True)
+    self.assertEmpty(g_dead.input_streams())
+    with self.assertRaises(KeyError):
+      g_dead.resolve_named_streams(['dead_ref'])
+
+    # `retain_nodes` also drops producer-less stale alias sources.
+    def manual_alias_dead_prog():
+      ext = Stream(name='ext_alias')
+      dead = counter(0)
+      _ = ext + dead
+      return Stream(1)
+
+    g_alias = build_graph(manual_alias_dead_prog, optimize=False)
+    ext_s = g_alias.resolve_named_streams(['ext_alias'])['ext_alias']
+    dead_n = next(n for n in g_alias.nodes if n.op == 'counter')
+    g_alias.replace_stream(ext_s, dead_n.output)
+    g_alias.retain_nodes(())
+    self.assertEmpty(g_alias.input_streams())
+    with self.assertRaises(KeyError):
+      g_alias.resolve_named_streams(['ext_alias'])
+
+    def self_cycle():
+      a = psyre.lazy(lambda: a)
+      return a
+
+    def pair_cycle():
+      a = psyre.lazy(lambda: b)
+      b = psyre.lazy(lambda: a)
+      return a
+
+    def comb_cycle():
+      a = psyre.lazy(lambda: ~b)
+      b = psyre.lazy(lambda: a)
+      return a
+
+    def unbound_prog():
+      a = psyre.lazy(lambda: missing)  # pylint: disable=used-before-assignment
+      if False:  # pylint: disable=using-constant-test
+        missing = Stream(1)
+      return a
+
+    for prog in (self_cycle, pair_cycle):
+      with self.assertRaisesRegex(RecursionError, 'circular lazy stream'):
+        build_graph(prog, optimize=False)
+    with self.assertRaises(psyre.CausalityError):
+      Scheduler.run(comb_cycle, horizon=2)
+    with self.assertRaises(NameError):
+      build_graph(unbound_prog, optimize=False)
+    done_builder = GraphBuilder()
+    done_builder.finalize()
+    with self.assertRaises(RuntimeError):
+      done_builder.add_lazy_stream(outside)
+    with self.assertRaises(TypeError):
+      GraphBuilder().add_lazy_stream(42)  # type: ignore[arg-type]
 
 
 if __name__ == '__main__':

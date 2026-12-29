@@ -147,7 +147,7 @@ def lower_arms(builder: Any) -> None:
     return
 
   def resolve_scope_cond(scope: ArmScope) -> Stream:
-    scope.cond = resolve_stream(scope.cond)
+    scope.cond = graph.resolve_stream(resolve_stream(scope.cond))
     return scope.cond
 
   def _steps_prefix(

@@ -110,7 +110,7 @@ facade:
 
 - **Streams & static words**: `Stream`, `resolve_stream`, `StaticWord`,
   `StaticSequence`, `EMPTY_WORD`, `repeat`, `word_concat`, `Absent`, `Bottom`,
-  `LazyThunk`, `is_thunk`, `force_thunk`, `__version__`
+  `Thunk`, `lazy`, `is_thunk`, `force_thunk`, `__version__`
 - **Primitives & math**: `fby`, `fby_pytree`, `pre`, `post`, `morph`,
   `shift`, `when`, `whennot`, `merge`, `switch`, `ifthenelse`, `mux_pytree`,
   `is_`, `is_not`, `to_bool`, `to_float`, `to_int`, `pack_stream`,
@@ -169,7 +169,7 @@ their respective submodules.)*
 | `psyre.periodic_clock`, `clock_expr`, `clock_solver`, `clock_lowering` | [periodic_clock.md](periodic_clock.md) | RLE periodic boolean words (`P`), `ClockExpr` combinators & constraints, 4-priority unification & stream unifiers, `auto()` buffer sizing, `materialize_unifiers`, `lower_buffers` |
 | `psyre.optimization` | [optimization.md](optimization.md) | Fixed-point algebraic/boolean/mux folding, `merge`→`switch` demotion, guard factoring, reset pruning, pure CSE, and DCE |
 | `psyre.arm_lowering` | [arm_lowering.md](arm_lowering.md) | Stage-1 arm confinement validation and multi-pass `ArmScope` lowering pass |
-| `psyre.builder` | [builder.md](builder.md) | Stage-1 `GraphBuilder`, `build_graph`, `lower_resets`, `requires_clock_analysis` |
+| `psyre.builder` | [builder.md](builder.md) | Stage-1 `GraphBuilder`, `lazy`, `build_graph`, `lower_resets`, `requires_clock_analysis` |
 | `psyre.match` | [match.md](match.md) | Clocked pattern matching (`match`/`case`/`default`), `last`, and shared `BlockContext`/`BlockHandle` |
 | `psyre.automaton` | [automaton.md](automaton.md) | Hierarchical mode automata (`automaton`/`state`/`until`/`unless`) |
 | `psyre.scheduler` | [scheduler.md](scheduler.md) | Resumable Stage-2 `Scheduler` (`open`, `resume`, `traces`, `close`), sibling-`merge` fusion, eviction, and unified `deadlocked`/`truncated` verdicts |
@@ -181,7 +181,7 @@ their respective submodules.)*
 |---|---|---|
 | `psyre.visualize` | [visualize.md](visualize.md) | Stage-1 Graphviz DOT/SVG compiler, collapsible hierarchies, constrained feedback routing |
 | `psyre.gui` | [gui.md](gui.md) | Pure-stdlib SVG glyph post-processing and interactive HTML/JS viewer |
-| `psyre.equations` | [equations.md](equations.md) | *(Experimental)* Lambda-free declarative recursive stream equations (`psyre_equations`, `Equations`, `Thunk`) |
+| `psyre.equations` | [equations.md](equations.md) | *(Experimental)* Lambda-free declarative recursive stream equations (`psyre_equations`, `Equations`) |
 
 ### Optional Array Packages
 

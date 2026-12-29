@@ -34,7 +34,7 @@ class GmoeEquationsTest(gmoe_test.GmoeTest):
     with psyre_equations() as prog:
 
       class _:
-        # Forward-referenced Thunk must resolve via Stream.max without v.max().
+        # Forward-ref proxy must resolve via Stream.max without v.max().
         # pylint: disable-next=undefined-variable,used-before-assignment
         fwd_out = gmoe_equations.relu(late_vals)  # pyrefly: ignore[unknown-name]
         late_vals = Stream([-1.5, 0.0, 2.5])

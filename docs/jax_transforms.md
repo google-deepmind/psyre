@@ -36,7 +36,7 @@ Every pointwise transform (`vmap`, `grad`, `value_and_grad`, or user-supplied
 `jax.jacfwd`/`jax.jacrev`/`jax.hessian`/`jax.remat`) delegates to one shared
 `lift_transform(jax_transform, fn, ...)`:
 
-- **Validation & unwrapping**: Rejects non-callables, `LazyThunk`, stateful
+- **Validation & unwrapping**: Rejects non-callables, `Thunk`, stateful
   Psyre nodes (`@psyre_sequ`), host `numpy` callables, and (when
   `require_pure=True`) impure wrappers with `TypeError`. Unwraps lifted wrappers
   via `unwrap_inst_func`.

@@ -31,6 +31,7 @@ from typing import Any
 from psyre.common import (
     Absent,
     Bottom,
+    Thunk,
     UNREADY,
     UNSET,
     emit_comb_node,
@@ -608,17 +609,11 @@ def _flatten_matching_pytree(
     ) from err
 
 
-def _literal_thunk(fn: Callable[[], Any]) -> Callable[[], Any]:
-  """Marks a zero-arg thunk so `resolve_stream` accepts literal values."""
-  setattr(fn, '_psyre_allow_literal_stream', True)
-  return fn
-
-
 def _as_literal_stream_arg(value: Any, *, allow_thunk: bool = True) -> Any:
   """Routes non-Stream values through `resolve_stream` via a literal thunk."""
   if is_stream_obj(value) or (allow_thunk and is_thunk(value)):
     return value
-  return _literal_thunk(lambda: value)
+  return Thunk(lambda: value)
 
 
 def _shared_stream_arg(value: Any) -> Any:
@@ -627,14 +622,7 @@ def _shared_stream_arg(value: Any) -> Any:
     return value
   if not is_thunk(value):
     return resolve_stream(value)
-  cache: list[Any] = []
-
-  def _cached() -> Any:
-    if not cache:
-      cache.append(resolve_stream(value))
-    return cache[0]
-
-  return _cached
+  return Thunk(lambda: resolve_stream(value), allow_literal=False)
 
 
 def fby_pytree(
@@ -685,11 +673,7 @@ def fby_pytree(
 
   def _next_arg(index: int) -> Any:
     if en_arg is None:
-      return (
-          _literal_thunk(lambda: get_leaf(index))
-          if is_deferred
-          else get_leaf(index)
-      )
+      return Thunk(lambda: get_leaf(index)) if is_deferred else get_leaf(index)
     return lambda: ifthenelse(
         en_arg,
         _as_literal_stream_arg(get_leaf(index), allow_thunk=not is_deferred),

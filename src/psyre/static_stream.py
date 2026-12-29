@@ -47,11 +47,11 @@ from psyre.common import (
 from psyre.payload import (
     exact_value_key,
     is_array_object,
-    is_lazy_thunk_obj,
     is_mutable_container,
     is_nan_scalar,
     is_numpy_scalar,
     is_stream_obj,
+    is_thunk_obj,
     reject_callable,
     safe_scalar_eq,
     zero_sign_key,
@@ -69,7 +69,7 @@ def _format_atom_str(value: Any) -> str:
 
 
 def _safe_eq(av: Any, bv: Any) -> bool:
-  """Safe `==` guarding against `Stream`/`LazyThunk`/array side effects."""
+  """Safe `==` guarding against `Stream`/`Thunk`/array side effects."""
   return av is bv or safe_scalar_eq(av, bv)
 
 
@@ -147,7 +147,7 @@ def same_const_value(av: Any, bv: Any) -> bool:
 
 
 def _validate_atom(value: Any, label: str) -> None:
-  """Rejects sentinels, `LazyThunk`s, callables, and nested `Stream`s."""
+  """Rejects sentinels, `Thunk`s, callables, and nested `Stream`s."""
   reject_sentinel(value, label=label)
   reject_callable(value, label=label, reject_streams=True)
 
@@ -175,7 +175,7 @@ def _clamp_bound(bound: int | None, length: int, default: int) -> int:
 
 
 def _is_stream_or_thunk(value: Any) -> bool:
-  return is_stream_obj(value) or is_lazy_thunk_obj(value)
+  return is_stream_obj(value) or is_thunk_obj(value)
 
 
 def _struct_eq(
@@ -686,7 +686,7 @@ class StaticSequence:
   def from_parts(cls, prefix: Any, period: Any) -> StaticSequence:
     """Builds `prefix` followed by `period*`, validating both words."""
     # Validate `period` before `prefix` so `Stream(existing, period=thunk)`
-    # reports the unresolved `LazyThunk` before rejecting the `Stream` prefix.
+    # reports the unresolved `Thunk` before rejecting the `Stream` prefix.
     per = _as_word(period, label='Static stream period')
     pfx = (
         EMPTY_WORD

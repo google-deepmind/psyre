@@ -23,6 +23,7 @@ under Kahn Process Network semantics (`Halbwachs et al.`, *Proc. IEEE* 1991;
 2023, arXiv:2311.16977).
 """
 
+import collections
 from collections.abc import (
     AsyncGenerator,
     Callable,
@@ -88,9 +89,9 @@ from psyre.common import (
     ArmScope,
     CapturedEnv,
     Domain,
-    LazyThunk,
     MergeSelector,
     PrepareFn,
+    Thunk,
     Timing,
     WhenSelector,
     active_builder,
@@ -394,6 +395,9 @@ class GraphBuilder:
         Graph(timing=timing, domain=domain) if graph is None else graph
     )
     self._pending: dict[int, tuple[tuple[Any, ...], tuple[Any, ...]]] = {}
+    self._pending_lazy: collections.deque[
+        tuple[Stream, Thunk, CapturedEnv]
+    ] = collections.deque()
     self._pending_scopes: list[_PendingNodeScope] = []
     self._scope_by_id: dict[int, _PendingNodeScope] = {}
     self._next_scope_id = 0
@@ -470,6 +474,20 @@ class GraphBuilder:
       if scopes := tuple(sid for sid, _ in node_scope_stack.get()):
         self._graph.set_stream_node_scopes(stream, scopes)
     return self._graph.add_stream(stream)
+
+  def add_lazy_stream(self, thunk: Thunk, *, name: str = '') -> Stream:
+    """Registers a deferred placeholder `Stream` resolved at `finalize()`."""
+    if self._graph.is_finalized:
+      raise RuntimeError('Cannot add lazy streams to a finalized Graph.')
+    if not isinstance(thunk, Thunk) or not isinstance(name, str):
+      raise TypeError('add_lazy_stream expects a Thunk and str name.')
+    placeholder = Stream._new_detached(name=name)  # pylint: disable=protected-access
+    self.add_stream(placeholder)
+    env = getattr(thunk, '_env', None)
+    if env is None:
+      env = CapturedEnv.capture()
+    self._pending_lazy.append((placeholder, thunk, env))
+    return placeholder
 
   def begin_node_scope(
       self,
@@ -599,7 +617,9 @@ class GraphBuilder:
       extra_values: Iterable[Any] = (),
   ) -> bool:
     """Returns True when `arm_scope` has no stateful nodes, thunks, or sequences."""
-    if any(_may_materialize_state(val) for val in extra_values):
+    if any(_may_materialize_state(val) for val in extra_values) or any(
+        arm_scope in env.arms for _, _, env in self._pending_lazy
+    ):
       return False
     for node in self._graph.nodes:
       if arm_scope not in node.arms:
@@ -632,31 +652,41 @@ class GraphBuilder:
     """Validates, normalizes, and registers streams in the Stage-1 output."""
     self._graph.set_output(output)
 
+  def _get_cached_thunk(self, raw: Any) -> Stream | None:
+    """Returns the memoized `Stream` for `raw` if cached by identity."""
+    cached = self._resolved_thunks.get(id(raw))
+    return cached[1] if cached is not None and cached[0] is raw else None
+
   def _force_clock_thunk(self, raw: Any) -> Any:
     """Forces a Stage-1 thunk for clock metadata, reusing `_resolved_thunks`."""
-    cached = self._resolved_thunks.get(id(raw))
-    if cached is not None and cached[0] is raw:
-      return cached[1]
+    if (cached := self._get_cached_thunk(raw)) is not None:
+      return cached
     val = force_thunk(raw)
     if isinstance(val, Stream):
       self._resolved_thunks[id(raw)] = (raw, val)
     return val
 
+  def _resolve_cached_stream(
+      self, raw: Any, resolve_fn: Callable[[Any], Stream]
+  ) -> Stream:
+    """Resolves a stream or thunk, memoizing thunks in `_resolved_thunks`."""
+    if is_thunk(raw):
+      if (res := self._get_cached_thunk(raw)) is None:
+        env = getattr(raw, '_env', None) if isinstance(raw, Thunk) else None
+        with env.restore() if env is not None else contextlib.nullcontext():
+          res = resolve_fn(raw)
+        self._resolved_thunks[id(raw)] = (raw, res)
+    else:
+      res = resolve_fn(raw)
+    return self._graph.resolve_stream(res)
+
   def _resolve_clock_stream(
       self, raw: Any, resolve_fn: Callable[[Any], Stream]
   ) -> Stream:
-    """Resolves and registers a stream referenced inside a `ClockExpr`."""
-    if is_thunk(raw):
-      cached = self._resolved_thunks.get(id(raw))
-      if cached is not None and cached[0] is raw:
-        s = cached[1]
-      else:
-        s = resolve_fn(raw)
-        self._resolved_thunks[id(raw)] = (raw, s)
-    else:
-      s = resolve_fn(raw)
+    """Resolves a stream/thunk for clock metadata and registers it on Graph."""
+    s = self._resolve_cached_stream(raw, resolve_fn)
     self._graph.add_stream(s)
-    return self._graph.resolve_stream(s)
+    return s
 
   def resolve_pending_nodes(
       self, start_idx: int, resolve_fn: Callable[[Any], Stream]
@@ -672,12 +702,10 @@ class GraphBuilder:
         if not node.is_resolved:
           raw_inputs, raw_resets = self._pending.pop(node.id, ((), ()))
           with self._enter_thunk(node, raw_resets):
-            resolved_in: list[Stream] = []
-            for raw_s in raw_inputs:
-              res_s = resolve_fn(raw_s)
-              if is_thunk(raw_s):
-                self._resolved_thunks[id(raw_s)] = (raw_s, res_s)
-              resolved_in.append(res_s)
+            resolved_in = [
+                self._resolve_cached_stream(raw_s, resolve_fn)
+                for raw_s in raw_inputs
+            ]
             inputs = _dedup_mux_arms(node, tuple(resolved_in))
             if node.is_auto() and 'to' in node.kwargs:
               node.kwargs['to'] = resolve_clock_expr(
@@ -689,14 +717,36 @@ class GraphBuilder:
             resolved_resets: list[Stream] = []
             for r_idx, raw_r in enumerate(raw_resets):
               with self._enter_thunk(node, raw_resets, r_idx):
-                res_r = resolve_fn(raw_r)
-                if is_thunk(raw_r):
-                  self._resolved_thunks[id(raw_r)] = (raw_r, res_r)
-                resolved_resets.append(res_r)
+                resolved_resets.append(
+                    self._resolve_cached_stream(raw_r, resolve_fn)
+                )
             resets = tuple(resolved_resets)
           else:
             resets = ()
           self._graph.rewire_node(node, inputs=inputs, resets=resets)
+
+  def _resolve_pending_and_lazy(
+      self, start_idx: int, resolve_fn: Callable[[Any], Stream]
+  ) -> int:
+    """Alternates pending-node and lazy-stream resolution to a fixed point."""
+    idx = start_idx
+    try:
+      idx = self.resolve_pending_nodes(idx, resolve_fn)
+      while self._pending_lazy:
+        placeholder, thunk, env = self._pending_lazy.popleft()
+        with env.restore():
+          target = self._resolve_cached_stream(thunk, resolve_fn)
+        if target is placeholder:
+          raise RecursionError(
+              'Instantaneous circular lazy stream reference while resolving '
+              f'{placeholder.name or placeholder!r}.'
+          )
+        self._graph._replace_stream(placeholder, target)  # pylint: disable=protected-access
+        self._graph._discard_stream_entry(placeholder.id)  # pylint: disable=protected-access
+        idx = self.resolve_pending_nodes(idx, resolve_fn)
+      return idx
+    finally:
+      self._pending_lazy.clear()
 
   def _resolve_scope_stream(self, raw_val: Any) -> Stream | None:
     """Resolves a recorded scope stream or thunk without creating new nodes."""
@@ -704,17 +754,16 @@ class GraphBuilder:
       return self._graph.resolve_stream(raw_val)
     if not is_thunk(raw_val):
       return None
-    cached = self._resolved_thunks.get(id(raw_val))
-    if cached is not None and cached[0] is raw_val:
-      return self._graph.resolve_stream(cached[1])
+    if (cached := self._get_cached_thunk(raw_val)) is not None:
+      return self._graph.resolve_stream(cached)
     # Probe without an active builder so side-effecting thunks cannot emit
     # duplicate Stage-1 nodes; pure references (e.g. `lambda: ctrl.fetch_job`)
-    # and memoized `LazyThunk`s resolve safely.
+    # and memoized `Thunk`s resolve safely.
     token = active_builder.set(None)
     try:
       forced = (
           raw_val.__psyre_force__()
-          if isinstance(raw_val, LazyThunk)
+          if isinstance(raw_val, Thunk)
           else force_thunk(raw_val)
       )
     except Exception:  # pylint: disable=broad-exception-caught
@@ -911,14 +960,33 @@ class GraphBuilder:
       self, resolve_fn: Callable[[Any], Stream] = resolve_stream
   ) -> Graph:
     """Resolves deferred thunks, lowers arm scopes, and locks the Graph."""
-    idx = self.resolve_pending_nodes(0, resolve_fn)
+    idx = self._resolve_pending_and_lazy(0, resolve_fn)
     self._finalize_clock_metadata(resolve_fn)
-    idx = self.resolve_pending_nodes(idx, resolve_fn)
+    idx = self._resolve_pending_and_lazy(idx, resolve_fn)
     finalize_arms(self)
-    self.resolve_pending_nodes(idx, resolve_fn)
+    self._resolve_pending_and_lazy(idx, resolve_fn)
     self._finalize_node_scopes()
     self._graph.mark_finalized()
     return self._graph
+
+
+def lazy(fn: Callable[[], Any] | Thunk, *, name: str = '') -> Any:
+  """Returns a deferred placeholder `Stream` (in Stage 1) or a `Thunk`.
+
+  During `GraphBuilder.finalize()`, the placeholder is forced once in its
+  captured Stage-1 environment and aliased directly onto its target `Stream`
+  without adding a node (forwarding `name` when non-empty).
+
+  Args:
+    fn: Existing `Thunk` or synchronous callable taking no required args.
+    name: Optional diagnostic and alias name for the deferred stream.
+  """
+  if not isinstance(name, str):
+    raise TypeError(f'lazy(name=...) must be a str, got {type(name).__name__}.')
+  thunk = fn if isinstance(fn, Thunk) else Thunk(fn, desc=name or '<lazy>')
+  if (builder := active_builder.get()) is not None:
+    return builder.add_lazy_stream(thunk, name=name)
+  return thunk
 
 
 def _needs_static_input_lowering(

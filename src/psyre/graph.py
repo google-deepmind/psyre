@@ -1954,6 +1954,14 @@ class Graph:
   ) -> None:
     """Rewires all consumers and outputs from old_stream to new_stream."""
     self.require_finalized()
+    self._replace_stream(old_stream, new_stream)
+
+  def _replace_stream(
+      self,
+      old_stream: Stream,
+      new_stream: Stream,
+  ) -> None:
+    """Unchecked `replace_stream` shared with `GraphBuilder.finalize()`."""
     if not isinstance(old_stream, Stream) or not isinstance(new_stream, Stream):
       raise TypeError('replace_stream expects Stream arguments.')
     if old_stream.id in self._stream_aliases:
@@ -1973,7 +1981,10 @@ class Graph:
     ) or any(leaf is new_s for leaf in iter_output_leaves(self._output))
     if not is_shared_target:
       for n in self._nodes:
-        if any(self.resolve_stream(a.cond) is new_s for a in n.arms):
+        if any(
+            isinstance(a.cond, Stream) and self.resolve_stream(a.cond) is new_s
+            for a in n.arms
+        ):
           is_shared_target = True
           break
 
@@ -2200,6 +2211,18 @@ class Graph:
           )
       )
 
+  def _discard_stream_entry(self, stream_id: int) -> None:
+    """Drops a dead or replaced stream ID from graph tables (keeping aliases)."""
+    self._producer.pop(stream_id, None)
+    self._consumers.pop(stream_id, None)
+    self._streams.pop(stream_id, None)
+    self._stream_node_scopes.pop(stream_id, None)
+    self._extra_names.pop(stream_id, None)
+    self._forwarded_names.pop(stream_id, None)
+    self._base_clock_streams.discard(stream_id)
+    self._clock_annotated_streams.discard(stream_id)
+    self._lifted_bool_merge_streams.discard(stream_id)
+
   def retain_nodes(self, live_nodes: Iterable[Node]) -> int:
     """Retains only live_nodes in instantiation order and renumbers node IDs.
 
@@ -2222,16 +2245,6 @@ class Graph:
     dead_output_ids = {
         node.output.id for node in self._nodes if node.id not in keep_ids
     }
-    for out_id in dead_output_ids:
-      self._producer.pop(out_id, None)
-      self._consumers.pop(out_id, None)
-      self._streams.pop(out_id, None)
-      self._stream_node_scopes.pop(out_id, None)
-      self._extra_names.pop(out_id, None)
-      self._forwarded_names.pop(out_id, None)
-      self._base_clock_streams.discard(out_id)
-      self._clock_annotated_streams.discard(out_id)
-      self._lifted_bool_merge_streams.discard(out_id)
     stale = [
         src_id
         for src_id, dst in list(self._stream_aliases.items())
@@ -2239,6 +2252,11 @@ class Graph:
     ]
     for src_id in stale:
       self._stream_aliases.pop(src_id, None)
+    drop_ids = dead_output_ids | {
+        src_id for src_id in stale if src_id not in self._producer
+    }
+    for sid in drop_ids:
+      self._discard_stream_entry(sid)
     for sid, cons_list in list(self._consumers.items()):
       self._consumers[sid] = [c for c in cons_list if c.id in keep_ids]
     for new_id, node in enumerate(retained):

@@ -25,7 +25,6 @@ from psyre.equations.equations import (
     EquationScope,
     Equations,
     PsyreEquations,
-    Thunk,
     psyre_equations,
     resolve_value,
 )
@@ -37,7 +36,6 @@ __all__ = (
     'EquationScope',
     'Equations',
     'PsyreEquations',
-    'Thunk',
     'psyre_equations',
     'resolve_value',
 )

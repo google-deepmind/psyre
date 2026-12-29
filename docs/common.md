@@ -114,13 +114,19 @@ Stage-1 constructs track lexical nesting via `ContextVar` tuples:
 - `CapturedEnv.capture()` / `.restore()` snapshots and restores all four stacks
   around deferred Stage-1 thunks and `match`/`automaton` arm outputs.
 
-### Single-Step `LazyThunk` & `force_thunk`
+### Single-Step `Thunk` & `force_thunk`
 
 Forward references use either a strictly zero-argument Python function
-(`lambda: ...`) or a [`LazyThunk`](#thunks-tags--validation) subclass (such as
-[`psyre.equations.Thunk`](equations.md#thunk)). `force_thunk(val)` performs one
-forcing step and rejects nested thunks or returned callables with `TypeError`,
-enforcing first-order streams and preventing double-thunk escape bugs.
+(`lambda: ...`) or a [`Thunk`](#thunks-tags--validation) instance/subclass
+(such as the internal forward-reference proxy in
+[`psyre.equations`](equations.md)).
+`Thunk` accepts any synchronous callable taking no required arguments
+(including `lambda i=i: ...` and `functools.partial(...)`), snapshots
+`CapturedEnv`, memoizes its result, detects cycles (`RecursionError`,
+overridable via `_cycle_error_cls`), and unwraps chained concrete `Thunk`s
+when forced. `force_thunk(val)` performs one forcing step and rejects nested
+thunks or returned callables with `TypeError`, enforcing first-order streams and
+preventing double-thunk escape bugs.
 
 ### Node Decorators & Cache-Free Structural CSE (`same_step_func`)
 
@@ -195,9 +201,10 @@ executed under `Domain.SCOTT` in [`psyre.scott`](scott.md).
 
 ### Thunks, Tags & Validation
 
-- `class LazyThunk(abc.ABC)` *(re-exported from `psyre`)*: Abstract base class
-  for non-lambda Stage-1 deferred proxies requiring
-  `@abc.abstractmethod def __psyre_force__(self) -> Any`.
+- `class Thunk(fn, *, desc='<thunk>', env=None, allow_literal=True)`
+  *(re-exported from `psyre`)*: Concrete, memoized, cycle-checked,
+  `CapturedEnv`-capturing Stage-1 deferred thunk (exposing `__psyre_force__()`
+  and `is_resolved`; subclasses may also override `__psyre_force__` directly).
 - `is_thunk(val: Any) -> bool`, `force_thunk(val: Any) -> Any` *(re-exported
   from `psyre`)*.
 - `reject_sentinel(value: Any, *, label: str = 'Stream value') -> None`.

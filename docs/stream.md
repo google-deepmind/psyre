@@ -88,9 +88,9 @@ Without importing `numpy`, `Stream` implements `__array_priority__ = 1000`,
 
 - Rejects mutating APIs (`.at`, `MUTATING_NUMPY_FUNCS`, and non-null `out=`)
   with `TypeError`.
-- Defers (`NotImplemented`) when another operand is a `LazyThunk` implementing
-  the same protocol (so [`psyre.equations.Thunk`](equations.md#thunk) can defer
-  forward references cleanly).
+- Defers (`NotImplemented`) when another operand is a `Thunk` implementing
+  the same protocol (so [`psyre.equations`](equations.md)'s internal proxy can
+  defer forward references cleanly).
 - Unpacks multi-output ufuncs (`ufunc_nout(ufunc, method) > 1`, e.g., `divmod`,
   `modf`, `frexp`) into tuples of projected `Stream`s.
 - Marks ufuncs `pure=True` and array functions `pure=is_pure_numpy_func(func)`;
@@ -242,7 +242,7 @@ per-port read/write cursor shared across both `Domain.KAHN` and `Domain.SCOTT`
   `a is b` or both are 1-periodic static streams with equal constants
   (`same_const_value`).
 - `resolve_stream(stream_or_thunk: Any) -> Stream` *(re-exported from `psyre`)*:
-  Forces a single `LazyThunk` or zero-arg function step via `force_thunk`
+  Forces a single `Thunk` or zero-arg function step via `force_thunk`
   (requiring the result to be a `Stream`, else `TypeError`), or wraps a literal
   via `Stream(...)`.
 

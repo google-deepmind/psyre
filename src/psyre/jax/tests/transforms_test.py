@@ -194,7 +194,7 @@ class JaxTransformsTest(absltest.TestCase):
         [4.0, 9.0, 16.0],
     )
 
-    # Forward-ref `equations.Thunk` works directly with pointwise `vmap`.
+    # Forward-ref equation proxy works directly with pointwise `vmap`.
     # pylint: disable=used-before-assignment,invalid-name
     with psyre_equations() as eq:
 

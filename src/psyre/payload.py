@@ -33,7 +33,7 @@ from typing import Any
 
 STREAM_MARKER_ATTR = '_psyre_is_stream'
 SENTINEL_MARKER_ATTR = '_psyre_is_sentinel'
-LAZY_THUNK_MARKER_ATTR = '_psyre_is_lazy_thunk'
+THUNK_MARKER_ATTR = '_psyre_is_thunk'
 BLOCK_HANDLE_MARKER_ATTR = '_psyre_is_block_handle'
 CALL_PLAN_KWARG = '_psyre_call_plan'
 
@@ -142,9 +142,9 @@ def is_sentinel_obj(value: Any) -> bool:
   return bool(getattr(type(value), SENTINEL_MARKER_ATTR, False))
 
 
-def is_lazy_thunk_obj(value: Any) -> bool:
-  """Returns True if `value` is a `LazyThunk` proxy (no circular import)."""
-  return bool(getattr(type(value), LAZY_THUNK_MARKER_ATTR, False))
+def is_thunk_obj(value: Any) -> bool:
+  """Returns True if `value` is a `Thunk` proxy (no circular import)."""
+  return bool(getattr(type(value), THUNK_MARKER_ATTR, False))
 
 
 def is_block_handle_obj(value: Any) -> bool:
@@ -153,8 +153,8 @@ def is_block_handle_obj(value: Any) -> bool:
 
 
 def is_callable_target(value: Any) -> bool:
-  """Returns True when `value` is callable and not a deferred `LazyThunk`."""
-  return callable(value) and not is_lazy_thunk_obj(value)
+  """Returns True when `value` is callable and not a deferred `Thunk`."""
+  return callable(value) and not is_thunk_obj(value)
 
 
 def zero_sign_key(value: Any) -> Any:
@@ -179,7 +179,7 @@ def exact_value_key(value: Any) -> Any | None:
       is_nan_scalar(value)
       or is_array_object(value)
       or is_stream_obj(value)
-      or is_lazy_thunk_obj(value)
+      or is_thunk_obj(value)
   ):
     return None
   cls = type(value)
@@ -246,7 +246,7 @@ def is_array_object(value: Any) -> bool:
       cls in BUILTIN_SCALAR_TYPES
       or getattr(cls, STREAM_MARKER_ATTR, False)
       or getattr(cls, SENTINEL_MARKER_ATTR, False)
-      or getattr(cls, LAZY_THUNK_MARKER_ATTR, False)
+      or getattr(cls, THUNK_MARKER_ATTR, False)
       or is_numpy_scalar(value)
       or isinstance(value, (enum.Enum, tuple, list, set, frozenset, Mapping))
   ):
@@ -346,7 +346,7 @@ def contains_stream_or_thunk(
     include_zero_arg_fn: bool = False,
 ) -> bool:
   """Returns True when `value` is or encloses a `Stream` or thunk leaf."""
-  if is_lazy_thunk_obj(value) or is_stream_obj(value):
+  if is_thunk_obj(value) or is_stream_obj(value):
     return True
   if include_zero_arg_fn and is_zero_arg_function(value):
     return True
@@ -567,9 +567,9 @@ def _check_nested_payload(
             f'{label} cannot contain {item!r}; Absent and Bottom are not '
             'stream values.'
         )
-      if is_lazy_thunk_obj(item):
+      if is_thunk_obj(item):
         raise TypeError(
-            'Cannot wrap an unresolved LazyThunk in Stream(...); pass it '
+            'Cannot wrap an unresolved Thunk in Stream(...); pass it '
             'directly to Psyre combinators or resolve it first.'
         )
       if reject_streams and is_stream_obj(item):
@@ -607,9 +607,9 @@ def reject_callable(
   cls = type(value)
   if cls in BUILTIN_SCALAR_TYPES or is_sentinel_obj(value):
     return
-  if is_lazy_thunk_obj(value):
+  if is_thunk_obj(value):
     raise TypeError(
-        'Cannot wrap an unresolved LazyThunk in Stream(...); pass it '
+        'Cannot wrap an unresolved Thunk in Stream(...); pass it '
         'directly to Psyre combinators or resolve it first.'
     )
   if reject_streams and is_stream_obj(value):
@@ -797,7 +797,7 @@ def is_dynamic_leaf(val: Any) -> bool:
   """Returns True when `val` is a `Stream` or Stage-1 deferred thunk."""
   return (
       is_stream_obj(val)
-      or is_lazy_thunk_obj(val)
+      or is_thunk_obj(val)
       or is_zero_arg_function(val)
   )
 

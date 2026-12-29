@@ -26,12 +26,12 @@ stacks (`reset`, `prefix`, `match`/`automaton` arms).
 
 from __future__ import annotations
 
-import abc
 from collections.abc import (
     AsyncGenerator,
     Callable,
     Generator,
     Iterable,
+    Iterator,
     Mapping,
 )
 import contextlib
@@ -57,10 +57,10 @@ from psyre.payload import (
     is_callable_target,
     is_dynamic_leaf,
     is_int_ge,
-    is_lazy_thunk_obj,
     is_mutable_container,
     is_numpy_bool,
     is_numpy_bool_array_scalar,
+    is_thunk_obj,
     is_zero_arg_function,
     normalize_static_argnames,
     normalize_static_argnums,
@@ -390,42 +390,177 @@ class _StreamPort(Protocol):
     ...
 
 
-class LazyThunk(abc.ABC):
-  """Abstract base class for non-lambda deferred Stage-1 expression proxies."""
+_UNRESOLVED = object()
+_MAX_THUNK_DESC_LEN = 120
 
-  _psyre_is_lazy_thunk: bool = True
-  __slots__ = ()
 
-  @abc.abstractmethod
+def _validate_thunk_callable(fn: Any) -> Callable[[], Any]:
+  """Verifies `fn` is a synchronous callable taking no required arguments."""
+  if not is_callable_target(fn):
+    raise TypeError(f'Thunk expects a callable, got {type(fn).__name__}.')
+  if is_zero_arg_function(fn):
+    return fn
+  if any(
+      pred(fn)
+      for pred in (
+          inspect.iscoroutinefunction,
+          inspect.isgeneratorfunction,
+          inspect.isasyncgenfunction,
+      )
+  ):
+    raise TypeError(
+        f'Thunk expects a synchronous callable, got {type(fn).__name__}.'
+    )
+  try:
+    inspect.signature(fn).bind()
+  except ValueError:
+    pass
+  return fn
+
+
+class Thunk:
+  """Memoized, cycle-checked, Stage-1-env-capturing deferred thunk.
+
+  Instantiate with a synchronous callable taking no required arguments
+  (including `lambda i=i: ...` and `functools.partial(...)`), or subclass and
+  override `__psyre_force__`.
+  """
+
+  _psyre_is_thunk: bool = True
+  _cycle_error_cls: type[RecursionError] = RecursionError
+  __slots__ = (
+      '_fn',
+      '_desc',
+      '_env',
+      '_cache',
+      '_resolving',
+      '_allow_literal',
+  )
+  __hash__ = None  # type: ignore[assignment]
+
+  def __init__(
+      self,
+      fn: Callable[[], Any],
+      *,
+      desc: str = '<thunk>',
+      env: CapturedEnv | None = None,
+      allow_literal: bool = True,
+  ):
+    """Initializes a deferred thunk and snapshots the Stage-1 environment."""
+    self._fn = _validate_thunk_callable(fn)
+    self._desc = (
+        desc
+        if len(desc) <= _MAX_THUNK_DESC_LEN
+        else f'{desc[:_MAX_THUNK_DESC_LEN - 3]}...'
+    )
+    self._env = CapturedEnv.capture() if env is None else env
+    self._cache: Any = _UNRESOLVED
+    self._resolving = False
+    self._allow_literal = allow_literal
+
+  def _label(self) -> str:
+    return getattr(self, '_desc', '<thunk>')
+
+  @property
+  def _psyre_allow_literal_stream(self) -> bool:
+    """Whether `resolve_stream` may auto-wrap non-`Stream` resolved values."""
+    return getattr(self, '_allow_literal', False)
+
+  @property
+  def is_resolved(self) -> bool:
+    """True once this thunk has been forced and memoized."""
+    return getattr(self, '_cache', _UNRESOLVED) is not _UNRESOLVED
+
   def __psyre_force__(self) -> Any:
-    """Evaluates and returns the concrete Stage-1 value of this thunk."""
+    """Evaluates and memoizes the deferred expression in its captured env."""
+    if not hasattr(self, '_fn'):
+      raise NotImplementedError(
+          f'{type(self).__name__} must call super().__init__ or override '
+          '__psyre_force__.'
+      )
+    if self._cache is not _UNRESOLVED:
+      return self._cache
+    if self._resolving:
+      raise self._cycle_error_cls(
+          f'Instantaneous circular reference while resolving {self._desc}.'
+      )
+    self._resolving = True
+    try:
+      with self._env.restore() if is_building() else contextlib.nullcontext():
+        val = self._fn()
+        # `force_thunk` rejects nested custom `Thunk` results, while chained
+        # concrete `Thunk` instances unwrap recursively inside.
+        if isinstance(val, Thunk):
+          val = force_thunk(val)
+        if callable(val):
+          prefix = (
+              'Nested Stage-1 thunks are not allowed; '
+              if is_zero_arg_function(val)
+              else ''
+          )
+          raise TypeError(
+              f'{prefix}Higher-order forward reference {self._desc!r} resolved '
+              f'to a callable ({type(val).__name__}); define callables before '
+              'use.'
+          )
+      self._cache = val
+      return val
+    finally:
+      self._resolving = False
+
+  def __repr__(self) -> str:
+    cache = getattr(self, '_cache', _UNRESOLVED)
+    suffix = '' if cache is _UNRESOLVED else f' => {format_tag(cache)}'
+    return f'{type(self).__name__}({self._label()}{suffix})'
+
+  def __bool__(self) -> bool:
+    raise TypeError(
+        f'Truth value of an unresolved {type(self).__name__} is ambiguous; use '
+        'Psyre combinators (e.g. ifthenelse, merge, when, Stream.max, or '
+        'Stream.min).'
+    )
+
+  def __iter__(self) -> Iterator[Any]:  # pylint: disable=non-iterator-returned
+    raise TypeError(
+        f'Cannot iterate or unpack unresolved {type(self).__name__} '
+        f'{self._label()!r}; index elements explicitly or define the tuple '
+        'before unpacking.'
+    )
+
+  def __call__(self, *args: Any, **kwargs: Any) -> Any:
+    del args, kwargs
+    raise TypeError(
+        f'Cannot call unresolved {type(self).__name__} {self._label()!r}: '
+        'higher-order forward references to callables are not supported; '
+        'define callables before use.'
+    )
 
 
 def is_thunk(val: Any) -> bool:
-  """Returns True when val is a zero-argument Python function or LazyThunk."""
-  return isinstance(val, LazyThunk) or is_zero_arg_function(val)
+  """Returns True when val is a zero-argument Python function or Thunk."""
+  return isinstance(val, Thunk) or is_zero_arg_function(val)
 
 
 def force_thunk(val: Any) -> Any:
-  """Forces a zero-arg function thunk or LazyThunk to a non-callable value.
+  """Forces a zero-arg function thunk or Thunk to a non-callable value.
 
   Args:
-    val: Deferred `LazyThunk` proxy or zero-argument Python function.
+    val: Deferred `Thunk` proxy or zero-argument Python function.
 
   Returns:
-    The non-callable, non-`LazyThunk` value produced by forcing `val`.
+    The non-callable, non-`Thunk` value produced by forcing `val`.
 
   Raises:
     TypeError: If `val` is not a thunk, or if forcing it yields a callable or
-      another `LazyThunk`.
+      another `Thunk`.
   """
-  if isinstance(val, LazyThunk):
+  if isinstance(val, Thunk):
     result = val.__psyre_force__()
   elif is_zero_arg_function(val):
     result = val()
   else:
     raise TypeError(
-        'Expected a LazyThunk or zero-argument function, got '
+        'Expected a Thunk or zero-argument function, got '
         f'{type(val).__name__}.'
     )
   if is_thunk(result):
@@ -987,7 +1122,7 @@ def prepare_prefix_sum(
 
 def unwrap_inst_func(fn: Callable[..., Any]) -> Callable[..., Any]:
   """Returns the underlying Python function for a `@psyre_comb` wrapper."""
-  if is_lazy_thunk_obj(fn):
+  if is_thunk_obj(fn):
     return fn
   prim_name = getattr(fn, '_psyre_primitive_name', None)
   if prim_name is not None:
@@ -1010,7 +1145,7 @@ def prepare_scan(
 ) -> tuple[tuple[Any, ...], dict[str, Any]]:
   """Normalizes scan arguments into ((data,), {'bin_op': raw_op})."""
   raw_op = unwrap_inst_func(op)
-  if isinstance(raw_op, LazyThunk) or not callable(raw_op):
+  if isinstance(raw_op, Thunk) or not callable(raw_op):
     raise TypeError(
         f'scan op must be callable, got {type(op).__name__}.'
     )
@@ -1540,7 +1675,7 @@ def require_builder() -> Any:
 
 
 def _require_callable_target(target: Any, decorator_name: str) -> None:
-  """Rejects non-callable targets and deferred `LazyThunk`s."""
+  """Rejects non-callable targets and deferred `Thunk`s."""
   if not is_callable_target(target):
     raise TypeError(
         f'{decorator_name} expects a callable target, got '

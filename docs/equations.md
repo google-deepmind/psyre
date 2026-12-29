@@ -30,8 +30,8 @@ with psyre_equations() as prog:
 traces = Scheduler.run_graph(prog.graph, horizon=5)
 ```
 
-Core Psyre integrates with `psyre.equations` solely through the abstract
-[`LazyThunk`](common.md#thunks-tags--validation) protocol in `psyre.common`—core modules never
+Core Psyre integrates with `psyre.equations` solely through the
+[`Thunk`](common.md#thunks-tags--validation) class in `psyre.common`—core modules never
 import `psyre.equations`.
 
 ## Design & Key Invariants
@@ -47,55 +47,46 @@ returns an `EquationScope(dict)` namespace pre-populated with any keyword
   (`sys._getframe(2).f_code`) once via `dis.get_instructions` and records all
   non-dunder `STORE_NAME` targets.
 - **Exact scoping**: If a missing name is assigned later in the class body,
-  `__missing__` caches and returns a forward-reference `Thunk` for it. If the
+  `__missing__` caches and returns a forward-reference proxy for it. If the
   name is *not* assigned in the class body, `__missing__` raises `KeyError`,
   letting Python fall through to enclosing, global, and builtin scopes (so
   genuine typos still raise `NameError`).
 - **Immutability & first-order guards**: Reassigning a name that was already
   forward-referenced raises `RuntimeError`; binding a forward-referenced name to
-  a callable (other than a `LazyThunk`) raises `TypeError` immediately.
+  a callable (other than a `Thunk`) raises `TypeError` immediately.
 - **CAVEAT (CPython bytecode & untaken branches)**: Forward-reference detection
   relies on CPython frame inspection and `STORE_NAME` opcodes. A name assigned
   only inside an untaken branch (e.g. `if False: x = 1`) still produces a
-  forward-reference `Thunk` during body execution and fails with `NameError` at
+  forward-reference proxy during body execution and fails with `NameError` at
   class finalization.
 
-### `Thunk` (`LazyThunk` Implementation)
+### Forward-Reference Proxy (`_EquationProxy`)
 
-`Thunk` subclasses [`psyre.common.LazyThunk`](common.md#thunks-tags--validation) and carries
-five invariants:
+`EquationScope` wraps forward references in a private `_EquationProxy` subclass
+of [`psyre.common.Thunk`](common.md#thunks-tags--validation), inheriting
+`CapturedEnv` snapshotting/restoration, memoization, bounded 120-char `_desc`
+labels, and eager-protocol guards (`__bool__`, `__iter__`, `__call__`,
+`__hash__ = None`). On top of `Thunk`, `_EquationProxy` adds:
 
-- **Captured Stage-1 environment**: `__init__` snapshots
-  [`CapturedEnv.capture()`](common.md#stage-1-contexts-scopes--control-records) (active `arm_stack`,
-  `prefix_stack`, and `reset_stack`). Forcing `__psyre_force__()` restores that
-  environment while `is_building()` is `True`, ensuring delayed Stage-1 node
-  construction inherits the exact arm, reset, and `@psyre_node` scope where the
-  equation was written.
-- **Memoization & cycle detection**: Results are memoized using a private
-  `_UNRESOLVED` sentinel (preserving `None`/falsy results). Re-entering
-  `__psyre_force__()` while already resolving raises `CircularEquationError`
-  (a subclass of `RecursionError`). If forcing fails with an internal deferral
-  error (for example, an unfinalized enclosing `BlockHandle`), the thunk stays
-  unmemoized and can be forced cleanly once the enclosing block exits.
-- **Bounded diagnostic descriptions**: `Thunk._desc` is capped at 120 characters
-  to prevent exponential string growth in deeply nested deferred expressions.
-- **Deferred operators, indexing & NumPy dispatch**: `Thunk` supports deferred
+- **Equation-scoped deferral & cycle error**: Sets
+  `_cycle_error_cls = CircularEquationError` (a `RecursionError` subclass); if
+  forcing hits an internal deferral error (such as an unfinalized enclosing
+  `BlockHandle`), it stays unmemoized until the enclosing block exits.
+- **Untyped proxy interception**: Because a forward-referenced name's type is
+  unknown during class-body execution (it may resolve to a tuple, dict,
+  `BlockHandle`, scalar, `ClockExpr`, or `Stream`), `_EquationProxy` defers
   binary/reflected arithmetic, bitwise, comparison, and unary operators,
   `__getattr__`, `__getitem__` (resolving nested thunks inside tuples and
-  `slice` objects), and NumPy NEP-13 (`__array_ufunc__`) / NEP-18
-  (`__array_function__`) deferral. Mutating NumPy calls (`.at`, non-`None`
-  `out=`, `copyto`, `put`, etc.) are rejected immediately; multi-output ufuncs
-  (`divmod`, `modf`, `frexp`) return a tuple of indexed projections sharing one
-  memoized `Thunk`.
-- **Rejected eager protocols**: `__bool__`, `__iter__`, `__setitem__`,
-  `__array__`, and `__call__` raise `TypeError` (`__hash__ = None`).
+  `slice` objects), and NumPy NEP-13/NEP-18 dispatch (rejecting mutating calls
+  and `__setitem__`/`__array__`, and sharing one memoized proxy across
+  multi-output ufuncs such as `divmod`, `modf`, `frexp`).
 
 ### Lazy `BlockHandle` Proxying & Nested Deferral
 
 Inside an `EquationScope`, `match()` and `automaton()` `BlockHandle` objects are
 wrapped in an internal proxy (`_LazyBlockHandle`). Reading attributes (such as
 `m.y` or `last(m.y, 0)`) *before* the `match`/`automaton` block exits returns a
-`Thunk` that defers until the block finalizes. When an inner `Equations` class
+proxy that defers until the block finalizes. When an inner `Equations` class
 is nested inside an outer `match`/`automaton` or `Equations` block, references
 to unfinalized outer handles remain deferred across inner class finalization,
 whereas genuinely unbound names local to the class raise `NameError`.
@@ -130,7 +121,7 @@ every class by temporarily wrapping `builtins.__build_class__`:
   conflicting `timing` or `domain`, or passing explicit `optimize` /
   `extra_roots`, raises `ValueError`.
 - **Two-phase resolution & automatic naming**: On class exit (`Equations.__new__`),
-  compound `Thunk` equations resolve before leaf forward-reference aliases and
+  compound proxy equations resolve before leaf forward-reference aliases and
   container bindings, so producer expressions claim the primary Stage-1 node and
   stream name before aliases attach secondary stream names via
   `Graph.add_stream_name()`. External/producer-less `Stream`s are never renamed
@@ -158,9 +149,10 @@ All symbols below are exported in `psyre.equations.__all__`.
 class CircularEquationError(RecursionError)
 ```
 
-Raised when forcing a `Thunk` re-enters itself before producing a value (an
-instantaneous unresolved equation cycle or a cyclic container reached through a
-`Thunk`). Delaying the feedback path with `fby` or `pre` resolves the cycle.
+Raised when forcing a forward-reference proxy re-enters itself before producing
+a value (an instantaneous unresolved equation cycle or a cyclic container
+reached through a proxy). Delaying the feedback path with `fby` or `pre`
+resolves the cycle.
 
 ### Functions
 
@@ -208,30 +200,6 @@ Context manager hosting lambda-free `Equations` blocks in Stage 1.
 
 ### Classes
 
-#### `Thunk`
-
-```python
-class Thunk(LazyThunk):
-    def __init__(
-        self,
-        fn: Callable[[], Any],
-        *,
-        desc: str = '<thunk>',
-        env: CapturedEnv | None = None,
-    ) -> None
-```
-
-Memoized, cycle-checked, Stage-1-environment-capturing `LazyThunk` proxy.
-
-- **`__psyre_force__() -> Any`**: Evaluates `fn()` inside `env` (when building),
-  forces one nested `LazyThunk` layer if returned, rejects non-thunk callables
-  with `TypeError`, caches the result, and raises `CircularEquationError` on
-  re-entry.
-- **Operators & protocols**: Supports deferred arithmetic, bitwise, comparison,
-  unary ops, attribute access (`__getattr__`), indexing (`__getitem__`), and
-  NumPy `__array_ufunc__` / `__array_function__`. Unhashable (`__hash__ = None`);
-  rejects `__bool__`, `__iter__`, `__setitem__`, `__array__`, and `__call__`.
-
 #### `EquationScope`
 
 ```python
@@ -245,7 +213,8 @@ class EquationScope(dict):
 ```
 
 Custom class-body mapping returned by `Equations.__prepare__` that intercepts
-forward-referenced local assignments as `Thunk`s and wraps `BlockHandle`s.
+forward-referenced local assignments as private `Thunk` proxies and wraps
+`BlockHandle`s.
 
 - **`name_stream(key: str, stream: Stream) -> None`**: Auto-names an unnamed or
   default-op-named Stage-1 stream produced in the current prefix scope, or
@@ -287,13 +256,13 @@ class Equations(type):
 
 Metaclass turning a Python class body into a declarative Psyre equation block.
 Can be used explicitly (`class System(metaclass=Equations, x=in_stream):`) or
-implicitly via `with psyre_equations():`. Resolves deferred `Thunk` equations in
+implicitly via `with psyre_equations():`. Resolves deferred proxy equations in
 two phases, applies automatic naming when `auto_name=True`, resolves
 `__output__`, and updates any active `PsyreEquations` session.
 
 ## See Also
 
-- [`psyre.common`](common.md) — `LazyThunk`, `CapturedEnv`
+- [`psyre.common`](common.md) — `Thunk`, `CapturedEnv`
 - [`psyre.builder`](builder.md) — Stage-1 `GraphBuilder` and `build_graph`
 - [`psyre.match`](match.md) and [`psyre.automaton`](automaton.md) — Pattern
   matching, `BlockHandle`, and hierarchical state machines with `last()`

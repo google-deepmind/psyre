@@ -144,7 +144,7 @@ Trailing wildcard arm shorthand equivalent to `case()`.
 - `validate_discrete_tag(tag: Any, caller: str) -> None`
 - `validate_exhaustiveness(arms: Sequence[MatchArm], *, construct: str) -> None`
 - `make_arm_selector(arm: MatchArm, excluded_for_wildcard: tuple[Any, ...] = ()) -> WhenSelector`
-- `bind_thunk_env(val: Any, env: CapturedEnv) -> Callable[[], Stream]`
+- `bind_thunk_env(val: Any, env: CapturedEnv) -> Thunk`
 - `merge_arm_outputs(selector_stream, arms, arm_values, name, arm_scopes, arm_envs) -> Stream`
 - `finalize_named_outputs(ctx: BlockContext, selector_stream: Any, arms: Sequence[MatchArm]) -> None`
 

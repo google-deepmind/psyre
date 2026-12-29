@@ -54,7 +54,7 @@ import operator
 import sys
 import threading
 import types
-from typing import Any, override
+from typing import Any
 
 # pylint: disable=g-importing-member,g-multiple-import
 from psyre.builder import GraphBuilder
@@ -65,7 +65,7 @@ from psyre.clock_expr import (
 from psyre.common import (
     CapturedEnv,
     Domain,
-    LazyThunk,
+    Thunk,
     Timing,
     active_builder,
     active_scheduler,
@@ -91,13 +91,10 @@ from psyre.stream import Stream
 
 # pylint: enable=g-importing-member,g-multiple-import
 
-_UNRESOLVED = object()
-_MAX_THUNK_DESC_LEN = 120
-
 
 def _format_desc_operand(value: Any) -> str:
-  """Formats an operand concisely for `Thunk._desc` diagnostics."""
-  if isinstance(value, Thunk):
+  """Formats an operand concisely for `_EquationProxy._desc` diagnostics."""
+  if isinstance(value, _EquationProxy):
     return value._desc  # pylint: disable=protected-access
   return format_tag(value, 40)
 
@@ -107,11 +104,11 @@ def _is_dunder(name: str) -> bool:
 
 
 class CircularEquationError(RecursionError):
-  """Raised when unresolved equation Thunks form a non-delayed cycle."""
+  """Raised when unresolved equation proxies form a non-delayed cycle."""
 
 
 class _DeferredError(LookupError):
-  """Internal error when a Thunk reads a not-yet-bound name or handle.
+  """Internal error when an `_EquationProxy` reads an unbound name or handle.
 
   `scope` distinguishes an unbound local forward reference (set to the owning
   `EquationScope`, converted to `NameError` at class finalization) from an
@@ -125,20 +122,22 @@ class _DeferredError(LookupError):
 
 
 def resolve_value(val: Any) -> Any:
-  """Forces a `LazyThunk` or zero-arg function thunk, if present."""
+  """Forces a `Thunk` or zero-arg function thunk, if present."""
   if is_thunk(val):
     return force_thunk(val)
   return val
 
 
-def _force_in_scope(thunk: Thunk, owner_scope: EquationScope) -> Any:
-  """Forces thunk, keeping outer-scope or unfinalized-handle refs deferred."""
+def _force_in_scope(
+    proxy: _EquationProxy, owner_scope: EquationScope
+) -> Any:
+  """Forces `proxy`, keeping outer-scope or unfinalized-handle refs deferred."""
   try:
-    return thunk.__psyre_force__()
+    return proxy.__psyre_force__()
   except _DeferredError as err:
     if err.scope is owner_scope:
       raise NameError(str(err)) from err
-    return thunk
+    return proxy
 
 
 def _resolve_tree(
@@ -148,9 +147,9 @@ def _resolve_tree(
     *,
     via_thunk: bool = False,
 ) -> Any:
-  """Recursively forces `LazyThunk`s inside a PyTree of args or outputs."""
+  """Recursively forces `Thunk`s inside a PyTree of args or outputs."""
   # When `owner_scope` is provided (`Equations.__new__` finalization), keep
-  # outer-scope/unfinalized-handle `Thunk`s deferred, unwrap
+  # outer-scope/unfinalized-handle `_EquationProxy`s deferred, unwrap
   # `_LazyBlockHandle`, and raise `CircularEquationError` on cyclic containers
   # reached via a thunk. When `owner_scope` is `None` (deferred-op argument
   # flattening), also descend into `slice` objects and force eagerly.
@@ -163,17 +162,17 @@ def _resolve_tree(
         _resolve_tree(value.step, owner_scope, active, via_thunk=via_thunk),
     )
   if owner_scope is not None:
-    if isinstance(value, LazyThunk):
+    if isinstance(value, Thunk):
       resolved = (
           _force_in_scope(value, owner_scope)
-          if isinstance(value, Thunk)
+          if isinstance(value, _EquationProxy)
           else force_thunk(value)
       )
       if resolved is value:
         return value
       return _resolve_tree(resolved, owner_scope, active, via_thunk=True)
   else:
-    if isinstance(value, LazyThunk):
+    if isinstance(value, Thunk):
       return _resolve_tree(
           force_thunk(value), None, active, via_thunk=True
       )
@@ -214,88 +213,24 @@ def _resolve_tree(
     seen.discard(obj_id)
 
 
-class Thunk(LazyThunk):
-  """Memoized, cycle-checked, Stage-1-env-capturing deferred proxy."""
+class _EquationProxy(Thunk):
+  """Forward-reference proxy recording ops and indexing for `Equations`."""
 
-  __slots__ = ('_fn', '_desc', '_env', '_cache', '_resolving')
-  __hash__ = None  # type: ignore[assignment]
+  __slots__ = ()
   __array_priority__ = 1001
-  _psyre_allow_literal_stream: bool = True
+  _cycle_error_cls = CircularEquationError
 
-  def __init__(
-      self,
-      fn: Callable[[], Any],
-      *,
-      desc: str = '<thunk>',
-      env: CapturedEnv | None = None,
-  ):
-    self._fn = fn
-    self._desc = (
-        desc
-        if len(desc) <= _MAX_THUNK_DESC_LEN
-        else f'{desc[:_MAX_THUNK_DESC_LEN - 3]}...'
-    )
-    self._env = CapturedEnv.capture() if env is None else env
-    self._cache: Any = _UNRESOLVED
-    self._resolving = False
-
-  @override
-  def __psyre_force__(self) -> Any:
-    """Evaluates and memoizes the deferred expression in its captured env."""
-    if self._cache is not _UNRESOLVED:
-      return self._cache
-    if self._resolving:
-      raise CircularEquationError(
-          f'Instantaneous circular reference while resolving {self._desc}.'
-      )
-    self._resolving = True
-    try:
-      with self._env.restore() if is_building() else contextlib.nullcontext():
-        val = self._fn()
-        # `force_thunk` rejects nested `LazyThunk` results, so a single force
-        # step suffices (chained `Thunk` aliases resolve recursively inside).
-        if isinstance(val, LazyThunk):
-          val = force_thunk(val)
-        if callable(val):
-          raise TypeError(
-              f'Higher-order forward reference {self._desc!r} resolved to a '
-              f'callable ({type(val).__name__}); define callables before use.'
-          )
-      self._cache = val
-      return val
-    finally:
-      self._resolving = False
-
-  def __repr__(self) -> str:
-    if self._cache is not _UNRESOLVED:
-      return f'Thunk({self._desc} => {format_tag(self._cache)})'
-    return f'Thunk({self._desc})'
-
-  def __bool__(self) -> bool:
-    raise TypeError(
-        'Truth value of an unresolved Thunk is ambiguous; use Psyre '
-        'combinators (e.g. ifthenelse, merge, when, Stream.max, or Stream.min).'
-    )
-
-  def __iter__(self) -> Iterator[Any]:  # pylint: disable=non-iterator-returned
-    raise TypeError(
-        f'Cannot iterate or unpack unresolved Thunk {self._desc!r}; index '
-        'elements explicitly or define the tuple before unpacking.'
-    )
-
-  def __getattr__(self, name: str) -> Thunk:
+  def __getattr__(self, name: str) -> _EquationProxy:
     if _is_dunder(name) or name.startswith('_psyre_'):
       raise AttributeError(name)
-    return Thunk(
+    return _EquationProxy(
         lambda: getattr(self.__psyre_force__(), name),
         desc=f'{self._desc}.{name}',
     )
 
-  def __getitem__(self, key: Any) -> Thunk:
-    return Thunk(
-        lambda: self.__psyre_force__()[
-            _resolve_tree(resolve_value(key))
-        ],
+  def __getitem__(self, key: Any) -> _EquationProxy:
+    return _EquationProxy(
+        lambda: self.__psyre_force__()[_resolve_tree(resolve_value(key))],
         desc=f'{self._desc}[{_format_desc_operand(key)}]',
     )
 
@@ -308,8 +243,8 @@ class Thunk(LazyThunk):
   def __array__(self, dtype: Any = None, copy: Any = None) -> Any:
     del dtype, copy
     raise TypeError(
-        f'Cannot convert unresolved Thunk {self._desc!r} to a NumPy array; '
-        'use lifted NumPy operations inside equations instead.'
+        f'Cannot convert unresolved forward reference {self._desc!r} to a '
+        'NumPy array; use lifted NumPy operations inside equations instead.'
     )
 
   def __array_ufunc__(
@@ -334,19 +269,12 @@ class Thunk(LazyThunk):
       types_arg: Any,
       args: tuple[Any, ...],
       kwargs: dict[str, Any],
-  ) -> Thunk:
+  ) -> _EquationProxy:
     """Defers NumPy array-function dispatch (NEP-18) until resolution."""
     del types_arg
     reject_numpy_mutating_func(func, kwargs)
     fname = getattr(func, '__name__', 'numpy_func')
     return _defer_call(func, fname, args, kwargs)
-
-  def __call__(self, *args: Any, **kwargs: Any) -> Any:
-    raise TypeError(
-        f'Cannot call unresolved Thunk {self._desc!r}: higher-order forward '
-        'references to callables are not supported; define callables before '
-        'use.'
-    )
 
 
 def _defer_call(
@@ -354,8 +282,8 @@ def _defer_call(
     label: str,
     args: tuple[Any, ...],
     kwargs: Mapping[str, Any],
-) -> Thunk:
-  """Builds a `Thunk` deferring `target(*args, **kwargs)` (dropping `out`)."""
+) -> _EquationProxy:
+  """Builds an `_EquationProxy` deferring `target(*args, **kwargs)`."""
   clean_kwargs = strip_null_out(kwargs)
   arg_desc = ', '.join(_format_desc_operand(arg) for arg in args)
 
@@ -365,25 +293,25 @@ def _defer_call(
         **{k: _resolve_tree(v) for k, v in clean_kwargs.items()},
     )
 
-  return Thunk(_apply, desc=f'{label}({arg_desc})')
+  return _EquationProxy(_apply, desc=f'{label}({arg_desc})')
 
 
 def _make_binop(
     op: Callable[[Any, Any], Any], *, reflected: bool = False
-) -> Callable[[Thunk, Any], Thunk]:
-  """Builds a deferred binary or reflected binary operator for `Thunk`."""
+) -> Callable[[_EquationProxy, Any], _EquationProxy]:
+  """Builds a deferred binary or reflected operator for `_EquationProxy`."""
 
-  def method(self: Thunk, other: Any) -> Thunk:
+  def method(self: _EquationProxy, other: Any) -> _EquationProxy:
     desc = self._desc  # pylint: disable=protected-access
     other_desc = _format_desc_operand(other)
     if reflected:
-      return Thunk(
+      return _EquationProxy(
           lambda: op(
               _resolve_tree(resolve_value(other)), self.__psyre_force__()
           ),
           desc=f'({other_desc} {op.__name__} {desc})',
       )
-    return Thunk(
+    return _EquationProxy(
         lambda: op(self.__psyre_force__(), _resolve_tree(resolve_value(other))),
         desc=f'({desc} {op.__name__} {other_desc})',
     )
@@ -391,12 +319,14 @@ def _make_binop(
   return method
 
 
-def _make_unaryop(op: Callable[[Any], Any]) -> Callable[[Thunk], Thunk]:
-  """Builds a deferred unary operator for `Thunk`."""
+def _make_unaryop(
+    op: Callable[[Any], Any],
+) -> Callable[[_EquationProxy], _EquationProxy]:
+  """Builds a deferred unary operator for `_EquationProxy`."""
 
-  def method(self: Thunk) -> Thunk:
+  def method(self: _EquationProxy) -> _EquationProxy:
     desc = self._desc  # pylint: disable=protected-access
-    return Thunk(
+    return _EquationProxy(
         lambda: op(self.__psyre_force__()),
         desc=f'({op.__name__} {desc})',
     )
@@ -422,12 +352,22 @@ for _op_name in (
   _op_fn = getattr(
       operator, f'{_op_name}_' if _op_name in ('and', 'or') else _op_name
   )
-  setattr(Thunk, f'__{_op_name}__', _make_binop(_op_fn))
-  setattr(Thunk, f'__r{_op_name}__', _make_binop(_op_fn, reflected=True))
+  setattr(_EquationProxy, f'__{_op_name}__', _make_binop(_op_fn))
+  setattr(
+      _EquationProxy, f'__r{_op_name}__', _make_binop(_op_fn, reflected=True)
+  )
 for _op_name in ('lt', 'le', 'eq', 'ne', 'gt', 'ge'):
-  setattr(Thunk, f'__{_op_name}__', _make_binop(getattr(operator, _op_name)))
+  setattr(
+      _EquationProxy,
+      f'__{_op_name}__',
+      _make_binop(getattr(operator, _op_name)),
+  )
 for _op_name in ('pos', 'neg', 'invert', 'abs'):
-  setattr(Thunk, f'__{_op_name}__', _make_unaryop(getattr(operator, _op_name)))
+  setattr(
+      _EquationProxy,
+      f'__{_op_name}__',
+      _make_unaryop(getattr(operator, _op_name)),
+  )
 
 
 class _LazyBlockHandle(Mapping[str, Any]):
@@ -454,7 +394,7 @@ class _LazyBlockHandle(Mapping[str, Any]):
         )
       return getattr(h, attr)
 
-    return Thunk(_read_finalized, desc=f'<{ctx.kind}>.{name}')
+    return _EquationProxy(_read_finalized, desc=f'<{ctx.kind}>.{name}')
 
   def __setattr__(self, name: str, value: Any) -> None:
     setattr(self._handle, name, value)
@@ -470,7 +410,7 @@ class _LazyBlockHandle(Mapping[str, Any]):
 
 
 class EquationScope(dict):
-  """Class namespace intercepting forward-referenced equations as `Thunk`s."""
+  """Class namespace intercepting forward-referenced names as proxies."""
 
   def __init__(
       self,
@@ -481,7 +421,7 @@ class EquationScope(dict):
     super().__init__()
     self._auto_name = auto_name
     self._assigned_names: frozenset[str] | None = None
-    self._forward_refs: dict[str, Thunk] = {}
+    self._forward_refs: dict[str, _EquationProxy] = {}
     self._binding_envs: dict[str, CapturedEnv] = {}
     if initial:
       for key, val in initial.items():
@@ -554,7 +494,7 @@ class EquationScope(dict):
           return val._handle  # pylint: disable=protected-access
         return val
 
-      thunk = Thunk(_lookup, desc=key)
+      thunk = _EquationProxy(_lookup, desc=key)
       self._forward_refs[key] = thunk
     return thunk
 
@@ -565,7 +505,7 @@ class EquationScope(dict):
           raise RuntimeError(
               f'Forward-referenced equation {key!r} cannot be reassigned.'
           )
-        if callable(value) and not isinstance(value, LazyThunk):
+        if callable(value) and not isinstance(value, Thunk):
           raise TypeError(
               f'Forward-referenced equation {key!r} cannot bind a callable '
               f'({type(value).__name__}); define callables before use.'
@@ -686,7 +626,7 @@ class Equations(type):
           + ', '.join(repr(k) for k in unbound)
       )
 
-    def _resolve_binding(key: str, val: Thunk) -> None:
+    def _resolve_binding(key: str, val: _EquationProxy) -> None:
       resolved = _force_in_scope(val, namespace)
       if resolved is not val:
         resolved = _resolve_tree(resolved, namespace)
@@ -701,11 +641,11 @@ class Equations(type):
             namespace.name_stream(key, resolved)
         dict.__setitem__(namespace, key, resolved)
 
-    # Resolve compound Thunk bindings before leaf forward-ref aliases (e.g.
-    # `alias = target`) so concrete producer expressions claim automatic Stage-1
+    # Resolve compound `_EquationProxy` bindings before leaf forward-ref aliases
+    # (e.g. `alias = target`) so concrete producer expressions claim automatic
     # names first and alias bindings record extra stream aliases afterward.
     leaf_ids = {id(t) for t in namespace._forward_refs.values()}  # pylint: disable=protected-access
-    leaf_bindings: list[tuple[str, Thunk]] = []
+    leaf_bindings: list[tuple[str, _EquationProxy]] = []
     container_bindings: list[tuple[str, Any]] = []
     for key in list(namespace.keys()):
       if _is_dunder(key):
@@ -713,7 +653,7 @@ class Equations(type):
       val = dict.__getitem__(namespace, key)
       if isinstance(val, _LazyBlockHandle):
         dict.__setitem__(namespace, key, val._handle)  # pylint: disable=protected-access
-      elif isinstance(val, Thunk):
+      elif isinstance(val, _EquationProxy):
         if id(val) in leaf_ids:
           leaf_bindings.append((key, val))
         else:
@@ -767,7 +707,7 @@ class Equations(type):
               f'Clock annotation on unbound name {ann_key!r}.'
           )
         bound = dict.__getitem__(namespace, ann_key)
-        if not isinstance(bound, (Stream, LazyThunk)):
+        if not isinstance(bound, (Stream, Thunk)):
           raise TypeError(
               f'Clock annotation on {ann_key!r} expects a Stream, got '
               f'{type(bound).__name__}.'

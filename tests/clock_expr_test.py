@@ -837,8 +837,8 @@ class ClockExprTest(absltest.TestCase):
           build_graph(bad_kw, optimize=False)
         self.assertNotIn('unpack_stream', str(ctx_err.exception))
 
-    # 4. `psyre_equations` forward-ref `Thunk` feedback cycles broken by
-    #    `auto()` (both scalar and PyTree of forward-ref `Thunk`s).
+    # 4. `psyre_equations` forward-ref proxy feedback cycles broken by
+    #    `auto()` (both scalar and PyTree of forward-ref proxies).
     # pylint: disable=undefined-variable,unused-variable,used-before-assignment
     for timing in (Timing.SYNC, Timing.ASYNC):
       with self.subTest(case='equations_auto_feedback', timing=timing):
