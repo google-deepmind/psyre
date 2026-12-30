@@ -210,13 +210,23 @@ class Verdict(enum.Enum):
   CIRCULAR = enum.auto()
 
 
-@dataclasses.dataclass(frozen=True, eq=False)
+@dataclasses.dataclass(frozen=True, eq=False, slots=True)
 class Unfinished:
   """Why a slot is unfilled when a step ends (`HORIZON` or `CIRCULAR`)."""
 
   verdict: Verdict
   cycle: tuple[Computation, ...] = ()
   end: SlotKey | None = None
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _PerTickSpec:
+  """Pre-resolved step function and channel bindings for a per-tick node."""
+
+  step_func: Callable[..., Any]
+  out_channel: SlotChannel | None
+  inputs: tuple[tuple[Stream, SlotChannel | None], ...]
+  resets: tuple[tuple[Stream, SlotChannel | None], ...]
 
 
 class _Owners(NamedTuple):
@@ -328,57 +338,18 @@ class RuntimeEngine:
     self._first_dep: dict[int, int] = {}
     if self._demand_driven:
       assert demand_streams is not None
-      demand_ids = {s.id for s in demand_streams if not s.static}
-      self._root_demand_ids = tuple(
-          node.output.id
-          for node in self._nodes
-          if node.output.id in demand_ids
-      )
-      for node in self._nodes:
-        if node.id in self._per_tick:
-          self._spawned[node.output.id] = set()
-          if not node.is_stateful and (
-              hasattr(node.step_func, '_psyre_inst_func')
-              or node.is_primitive('switch')
-          ):
-            for inp in node.inputs:
-              if not inp.static:
-                self._first_dep[node.output.id] = inp.id
-                break
-          elif (
-              node.is_primitive('when', 'whennot', 'merge')
-              and node.inputs
-              and not node.inputs[0].static
-          ):
-            self._first_dep[node.output.id] = node.inputs[0].id
-        else:
-          self._driver_demand[node.id] = -1
-    self._per_tick_specs: dict[
-        int,
-        tuple[
-            Callable[..., Any],
-            SlotChannel | None,
-            tuple[tuple[Stream, SlotChannel | None], ...],
-            tuple[tuple[Stream, SlotChannel | None], ...],
-        ],
-    ] = {}
-    if self._sparse:
-      for node in self._nodes:
-        if node.id in self._per_tick:
-          self._per_tick_specs[node.id] = (
-              step_func_for(node),
-              None if node.output.static else self.channel_of(node.output),
-              tuple(
-                  (s, None if s.static else self.channel_of(s))
-                  for s in node.inputs
-              ),
-              tuple(
-                  (s, None if s.static else self.channel_of(s))
-                  for s in node.resets
-              ),
-          )
-    self._waiters: dict[SlotKey, list[Computation]] = {}
-    self._horizon_waiters: dict[int, list[Computation]] = {}
+      self._init_demand_driven(demand_streams)
+    self._per_tick_specs: dict[int, _PerTickSpec] = (
+        self._build_per_tick_specs() if self._sparse else {}
+    )
+    # Both waiter maps are defaultdict(list): readers must use .pop(),
+    # .values(), or iteration rather than [] indexing on missing keys.
+    self._waiters: collections.defaultdict[SlotKey, list[Computation]] = (
+        collections.defaultdict(list)
+    )
+    self._horizon_waiters: collections.defaultdict[int, list[Computation]] = (
+        collections.defaultdict(list)
+    )
     self._parked: dict[int, Computation] = {}
     self._drivers: set[Computation] = set()
     self._ready: collections.deque[Computation] = collections.deque()
@@ -397,6 +368,53 @@ class RuntimeEngine:
     self._active_counts: dict[int, int] | None = None
     self._explained: dict[SlotKey, Unfinished] = {}
     self._init_drivers(retained_ids, fused_skip)
+
+  def _init_demand_driven(self, demand_streams: Iterable[Stream]) -> None:
+    """Initializes demand-driven root IDs, spawned sets, and first deps."""
+    demand_ids = {s.id for s in demand_streams if not s.static}
+    self._root_demand_ids = tuple(
+        node.output.id
+        for node in self._nodes
+        if node.output.id in demand_ids
+    )
+    for node in self._nodes:
+      if node.id not in self._per_tick:
+        self._driver_demand[node.id] = -1
+        continue
+      self._spawned[node.output.id] = set()
+      if not node.is_stateful and (
+          hasattr(node.step_func, '_psyre_inst_func')
+          or node.is_primitive('switch')
+      ):
+        for inp in node.inputs:
+          if not inp.static:
+            self._first_dep[node.output.id] = inp.id
+            break
+      elif (
+          node.is_primitive('when', 'whennot', 'merge')
+          and node.inputs
+          and not node.inputs[0].static
+      ):
+        self._first_dep[node.output.id] = node.inputs[0].id
+
+  def _build_per_tick_specs(self) -> dict[int, _PerTickSpec]:
+    """Builds pre-resolved channel specs for sparse per-tick nodes."""
+    return {
+        node.id: _PerTickSpec(
+            step_func_for(node),
+            None if node.output.static else self.channel_of(node.output),
+            tuple(
+                (s, None if s.static else self.channel_of(s))
+                for s in node.inputs
+            ),
+            tuple(
+                (s, None if s.static else self.channel_of(s))
+                for s in node.resets
+            ),
+        )
+        for node in self._nodes
+        if node.id in self._per_tick
+    }
 
   def _park_driver(
       self, driver: Computation, coro: Coroutine[Any, Any, None]
@@ -1038,27 +1056,27 @@ class RuntimeEngine:
           if request.key is None
           else request.key
       )
-      self._horizon_waiters.setdefault(request.horizon, []).append(comp)
+      self._horizon_waiters[request.horizon].append(comp)
       return
     assert request.key is not None
     comp.waiting = request.key
-    self._waiters.setdefault(request.key, []).append(comp)
+    self._waiters[request.key].append(comp)
 
   async def _compute(self, node: Node, tick: int) -> None:
     """Computes per-tick `node` at `tick` with ports starting at `tick`."""
-    step_func, o_ch, in_specs, rst_specs = self._per_tick_specs[node.id]
-    o_port = StreamPort(node.output, o_ch, tick)
-    in_ports = [StreamPort(s, ch, tick) for s, ch in in_specs]
+    spec = self._per_tick_specs[node.id]
+    o_port = StreamPort(node.output, spec.out_channel, tick)
+    in_ports = [StreamPort(s, ch, tick) for s, ch in spec.inputs]
     kwargs = node.kwargs
     if not node.is_stateful:
       if kwargs:
-        await step_func(o_port, *in_ports, **kwargs)
+        await spec.step_func(o_port, *in_ports, **kwargs)
       else:
-        await step_func(o_port, *in_ports)
+        await spec.step_func(o_port, *in_ports)
       return
-    if rst_specs:
+    if spec.resets:
       reset_values = []
-      for s, ch in rst_specs:
+      for s, ch in spec.resets:
         rp = StreamPort(s, ch, tick)
         if (rv := rp.try_pull_ready()) is UNREADY:
           rv = await self.pull(rp, _checked=True)
@@ -1066,7 +1084,7 @@ class RuntimeEngine:
       active, _ = next_start_flag(True, reset_values)
     else:
       active = True
-    agen = step_func(o_port, *in_ports, **kwargs)
+    agen = spec.step_func(o_port, *in_ports, **kwargs)
     try:
       try:
         await anext(agen)
@@ -1179,46 +1197,58 @@ class RuntimeEngine:
   ) -> None:
     """Copies one slot from `src_port` to `(out_ch, out_idx)`."""
     # Do not pass `_checked=True`: another queued computation may fill
-    # `src_port` between `emit()` and `_copy_slot` starting.
+    # `src_port` between `_emit_split_slot()` and `_copy_slot` starting.
     out_ch.push(await self.pull(src_port), out_idx)
 
-  async def _drive_split(self, driver: Computation) -> None:
-    """Runs an `ASYNC` `when`/`whennot`/`merge` by splitting control from data."""
+  def _emit_split_slot(
+      self,
+      node: Node,
+      out_ch: SlotChannel,
+      slot: int,
+      src: Stream,
+      src_ch: SlotChannel | None,
+      src_idx: int,
+  ) -> None:
+    """Emits `src[src_idx]` into `(out_ch, slot)` immediately or via copy."""
+    src_port = StreamPort(src, src_ch, src_idx)
+    if (val := src_port.try_pull_ready()) is not UNREADY:
+      out_ch.push(val, slot)
+      return
+    self._ready.append(
+        Computation(node, slot, self._copy_slot(out_ch, slot, src_port))
+    )
+
+  async def _drive_split_merge(
+      self, driver: Computation, out_ch: SlotChannel, sel_port: StreamPort
+  ) -> None:
+    """Runs an `ASYNC` split `merge` driver scanning `sel_port` in order."""
     node = driver.node
-    out_ch = self.channel_of(node.output)
-    assert out_ch is not None
-    sel_port = self._port_of(node.inputs[0])
-
-    def emit(
-        slot: int, src: Stream, src_ch: SlotChannel | None, src_idx: int
-    ) -> None:
-      src_port = StreamPort(src, src_ch, src_idx)
-      if (val := src_port.try_pull_ready()) is not UNREADY:
-        out_ch.push(val, slot)
-        return
-      self._ready.append(
-          Computation(node, slot, self._copy_slot(out_ch, slot, src_port))
+    arm_streams = node.inputs[1:]
+    arm_chs = tuple(
+        None if s.static else self.channel_of(s) for s in arm_streams
+    )
+    lookup = node.kwargs['lookup']
+    is_bool = lookup.is_boolean
+    arm_counts = [0] * len(arm_streams)
+    for tick in itertools.count():
+      driver.tick = tick
+      while tick > self._opened:
+        await _NEXT_TICK
+      if (tag := sel_port.try_pull_ready()) is UNREADY:
+        tag = await self.pull(sel_port, _checked=True)
+      arm_idx = (0 if tag else 1) if is_bool else lookup(tag)
+      src_idx = arm_counts[arm_idx]
+      arm_counts[arm_idx] = src_idx + 1
+      self._emitted[node.id] = tick + 1
+      self._emit_split_slot(
+          node, out_ch, tick, arm_streams[arm_idx], arm_chs[arm_idx], src_idx
       )
 
-    if node.is_primitive('merge'):
-      arm_streams = node.inputs[1:]
-      arm_chs = tuple(
-          None if s.static else self.channel_of(s) for s in arm_streams
-      )
-      lookup = node.kwargs['lookup']
-      is_bool = lookup.is_boolean
-      arm_counts = [0] * len(arm_streams)
-      for tick in itertools.count():
-        driver.tick = tick
-        while tick > self._opened:
-          await _NEXT_TICK
-        if (tag := sel_port.try_pull_ready()) is UNREADY:
-          tag = await self.pull(sel_port, _checked=True)
-        arm_idx = (0 if tag else 1) if is_bool else lookup(tag)
-        src_idx = arm_counts[arm_idx]
-        arm_counts[arm_idx] = src_idx + 1
-        self._emitted[node.id] = tick + 1
-        emit(tick, arm_streams[arm_idx], arm_chs[arm_idx], src_idx)
+  async def _drive_split_when(
+      self, driver: Computation, out_ch: SlotChannel, sel_port: StreamPort
+  ) -> None:
+    """Runs an `ASYNC` split `when`/`whennot` driver scanning `sel_port`."""
+    node = driver.node
     i_stream = node.inputs[1]
     i_ch = None if i_stream.static else self.channel_of(i_stream)
     selector = node.kwargs.get('selector')
@@ -1239,4 +1269,13 @@ class RuntimeEngine:
         slot = emitted
         emitted += 1
         self._emitted[node.id] = emitted
-        emit(slot, i_stream, i_ch, tick)
+        self._emit_split_slot(node, out_ch, slot, i_stream, i_ch, tick)
+
+  def _drive_split(self, driver: Computation) -> Coroutine[Any, Any, None]:
+    """Returns the `ASYNC` split-driver coroutine for `driver.node`."""
+    out_ch = self.channel_of(driver.node.output)
+    assert out_ch is not None
+    sel_port = self._port_of(driver.node.inputs[0])
+    if driver.node.is_primitive('merge'):
+      return self._drive_split_merge(driver, out_ch, sel_port)
+    return self._drive_split_when(driver, out_ch, sel_port)
