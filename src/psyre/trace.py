@@ -24,9 +24,8 @@ from psyre.common import (
     Bottom,
     active_builder,
     active_scheduler,
-    is_namedtuple,
 )
-from psyre.payload import decompose_registered_pytree
+from psyre.payload import map_pytree
 
 # pylint: enable=g-importing-member,g-multiple-import
 
@@ -267,33 +266,13 @@ def print_chronogram(
     print(f'{table}\n', file=file)
 
 
-def _slice_trace_rec(outputs: Any, idx: int, seen: set[int]) -> Any:
-  """Recursively extracts tick `idx` while rejecting cyclic containers."""
-  decomposed = decompose_registered_pytree(outputs)
-  if decomposed is None and not isinstance(outputs, (tuple, Mapping)):
-    return _validate_post_run_trace(outputs, 'slice_trace_at')[idx]
-  obj_id = id(outputs)
-  if obj_id in seen:
-    raise ValueError('Cyclic container detected in slice_trace_at.')
-  seen.add(obj_id)
-  try:
-    if decomposed is not None:
-      _, children, aux, unflatten_fn = decomposed
-      return unflatten_fn(
-          aux, tuple(_slice_trace_rec(c, idx, seen) for c in children)
-      )
-    if isinstance(outputs, tuple):
-      mapped = (_slice_trace_rec(item, idx, seen) for item in outputs)
-      if is_namedtuple(outputs):
-        return type(outputs)(*mapped)
-      return tuple(mapped)
-    return {k: _slice_trace_rec(v, idx, seen) for k, v in outputs.items()}
-  finally:
-    seen.discard(obj_id)
-
-
 def slice_trace_at(outputs: Any, index: int) -> Any:
   """Extracts tick `index` from a trace or nested tuple/NamedTuple/dict."""
   _check_outside_scheduler_run('slice_trace_at')
   idx = _validate_trace_index(index, 'slice_trace_at')
-  return _slice_trace_rec(outputs, idx, set())
+  return map_pytree(
+      lambda leaf: _validate_post_run_trace(leaf, 'slice_trace_at')[idx],
+      outputs,
+      include_list=False,
+      cycle_msg='Cyclic container detected in slice_trace_at.',
+  )

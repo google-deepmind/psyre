@@ -19,6 +19,7 @@ NEP-13) or `psyre.jax` operations instead.
 """
 
 from collections.abc import Sequence
+import heapq
 import math
 import random
 from typing import Any
@@ -66,7 +67,7 @@ def top2_softmax(scores: Sequence[float]) -> tuple[float, ...]:
   n = len(scores)
   if n < 2:
     raise ValueError(f'top2_softmax requires at least 2 scores, got {n}.')
-  top_two = set(sorted(range(n), key=lambda i: (-scores[i], i))[:2])
+  top_two = set(heapq.nsmallest(2, range(n), key=lambda i: (-scores[i], i)))
   s_max = max(scores[i] for i in top_two)
   exps = tuple(
       math.exp(scores[i] - s_max) if i in top_two else 0.0 for i in range(n)

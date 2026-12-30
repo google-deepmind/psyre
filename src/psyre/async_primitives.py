@@ -19,12 +19,10 @@ well-clocked lowered graphs (`psyre.clock` + `builder.lower_resets`), outputs
 agree with `psyre.sync_primitives` after eliding `Absent`/`Bottom` sentinels.
 """
 
-import collections
 import sys
 
 # pylint: disable=g-importing-member,g-multiple-import
 from psyre.common import (
-    Absent,
     Timing,
     UNREADY,
     prepare_buffer,
@@ -33,8 +31,6 @@ from psyre.common import (
     prepare_when,
     prepare_whennot,
     psyre_loop,
-    pull,
-    pull_all,
     pull_unready,
     register_primitives,
 )
@@ -49,12 +45,14 @@ from psyre.common_primitives import (  # pylint: disable=unused-import
     ifthenelse,
     is_,
     is_not,
+    make_when_kernel,
     morph,
     pack_stream,
     post,
     pre,
     prefix_sum,
     scan,
+    shift_step,
     switch,
     to_bool,
     to_float,
@@ -93,30 +91,25 @@ __all__ = (
 )
 
 
-@psyre_loop(prepare=prepare_when)
-async def when(o_stream, c_stream, i_stream, *, selector=None):
-  """Downsamples an input stream when the condition stream matches."""
-  if (cond := c_stream.try_pull_ready()) is UNREADY:
-    cond = await pull_unready(c_stream, 'when()')
-  if cond if selector is None else selector(cond):
-    if (val := i_stream.try_pull_ready()) is UNREADY:
-      val = await pull_unready(i_stream, 'when()')
-    o_stream.push(val)
-  else:
-    i_stream.skip()
+when = psyre_loop(prepare=prepare_when)(
+    make_when_kernel(
+        emit_absent=False,
+        invert=False,
+        name='when',
+        doc='Downsamples an input stream when the condition stream matches.',
+        module=__name__,
+    )
+)
 
-
-@psyre_loop(prepare=prepare_whennot)
-async def whennot(o_stream, c_stream, i_stream):
-  """Downsamples an input stream when the condition stream is false."""
-  if (cond := c_stream.try_pull_ready()) is UNREADY:
-    cond = await pull_unready(c_stream, 'whennot()')
-  if not cond:
-    if (val := i_stream.try_pull_ready()) is UNREADY:
-      val = await pull_unready(i_stream, 'whennot()')
-    o_stream.push(val)
-  else:
-    i_stream.skip()
+whennot = psyre_loop(prepare=prepare_whennot)(
+    make_when_kernel(
+        emit_absent=False,
+        invert=True,
+        name='whennot',
+        doc='Downsamples an input stream when the condition stream is false.',
+        module=__name__,
+    )
+)
 
 
 @psyre_loop(prepare=prepare_merge)
@@ -146,8 +139,8 @@ def buffer(
   )
 
 
-@psyre_loop(prepare=prepare_shift)
-async def shift(o_stream, i_stream, present_stream=None, *, stages: int = 1):
+@psyre_loop(prepare=prepare_shift, stateful=True)
+def shift(o_stream, i_stream, present_stream=None, *, stages: int = 1):
   """`stages`-slot shift register under `Timing.ASYNC` (flushes on reset).
 
   Static clock checking (`psyre.clock`) enforces `delay(stages) >> clk(i)` on
@@ -158,22 +151,13 @@ async def shift(o_stream, i_stream, present_stream=None, *, stages: int = 1):
   input under `Timing.ASYNC`), pulls `(val, present)` each base tick and shifts
   `val` when `present` is truthy or `Absent` otherwise.
   """
-  if stages == 0:
-    while True:
-      yield
-      o_stream.push(await pull(i_stream))
-  buf = collections.deque((Absent,) * stages)
-  while True:
-    if (yield):
-      buf = collections.deque((Absent,) * stages)
-    out = buf.popleft()
-    if out is not Absent:
-      o_stream.push(out)
-    if present_stream is None:
-      buf.append(await pull(i_stream))
-    else:
-      val, pres = await pull_all(i_stream, present_stream)
-      buf.append(val if pres else Absent)
+  return shift_step(
+      o_stream,
+      i_stream,
+      present_stream,
+      stages=stages,
+      emit_absent=False,
+  )
 
 
 register_primitives(Timing.ASYNC, sys.modules[__name__])

@@ -20,10 +20,7 @@ timing-independent kernels from `psyre.common_primitives` (Halbwachs et al.,
 Potop-Butucaru, Cohen, Plotkin & Pompougnac, 2023, arXiv:2311.16977).
 """
 
-import collections
-from collections.abc import AsyncGenerator
 import sys
-from typing import Any
 
 # pylint: disable=g-importing-member,g-multiple-import
 from psyre.common import (
@@ -36,7 +33,6 @@ from psyre.common import (
     prepare_when,
     prepare_whennot,
     psyre_loop,
-    pull,
     pull_unready,
     register_primitives,
 )
@@ -54,19 +50,20 @@ from psyre.common_primitives import (  # pylint: disable=unused-import
     ifthenelse,
     is_,
     is_not,
+    make_when_kernel,
     morph,
     pack_stream,
     post,
     pre,
     prefix_sum,
     scan,
+    shift_step,
     switch,
     to_bool,
     to_float,
     to_int,
     unpack_stream,
 )
-from psyre.stream import StreamPort
 
 # pylint: enable=g-importing-member,g-multiple-import
 
@@ -99,38 +96,31 @@ __all__ = (
 )
 
 
-@psyre_loop(prepare=prepare_when)
-async def when(o_stream, c_stream, i_stream, *, selector=None):
-  """Downsamples an input stream, emitting Absent when condition fails."""
-  if (cond := c_stream.try_pull_ready()) is UNREADY:
-    cond = await pull_unready(c_stream, 'when()')
-  if cond is Absent:
-    o_stream.push(Absent)
-    i_stream.skip_absent()
-  elif cond if selector is None else selector(cond):
-    if (val := i_stream.try_pull_ready()) is UNREADY:
-      val = await pull_unready(i_stream, 'when()')
-    o_stream.push(val)
-  else:
-    o_stream.push(Absent)
-    i_stream.skip()
+when = psyre_loop(prepare=prepare_when)(
+    make_when_kernel(
+        emit_absent=True,
+        invert=False,
+        name='when',
+        doc=(
+            'Downsamples an input stream, emitting Absent when condition '
+            'fails.'
+        ),
+        module=__name__,
+    )
+)
 
-
-@psyre_loop(prepare=prepare_whennot)
-async def whennot(o_stream, c_stream, i_stream):
-  """Downsamples an input stream, emitting Absent when condition is true."""
-  if (cond := c_stream.try_pull_ready()) is UNREADY:
-    cond = await pull_unready(c_stream, 'whennot()')
-  if cond is Absent:
-    o_stream.push(Absent)
-    i_stream.skip_absent()
-  elif not cond:
-    if (val := i_stream.try_pull_ready()) is UNREADY:
-      val = await pull_unready(i_stream, 'whennot()')
-    o_stream.push(val)
-  else:
-    o_stream.push(Absent)
-    i_stream.skip()
+whennot = psyre_loop(prepare=prepare_whennot)(
+    make_when_kernel(
+        emit_absent=True,
+        invert=True,
+        name='whennot',
+        doc=(
+            'Downsamples an input stream, emitting Absent when condition '
+            'is true.'
+        ),
+        module=__name__,
+    )
+)
 
 
 @psyre_loop(prepare=prepare_merge)
@@ -181,38 +171,15 @@ def buffer(
   )
 
 
-@psyre_loop(prepare=prepare_shift)
-async def shift(
-    o_stream: StreamPort,
-    i_stream: StreamPort,
-    *,
-    stages: int = 1,
-) -> AsyncGenerator[None, Any]:
+@psyre_loop(prepare=prepare_shift, stateful=True)
+def shift(o_stream, i_stream, *, stages: int = 1):
   """Cycle-breaking `stages`-slot shift register preserving `Absent` slots.
 
   On its active execution clock (typically `base`), shifts raw
   `(value | Absent)` slots through a `stages`-deep FIFO initialized to `Absent`
   and flushed back to `Absent` on reset.
   """
-  if stages == 0:
-    while True:
-      start = yield
-      if start is Absent:
-        i_stream.skip_absent()
-        o_stream.push(Absent)
-        continue
-      o_stream.push(await pull(i_stream))
-  buf: collections.deque[Any] = collections.deque((Absent,) * stages)
-  while True:
-    start = yield
-    if start is Absent:
-      o_stream.push(Absent)
-      i_stream.skip_absent()
-      continue
-    if start:
-      buf = collections.deque((Absent,) * stages)
-    o_stream.push(buf.popleft())
-    buf.append(await pull(i_stream))
+  return shift_step(o_stream, i_stream, stages=stages, emit_absent=True)
 
 
 register_primitives(Timing.SYNC, sys.modules[__name__])

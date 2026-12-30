@@ -85,12 +85,14 @@ __all__ = (
     'ifthenelse',
     'is_',
     'is_not',
+    'make_when_kernel',
     'morph',
     'pack_stream',
     'post',
     'pre',
     'prefix_sum',
     'scan',
+    'shift_step',
     'switch',
     'to_bool',
     'to_float',
@@ -229,6 +231,8 @@ class RingBuffer:
   push from the buffer to `o_stream`).
   """
 
+  __slots__ = ('size', 'slots', 'pull_idx', 'push_idx')
+
   def __init__(self, size: int = 1):
     if not is_int_ge(size, 1):
       raise ValueError(f'RingBuffer size must be >= 1, got {size!r}.')
@@ -236,6 +240,14 @@ class RingBuffer:
     self.slots: list[Any] = [Bottom] * size
     self.pull_idx: int = 0
     self.push_idx: int = 0
+
+  def clear(self) -> None:
+    """Resets all slots to `Bottom` and rewinds read/write cursors in place."""
+    if not self.is_empty:
+      for i in range(self.size):
+        self.slots[i] = Bottom
+    self.pull_idx = 0
+    self.push_idx = 0
 
   @property
   def is_empty(self) -> bool:
@@ -302,7 +314,7 @@ async def buffer_step(
       continue
     write_p, read_p = await pull_all(i_p_stream, o_p_stream)
     if start:
-      buf = RingBuffer(size)
+      buf.clear()
     do_write = write_p is not Absent and bool(write_p)
     do_read = read_p is not Absent and bool(read_p)
     if ordering == 'mealy' and do_write and do_read and buf.is_empty:
@@ -325,6 +337,99 @@ async def buffer_step(
         o_stream.push(buf.dequeue())
       elif emit_absent:
         o_stream.push(Absent)
+
+
+def make_when_kernel(
+    *,
+    emit_absent: bool,
+    invert: bool,
+    name: str,
+    doc: str,
+    module: str = '',
+) -> Callable[..., Any]:
+  """Builds a direct `when` / `whennot` Stage-2 coroutine with no wrapper."""
+  caller = f'{name}()'
+
+  if invert:
+
+    async def _step(o_stream, c_stream, i_stream):
+      if (cond := c_stream.try_pull_ready()) is UNREADY:
+        cond = await pull_unready(c_stream, caller)
+      if emit_absent and cond is Absent:
+        o_stream.push(Absent)
+        i_stream.skip_absent()
+        return
+      if not cond:
+        if (val := i_stream.try_pull_ready()) is UNREADY:
+          val = await pull_unready(i_stream, caller)
+        o_stream.push(val)
+      else:
+        if emit_absent:
+          o_stream.push(Absent)
+        i_stream.skip()
+
+  else:
+
+    async def _step(o_stream, c_stream, i_stream, *, selector=None):
+      if (cond := c_stream.try_pull_ready()) is UNREADY:
+        cond = await pull_unready(c_stream, caller)
+      if emit_absent and cond is Absent:
+        o_stream.push(Absent)
+        i_stream.skip_absent()
+        return
+      if cond if selector is None else selector(cond):
+        if (val := i_stream.try_pull_ready()) is UNREADY:
+          val = await pull_unready(i_stream, caller)
+        o_stream.push(val)
+      else:
+        if emit_absent:
+          o_stream.push(Absent)
+        i_stream.skip()
+
+  _step.__name__ = name
+  _step.__qualname__ = name
+  _step.__doc__ = doc
+  if module:
+    _step.__module__ = module
+  return _step
+
+
+async def shift_step(
+    o_stream: StreamPort,
+    i_stream: StreamPort,
+    present_stream: StreamPort | None = None,
+    *,
+    stages: int = 1,
+    emit_absent: bool = True,
+) -> AsyncGenerator[None, Any]:
+  """Shared `stages`-slot shift-register kernel for `SYNC` and `ASYNC`."""
+  if stages == 0:
+    while True:
+      start = yield
+      if emit_absent and start is Absent:
+        i_stream.skip_absent()
+        o_stream.push(Absent)
+        continue
+      o_stream.push(await pull(i_stream))
+  empty = (Absent,) * stages
+  buf: collections.deque[Any] = collections.deque(empty)
+  while True:
+    start = yield
+    if emit_absent and start is Absent:
+      o_stream.push(Absent)
+      i_stream.skip_absent()
+      continue
+    if start:
+      buf.clear()
+      buf.extend(empty)
+    out = buf.popleft()
+    if emit_absent or out is not Absent:
+      o_stream.push(out)
+    if present_stream is None:
+      buf.append(await pull(i_stream))
+    else:
+      val, pres = await pull_all(i_stream, present_stream)
+      buf.append(val if pres else Absent)
 
 
 async def fby_step_1(

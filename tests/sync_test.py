@@ -1217,6 +1217,18 @@ class SyncTest(absltest.TestCase):
     with self.assertRaisesRegex(BufferError, 'RingBuffer underflow'):
       buf.push()
 
+    # clear() rewinds non-zero wrapped cursors and wipes slots in place.
+    slots_ref = buf.slots
+    self.assertEqual((buf.pull_idx, buf.push_idx), (1, 1))
+    buf.pull(88)
+    buf.clear()
+    self.assertIs(buf.slots, slots_ref)
+    self.assertEqual((buf.pull_idx, buf.push_idx), (0, 0))
+    self.assertTrue(buf.is_empty)
+    self.assertTrue(all(slot is Bottom for slot in buf.slots))
+    buf.clear()
+    self.assertTrue(buf.is_empty)
+
     # Identity-based sentinel check tolerates objects with custom `__eq__`.
     tok = test_utils.EqAll()
     eq_buf = common_primitives.RingBuffer(1)

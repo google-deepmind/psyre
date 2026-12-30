@@ -545,53 +545,69 @@ def is_zero_arg_function(val: Any) -> bool:
   )
 
 
-def _check_nested_payload(
-    container: Any,
-    active: set[int],
+def _reject_walk(
+    value: Any,
+    active: set[int] | None,
     label: str,
     reject_streams: bool,
+    *,
+    is_root: bool,
 ) -> bool:
-  """DFS checking a container for callables, thunks, sentinels, and Streams."""
-  obj_id = id(container)
-  if obj_id in active:
+  """DFS checking `value` for callables, thunks, sentinels, and Streams."""
+  cls = type(value)
+  if cls in BUILTIN_SCALAR_TYPES:
+    return False
+  if is_sentinel_obj(value):
+    if is_root:
+      return False
+    raise TypeError(
+        f'{label} cannot contain {value!r}; Absent and Bottom are not '
+        'stream values.'
+    )
+  if is_thunk_obj(value):
+    raise TypeError(
+        'Cannot wrap an unresolved Thunk in Stream(...); pass it '
+        'directly to Psyre combinators or resolve it first.'
+    )
+  if reject_streams and is_stream_obj(value):
+    if is_root:
+      raise TypeError(
+          f'{label} cannot contain a Stream instance; Psyre streams are '
+          'first-order.'
+      )
+    return True
+  if reject_streams and is_block_handle_obj(value):
+    raise TypeError(
+        f'{label} cannot contain a BlockHandle ({cls.__name__}); Psyre '
+        'streams are first-order.'
+    )
+  if callable(value):
+    raise TypeError(
+        f'{label} cannot contain a callable ({cls.__name__}); Psyre streams '
+        'are first-order.'
+    )
+  if not (
+      (
+          cls in _CONCRETE_CONTAINERS
+          or cls in _pytree_registry
+          or isinstance(value, (tuple, list, set, frozenset, Mapping, slice))
+      )
+      and not is_block_handle_obj(value)
+  ):
+    return False
+  obj_id = id(value)
+  if active is None:
+    active = set()
+  elif obj_id in active:
     return False
   active.add(obj_id)
   has_stream = False
   try:
-    for item in _iter_container_items(container):
-      cls = type(item)
-      if cls in BUILTIN_SCALAR_TYPES:
+    for item in _iter_container_items(value):
+      if type(item) in BUILTIN_SCALAR_TYPES:
         continue
-      if is_sentinel_obj(item):
-        raise TypeError(
-            f'{label} cannot contain {item!r}; Absent and Bottom are not '
-            'stream values.'
-        )
-      if is_thunk_obj(item):
-        raise TypeError(
-            'Cannot wrap an unresolved Thunk in Stream(...); pass it '
-            'directly to Psyre combinators or resolve it first.'
-        )
-      if reject_streams and is_stream_obj(item):
+      if _reject_walk(item, active, label, reject_streams, is_root=False):
         has_stream = True
-        continue
-      if reject_streams and is_block_handle_obj(item):
-        raise TypeError(
-            f'{label} cannot contain a BlockHandle ({cls.__name__}); Psyre '
-            'streams are first-order.'
-        )
-      if callable(item):
-        raise TypeError(
-            f'{label} cannot contain a callable ({cls.__name__}); Psyre '
-            'streams are first-order.'
-        )
-      if (
-          cls in _CONCRETE_CONTAINERS
-          or cls in _pytree_registry
-          or isinstance(item, (tuple, list, set, frozenset, Mapping, slice))
-      ) and not is_block_handle_obj(item):
-        if _check_nested_payload(item, active, label, reject_streams):
-          has_stream = True
   finally:
     active.discard(obj_id)
   return has_stream
@@ -604,39 +620,55 @@ def reject_callable(
     reject_streams: bool = False,
 ) -> None:
   """Raises `TypeError` if `value` encloses a callable, sentinel, or `Stream`."""
-  cls = type(value)
-  if cls in BUILTIN_SCALAR_TYPES or is_sentinel_obj(value):
+  if type(value) in BUILTIN_SCALAR_TYPES or is_sentinel_obj(value):
     return
-  if is_thunk_obj(value):
-    raise TypeError(
-        'Cannot wrap an unresolved Thunk in Stream(...); pass it '
-        'directly to Psyre combinators or resolve it first.'
-    )
-  if reject_streams and is_stream_obj(value):
+  if _reject_walk(value, None, label, reject_streams, is_root=True):
     raise TypeError(
         f'{label} cannot contain a Stream instance; Psyre streams are '
         'first-order.'
     )
-  if reject_streams and is_block_handle_obj(value):
-    raise TypeError(
-        f'{label} cannot contain a BlockHandle ({cls.__name__}); Psyre '
-        'streams are first-order.'
-    )
-  if callable(value):
-    raise TypeError(
-        f'{label} cannot contain a callable ({cls.__name__}); Psyre streams '
-        'are first-order.'
-    )
-  if (
-      cls in _CONCRETE_CONTAINERS
-      or cls in _pytree_registry
-      or isinstance(value, (tuple, list, set, frozenset, Mapping, slice))
-  ) and not is_block_handle_obj(value):
-    if _check_nested_payload(value, set(), label, reject_streams):
-      raise TypeError(
-          f'{label} cannot contain a Stream instance; Psyre streams are '
-          'first-order.'
-      )
+
+
+def map_pytree(
+    leaf_fn: Callable[[Any], Any],
+    value: Any,
+    *,
+    is_leaf: Callable[[Any], bool] | None = None,
+    include_list: bool = True,
+    cycle_msg: str = 'Cyclic container detected.',
+    seen: set[int] | None = None,
+) -> Any:
+  """Maps `leaf_fn` over registered PyTrees, tuples, dicts, and lists."""
+  containers = (tuple, list, Mapping) if include_list else (tuple, Mapping)
+  active = seen
+
+  def _walk(val: Any) -> Any:
+    nonlocal active
+    if is_leaf is not None and is_leaf(val):
+      return leaf_fn(val)
+    reg = decompose_registered_pytree(val)
+    if reg is None and not isinstance(val, containers):
+      return leaf_fn(val)
+    obj_id = id(val)
+    if active is None:
+      active = set()
+    elif obj_id in active:
+      raise ValueError(cycle_msg)
+    active.add(obj_id)
+    try:
+      if reg is not None:
+        _, children, aux, unflatten_fn = reg
+        return unflatten_fn(aux, tuple(_walk(c) for c in children))
+      if isinstance(val, tuple):
+        mapped = (_walk(item) for item in val)
+        return type(val)(*mapped) if is_namedtuple(val) else tuple(mapped)
+      if include_list and isinstance(val, list):
+        return [_walk(item) for item in val]
+      return {k: _walk(v) for k, v in val.items()}
+    finally:
+      active.discard(obj_id)
+
+  return _walk(value)
 
 
 def register_pytree_node(
@@ -947,7 +979,7 @@ def _flatten_spec_value(
 
 def _build_spec_template(
     spec: Any,
-    count: list[int],
+    counter: Iterator[int],
     seen: set[int],
     *,
     include_slice: bool = True,
@@ -966,15 +998,13 @@ def _build_spec_template(
       seen.add(obj_id)
       try:
         children = tuple(
-            _build_spec_template(c, count, seen, include_slice=include_slice)
+            _build_spec_template(c, counter, seen, include_slice=include_slice)
             for c in raw_children
         )
         return ContainerTemplate(rebuild, aux, children)
       finally:
         seen.discard(obj_id)
-  slot = DynamicSlot(count[0])
-  count[0] += 1
-  return slot
+  return DynamicSlot(next(counter))
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -1010,12 +1040,11 @@ def compile_pytree_spec(
     spec: Any, *, include_slice: bool = True
 ) -> PyTreeSpec:
   """Compiles an example PyTree `spec` into a reusable `PyTreeSpec`."""
-  count = [0]
-  return PyTreeSpec(
-      _build_spec_template(spec, count, set(), include_slice=include_slice),
-      count[0],
-      include_slice=include_slice,
+  counter = itertools.count()
+  tmpl = _build_spec_template(
+      spec, counter, set(), include_slice=include_slice
   )
+  return PyTreeSpec(tmpl, next(counter), include_slice=include_slice)
 
 
 def partition_comb_args(

@@ -55,7 +55,6 @@ from psyre.common import (
     WhenSelector,
     is_builtin_primitive_step,
     is_builtin_scalar_step_func,
-    is_namedtuple,
     is_stateful_step_func,
     is_step_of,
     is_tautological_selector,
@@ -68,6 +67,7 @@ from psyre.payload import (
     CALL_PLAN_KWARG,
     decompose_registered_pytree,
     is_builtin_scalar_value,
+    map_pytree,
 )
 from psyre.static_stream import is_static_stream_step
 from psyre.stream import Stream
@@ -147,37 +147,26 @@ def map_output_leaves(
     fn: Callable[[Stream], Any], value: Any, seen: set[int] | None = None
 ) -> Any:
   """Recursively applies fn to Stream leaves in a Psyre output PyTree."""
-  if value is None:
-    return None
-  if isinstance(value, Stream):
-    return fn(value)
-  reg = decompose_registered_pytree(value)
-  if reg is None and not isinstance(value, (tuple, list, Mapping)):
+  def _map_leaf(leaf: Any) -> Any:
+    if leaf is None:
+      return None
+    if isinstance(leaf, Stream):
+      return fn(leaf)
+    # map_pytree already traverses tuple/list/Mapping/registered PyTrees,
+    # so only non-container leaves reach _map_leaf.
     raise TypeError(
-        'Psyre output must be None, a Stream, or a tuple/list/dict/'
-        f'registered PyTree of them, got {type(value).__name__}.'
+        'Psyre output leaves must be None or a Stream, '
+        f'got {type(leaf).__name__}.'
     )
-  active = set() if seen is None else seen
-  obj_id = id(value)
-  if obj_id in active:
-    raise ValueError('Cyclic container detected in Psyre output.')
-  active.add(obj_id)
-  try:
-    if reg is not None:
-      _, children, aux, unflatten_fn = reg
-      return unflatten_fn(
-          aux, tuple(map_output_leaves(fn, item, active) for item in children)
-      )
-    if isinstance(value, tuple):
-      mapped = (map_output_leaves(fn, item, active) for item in value)
-      if is_namedtuple(value):
-        return type(value)(*mapped)
-      return tuple(mapped)
-    if isinstance(value, list):
-      return [map_output_leaves(fn, item, active) for item in value]
-    return {k: map_output_leaves(fn, v, active) for k, v in value.items()}
-  finally:
-    active.discard(obj_id)
+
+  return map_pytree(
+      _map_leaf,
+      value,
+      is_leaf=lambda v: v is None or isinstance(v, Stream),
+      include_list=True,
+      cycle_msg='Cyclic container detected in Psyre output.',
+      seen=seen,
+  )
 
 
 def iter_output_leaves(
@@ -209,7 +198,7 @@ def iter_output_leaves(
     active.discard(obj_id)
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, slots=True)
 class NodeScope:
   """Metadata recorded for a single `@psyre_node` invocation in a `Graph`.
 
@@ -244,6 +233,7 @@ class NodeScope:
     return '/'.join(self.prefixes)
 
 
+@dataclasses.dataclass(eq=False, slots=True, kw_only=True)
 class Node:
   """Single primitive operator instance in a Psyre dataflow Graph.
 
@@ -283,52 +273,22 @@ class Node:
   output: Stream
   step_func: Callable[..., Any]
   kwargs: dict[str, Any]
-  inputs: tuple[Stream, ...]
-  resets: tuple[Stream, ...]
-  is_stateful: bool
-  arms: tuple[ArmScope, ...]
-  prefixes: tuple[tuple[str, int], ...]
-  node_scopes: tuple[tuple[int, int], ...]
-  merge_arms: tuple[tuple[ArmScope, ...], ...] | None
-  is_lowered_synth: bool
-  lowered_origin: Stream | None
-  cse_scope_ids: frozenset[int]
+  is_stateful: bool = False
+  arms: tuple[ArmScope, ...] = ()
+  prefixes: tuple[tuple[str, int], ...] = ()
+  node_scopes: tuple[tuple[int, int], ...] = ()
+  is_lowered_synth: bool = False
+  lowered_origin: Stream | None = None
+  cse_scope_ids: frozenset[int] = frozenset()
+  inputs: tuple[Stream, ...] = dataclasses.field(default=(), init=False)
+  resets: tuple[Stream, ...] = dataclasses.field(default=(), init=False)
+  merge_arms: tuple[tuple[ArmScope, ...], ...] | None = dataclasses.field(
+      default=None, init=False
+  )
+  _resolved: bool = dataclasses.field(default=False, init=False)
 
-  def __init__(
-      self,
-      *,
-      node_id: int,
-      op: str,
-      name: str,
-      output: Stream,
-      step_func: Callable[..., Any],
-      kwargs: dict[str, Any],
-      is_stateful: bool = False,
-      arms: tuple[ArmScope, ...] = (),
-      prefixes: tuple[tuple[str, int], ...] = (),
-      node_scopes: tuple[tuple[int, int], ...] = (),
-      is_lowered_synth: bool = False,
-      lowered_origin: Stream | None = None,
-      cse_scope_ids: frozenset[int] = frozenset(),
-  ):
-    """Initializes an unresolved primitive Node."""
-    self.id = node_id
-    self.op = op
-    self.name = name
-    self.output = output
-    self.step_func = step_func
-    self.kwargs = dict(kwargs)
-    self.is_stateful = is_stateful
-    self.inputs = ()
-    self.resets = ()
-    self.arms = arms
-    self.prefixes = prefixes
-    self.node_scopes = node_scopes
-    self.merge_arms = None
-    self.is_lowered_synth = is_lowered_synth
-    self.lowered_origin = lowered_origin
-    self.cse_scope_ids = cse_scope_ids
-    self._resolved = False
+  def __post_init__(self) -> None:
+    self.kwargs = dict(self.kwargs)
 
   @property
   def is_resolved(self) -> bool:
@@ -725,23 +685,8 @@ class Graph:
 
   def is_const_false_reset(self, stream: Stream) -> bool:
     """Returns True for constant `False` or `when(..., False)` cadence anchors."""
-    s = self.resolve_stream(stream)
-    seen: set[int] = set()
-    while s.id not in seen:
-      seen.add(s.id)
-      cb = self.const_bool(s)
-      if cb is not None and not cb:
-        return True
-      prod = self._producer.get(s.id)
-      if (
-          prod is not None
-          and prod.is_primitive('when', 'whennot')
-          and len(prod.inputs) >= 2
-      ):
-        s = self.resolve_stream(prod.inputs[1])
-      else:
-        return False
-    return False
+    cb = self.const_bool(self.unwrap_when(stream))
+    return cb is not None and not cb
 
   def _scope_entry_reset_depth(self, node: Node, scope_id: int) -> int | None:
     for sid, r_depth in node.node_scopes:
@@ -1871,7 +1816,7 @@ class Graph:
       )
     self.add_stream(output)
     node = Node(
-        node_id=len(self._nodes),
+        id=len(self._nodes),
         op=op,
         name=name,
         output=output,
