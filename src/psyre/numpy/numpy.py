@@ -57,8 +57,6 @@ from psyre.payload import (
     is_callable_target,
     is_from_package,
     is_pure_numpy_func,
-    is_stream_obj,
-    is_zero_arg_function,
     partition_comb_args,
     reject_numpy_inplace_ufunc,
     reject_numpy_mutating_func,
@@ -110,8 +108,7 @@ def _is_random_sampler(fn: Any) -> bool:
     return False
   if _is_rng_owner(fn):
     return True
-  mod = getattr(fn, '__module__', '') or ''
-  return mod == 'numpy.random' or mod.startswith('numpy.random.')
+  return is_from_package(fn, 'numpy.random')
 
 
 def _is_pure_default(fn: Any) -> bool:
@@ -123,27 +120,36 @@ def _is_pure_default(fn: Any) -> bool:
   return is_pure_numpy_func(fn)
 
 
-def _has_stream_or_ufunc_thunk(inputs: Iterable[Any]) -> bool:
-  return any(
-      is_stream_obj(x)
-      or (
-          isinstance(x, Thunk)
-          and getattr(type(x), '__array_ufunc__', None) is not None
-      )
-      for x in inputs
-  )
-
-
-def _contains_zero_arg_thunk(dyn_inputs: Iterable[Any]) -> bool:
-  return any(is_zero_arg_function(x) for x in dyn_inputs)
+def _defer_via_nep_thunk(
+    dyn_inputs: Iterable[Any],
+    fn: Callable[..., Any],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    nout: int,
+) -> Any:
+  """Defers `fn(*args, **kwargs)` through a NEP-18 `Thunk` if present."""
+  types_arg = tuple(dict.fromkeys(type(x) for x in dyn_inputs))
+  for x in dyn_inputs:
+    if (
+        isinstance(x, Thunk)
+        and getattr(type(x), '__array_function__', None) is not None
+    ):
+      deferred = x.__array_function__(fn, types_arg, args, kwargs)
+      if deferred is NotImplemented:
+        continue
+      if nout > 1:
+        return tuple(deferred[idx] for idx in range(nout))
+      return deferred
+  return None
 
 
 class LiftedUfunc:
   """Stream-lifted proxy around a NumPy `np.ufunc` (rejects `.at` and `out=`).
 
   Delegates plain NumPy/Python arguments eagerly to `ufunc` (zero-stream
-  polymorphic fast path), delegates top-level `Stream` / `Thunk` inputs via
-  NEP-13, and handles nested/zero-arg thunk inputs via `CombCallPlan`.
+  polymorphic fast path), defers through NEP-capable `Thunk`s (such as
+  `psyre_equations()` forward references), and emits combinational nodes
+  directly via `emit_comb_node` for `Stream` and bare-thunk inputs.
   """
 
   def __init__(self, ufunc: np.ufunc):
@@ -167,33 +173,22 @@ class LiftedUfunc:
     )
     if not dyn_inputs:
       return target(*args, **clean_kwargs)
-    # Delegate straight through NumPy NEP-13 when all dynamic leaves are
-    # top-level `Stream`/`Thunk` (no bare `lambda:` thunks).
-    top_vals = (
-        (*args, clean_kwargs['where']) if 'where' in clean_kwargs else args
+    nout = ufunc_nout(self._ufunc, method)
+    deferred = _defer_via_nep_thunk(
+        dyn_inputs,
+        self if method == '__call__' else getattr(self, method),
+        args,
+        clean_kwargs,
+        nout,
     )
-    if (
-        not _contains_zero_arg_thunk(dyn_inputs)
-        and _has_stream_or_ufunc_thunk(top_vals)
-        and sum(1 for a in top_vals if is_stream_obj(a) or isinstance(a, Thunk))
-        == len(dyn_inputs)
-        and all(
-            is_stream_obj(x)
-            or (
-                isinstance(x, Thunk)
-                and getattr(type(x), '__array_ufunc__', None) is not None
-            )
-            for x in dyn_inputs
-        )
-    ):
-      return target(*args, **clean_kwargs)
+    if deferred is not None:
+      return deferred
     op_name = (
         self._ufunc.__name__
         if method == '__call__'
         else f'{self._ufunc.__name__}.{method}'
     )
     step_func = make_comb_step_func(target, name=op_name)
-    nout = ufunc_nout(self._ufunc, method)
     return emit_comb_node(
         step_func, dyn_inputs, node_kwargs, name=op_name, nout=nout
     )
@@ -235,36 +230,10 @@ def _infer_nout(
     return explicit_nout
   if isinstance(fn, np.ufunc):
     return fn.nout
-  mod = getattr(fn, '__module__', '') or ''
-  if mod.startswith('numpy.linalg'):
+  if is_from_package(fn, 'numpy.linalg'):
     spec = ARRAY_LINALG_NOUT.get(getattr(fn, '__name__', ''))
     return resolve_nout(spec, args, kwargs)
   return 1
-
-
-def _can_delegate_nep18(
-    fn: Callable[..., Any],
-    dyn_inputs: tuple[Any, ...],
-    explicit_pure: bool | None,
-    nout: int,
-) -> bool:
-  """Returns True when delegating to `fn` invokes NEP-18 cleanly and matches."""
-  if explicit_pure is not None or nout > 1:
-    return False
-  if _contains_zero_arg_thunk(dyn_inputs):
-    return False
-  if getattr(fn, '_implementation', None) is None and not hasattr(
-      fn, '__wrapped__'
-  ):
-    return False
-  return all(
-      is_stream_obj(x)
-      or (
-          isinstance(x, Thunk)
-          and getattr(type(x), '__array_function__', None) is not None
-      )
-      for x in dyn_inputs
-  )
 
 
 def lift(
@@ -355,8 +324,7 @@ def lift(
   is_random_mutator = getattr(
       raw_fn, '__name__', ''
   ) in _MUTATING_RANDOM_FUNCS and (
-      _is_rng_owner(raw_fn)
-      or (getattr(raw_fn, '__module__', '') or '').startswith('numpy.random')
+      _is_rng_owner(raw_fn) or is_from_package(raw_fn, 'numpy.random')
   )
   is_random_gen = _is_random_sampler(raw_fn)
   step_func = (
@@ -397,22 +365,15 @@ def lift(
       )
     out_arity = _infer_nout(raw_fn, args, clean_kwargs, nout)
     if (
-        not argnums
-        and not argnames
-        and static_literals
-        and not name
-        and _can_delegate_nep18(raw_fn, dyn_inputs, pure, out_arity)
+        is_numpy_fn
+        and (
+            deferred := _defer_via_nep_thunk(
+                dyn_inputs, wrapper, args, clean_kwargs, out_arity
+            )
+        )
+        is not None
     ):
-      try:
-        return raw_fn(*args, **clean_kwargs)
-      except TypeError as exc:
-        msg = str(exc)
-        if not (
-            'Cannot convert a Psyre Stream' in msg
-            or 'Cannot convert unresolved forward reference' in msg
-            or 'no implementation found for' in msg
-        ):
-          raise
+      return deferred
     return emit_comb_node(
         step_func, dyn_inputs, node_kwargs, name=op_name, nout=out_arity
     )
@@ -570,28 +531,17 @@ def vmap(
     )
 
   _vmapped.__name__ = fn_name
-  step_func = (
-      make_comb_step_func(_vmapped, name=fn_name)
-      if is_pure
-      else make_sequ_step_func(_vmapped, name=fn_name)
-  )
+  lifted = lift(_vmapped, pure=is_pure, nout=eff_nout, name=fn_name)
 
   @functools.wraps(raw_fn)
   def wrapper(*args: Any, **kwargs: Any) -> Any:
-    dyn_inputs, node_kwargs = partition_comb_args(
-        args, kwargs, static_literals=True
-    )
-    if not dyn_inputs:
-      return _vmapped(*args, **kwargs)
     _resolve_axes(len(args))
-    return emit_comb_node(
-        step_func, dyn_inputs, node_kwargs, name=fn_name, nout=eff_nout or 1
-    )
+    return lifted(*args, **kwargs)
 
   return attach_wrapper_meta(
       wrapper,
       inst_func=_vmapped,
-      step_func=step_func,
+      step_func=getattr(lifted, '_psyre_step_func'),
       pure=is_pure,
       nout_spec=eff_nout,
   )

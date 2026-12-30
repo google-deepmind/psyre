@@ -83,8 +83,9 @@ traces = Scheduler.run(ema_step, horizon=3)
   inside `match` and `automaton` arms.
 - Re-lifting an already-lifted wrapper inherits its `primitive`, `nout_spec`,
   and unions `_psyre_static_argnums` / `_psyre_static_argnames`.
-- Unlike `psyre.numpy`, `psyre.jax` always emits via `partition_comb_args` and
-  `emit_comb_node` (no NEP-13/NEP-18 delegation).
+- `psyre.jax` always emits via `partition_comb_args` and `emit_comb_node` (no
+  NEP-13/NEP-18 deferral, unlike `psyre.numpy` which defers NEP-18 `Thunk`s
+  such as equation forward references via `__array_function__`).
 
 ### Impure Op, `out=`, and Coercion Guards
 

@@ -36,6 +36,7 @@ from psyre.builder import build_graph
 from psyre.clock import check_clocks
 from psyre.common import (
     Absent,
+    Thunk,
     Timing,
     fby,
     ifthenelse,
@@ -379,11 +380,13 @@ class PsyreNumpyTest(absltest.TestCase):
       m = Stream([np.array([[1.0, 2.0], [3.0, 4.0]])])
       s0a = srnp.sum(m, axis=0)
       s0b = srnp.sum(m, axis=0)
+      s0c = np.sum(m, axis=0)
       s1 = srnp.sum(m, axis=1)
-      return {'s0a': s0a, 's0b': s0b, 's1': s1}
+      return {'s0a': s0a, 's0b': s0b, 's0c': s0c, 's1': s1}
 
     g_sum = build_graph(prog_sum, optimize=True)
     self.assertIs(g_sum.output['s0a'], g_sum.output['s0b'])
+    self.assertIs(g_sum.output['s0a'], g_sum.output['s0c'])
     self.assertIsNot(g_sum.output['s0a'], g_sum.output['s1'])
 
   def test_impure_empty_and_random_not_cse_and_tick_per_step(self):
@@ -404,8 +407,17 @@ class PsyreNumpyTest(absltest.TestCase):
     self.assertLen(g_gen.nodes, 2)
     with self.assertRaisesRegex(TypeError, 'In-place NumPy random'):
       srnp.lift(rng.shuffle)(np.arange(3))
-    with self.assertRaises(TypeError):
-      build_graph(lambda: srnp.sum(Stream([np.array([1.0])]), bogus_kwarg=1))
+    with self.assertRaisesRegex(TypeError, 'In-place NumPy random'):
+      srnp.lift(np.random.Generator.shuffle)(rng, np.arange(3))
+    with self.assertRaisesRegex(TypeError, 'In-place NumPy random'):
+      srnp.lift(np.random.RandomState.shuffle)(
+          np.random.RandomState(0), np.arange(3)
+      )
+    with self.assertRaises(ExceptionGroup) as ctx:
+      Scheduler.run(
+          lambda: srnp.sum(Stream([np.array([1.0])]), bogus_kwarg=1), horizon=1
+      )
+    self.assertIsInstance(ctx.exception.exceptions[0], TypeError)
 
     def prog_rand():
       return {
@@ -460,6 +472,8 @@ class PsyreNumpyTest(absltest.TestCase):
 
   def test_equations_forward_references(self):
     mat = np.array([[3.0, 1.0], [1.0, 2.0]])
+    named_sum = srnp.lift(np.sum, name='custom_sum')
+    non_nep_fn = srnp.lift(lambda v, out=1.0: np.asarray(v) + out)
 
     # pylint: disable=used-before-assignment,invalid-name
     with psyre_equations() as prog:
@@ -468,27 +482,101 @@ class PsyreNumpyTest(absltest.TestCase):
         s = srnp.sin(x)
         q, r = srnp.divmod(x, 2.0)
         cat = srnp.concatenate([x, prev_x])
+        pair_cat = srnp.concatenate(pair)
         nrm = srnp.linalg.norm(x)
         u, sv, vt = srnp.linalg.svd(m)
+        lit_s = x + srnp.sin(lit)
+        vec_s = x + srnp.sin(vec)
+        masked = x + srnp.add.reduce(np.array([3.0, 4.0]), where=mask)
+        csum = named_sum(x)
+        plus2 = non_nep_fn(x, out=2.0)
+        pair = [x, prev_x]
         prev_x = fby(np.array([0.0, 0.0]), x)
         x = Stream([np.array([3.0, 4.0]), np.array([5.0, 12.0])])
         m = Stream([mat])
-        __output__ = (s, q, r, cat, nrm, sv)
+        lit = np.array([0.0, np.pi / 2.0])
+        vec = [0.0, np.pi / 2.0]
+        mask = [True, False]
+        __output__ = (
+            s,
+            q,
+            r,
+            cat,
+            pair_cat,
+            nrm,
+            sv,
+            lit_s,
+            vec_s,
+            masked,
+            csum,
+            plus2,
+        )
 
       self.assertIsNotNone(block)
     # pylint: enable=used-before-assignment,invalid-name
 
-    s_t, q_t, r_t, cat_t, nrm_t, sv_t = Scheduler.run_graph(
-        prog.graph, horizon=2
-    )
+    (
+        s_t,
+        q_t,
+        r_t,
+        cat_t,
+        pair_cat_t,
+        nrm_t,
+        sv_t,
+        lit_t,
+        vec_t,
+        masked_t,
+        csum_t,
+        plus2_t,
+    ) = Scheduler.run_graph(prog.graph, horizon=2)
     np.testing.assert_allclose(s_t[0], np.sin([3.0, 4.0]))
     np.testing.assert_allclose(q_t[1], [2.0, 6.0])
     np.testing.assert_allclose(r_t[0], [1.0, 0.0])
     np.testing.assert_allclose(cat_t[0], [3.0, 4.0, 0.0, 0.0])
     np.testing.assert_allclose(cat_t[1], [5.0, 12.0, 3.0, 4.0])
+    np.testing.assert_allclose(pair_cat_t[0], [3.0, 4.0, 0.0, 0.0])
+    np.testing.assert_allclose(pair_cat_t[1], [5.0, 12.0, 3.0, 4.0])
     self.assertAlmostEqual(float(nrm_t[0]), 5.0)
     self.assertAlmostEqual(float(nrm_t[1]), 13.0)
     np.testing.assert_allclose(sv_t[0], np.linalg.svd(mat, compute_uv=False))
+    np.testing.assert_allclose(lit_t[0], [3.0, 5.0])
+    np.testing.assert_allclose(vec_t[0], [3.0, 5.0])
+    np.testing.assert_allclose(vec_t[1], [5.0, 13.0])
+    np.testing.assert_allclose(masked_t[0], [6.0, 7.0])
+    np.testing.assert_allclose(masked_t[1], [8.0, 15.0])
+    self.assertAlmostEqual(float(csum_t[0]), 7.0)
+    np.testing.assert_allclose(plus2_t[0], [5.0, 6.0])
+    csum_node = prog.graph.producer(prog.graph.output[10])
+    assert csum_node is not None
+    self.assertEqual(csum_node.op, 'custom_sum')
+
+    # Plain non-NEP `Thunk` and custom NEP-18 `Thunk` returning
+    # `NotImplemented` emit directly instead of failing or leaking sentinel.
+    seen_types: list[tuple[type[object], ...]] = []
+
+    class _DecliningThunk(Thunk):
+
+      def __array_function__(self, func, types, args, kwargs):
+        del func, args, kwargs
+        seen_types.append(tuple(types))
+        return NotImplemented
+
+    def plain_thunk_prog():
+      s0 = Stream([np.array([0.0, np.pi / 2.0])])
+      th = Thunk(lambda: s0)
+      dec = _DecliningThunk(lambda: s0)
+      return srnp.sin(th), srnp.sum(th), srnp.sin(dec), srnp.sum(dec)
+
+    th_sin, th_sum, dec_sin, dec_sum = Scheduler.run(
+        plain_thunk_prog, horizon=1
+    )
+    np.testing.assert_allclose(th_sin[0], [0.0, 1.0])
+    self.assertAlmostEqual(float(th_sum[0]), np.pi / 2.0)
+    np.testing.assert_allclose(dec_sin[0], [0.0, 1.0])
+    self.assertAlmostEqual(float(dec_sum[0]), np.pi / 2.0)
+    self.assertEqual(
+        seen_types, [(_DecliningThunk,), (_DecliningThunk,)]
+    )
 
   def test_sync_subclock_automaton_and_kahn_semantics(self):
     calls = []

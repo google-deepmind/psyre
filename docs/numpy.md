@@ -69,17 +69,18 @@ and shared backend lifting and batching factories (`LiftedNamespace`,
   raise `TypeError` when given dynamic `Stream`s, directing users to
   `stack_streams(...)`.
 
-### NEP-13 / NEP-18 Delegation & Multi-Output Unpacking
+### Direct Emission, CSE Parity & Multi-Output Unpacking
 
-- **CSE parity with bare `np.<op>`**: When top-level `Stream` or
-  `__array_ufunc__`/`__array_function__`-capable `Thunk` arguments are
-  passed without custom `lift` overrides, `LiftedUfunc` and `lift` delegate
-  through NumPy's NEP-13 / NEP-18 hooks (falling back cleanly to
-  `emit_comb_node` on nested containers, `lambda:` thunks, or non-NEP-18
-  functions). Because [`common.same_step_func`](common.md#node-decorators--cache-free-structural-cse-same_step_func)
+- **CSE parity with bare `np.<op>`**: `LiftedUfunc` and `lift` emit directly
+  through `partition_comb_args` and `emit_comb_node` for `Stream` and bare-thunk
+  inputs; when a NEP-18-capable `Thunk` (such as an equation forward reference)
+  is present, they invoke its `__array_function__` directly with Psyre's wrapper
+  instead of re-delegating through NumPy's dispatchers. Because
+  [`common.same_step_func`](common.md#node-decorators--cache-free-structural-cse-same_step_func)
   matches step functions structurally by underlying callable (including bound C
-  methods such as `np.add.reduce`), `srnp.sin(x)` and `np.sin(x)` deduplicate
-  under `optimize_graph` CSE.
+  methods such as `np.add.reduce`), `srnp.sin(x)` and `np.sin(x)` (as well as
+  `srnp.sum(m, axis=0)` and `np.sum(m, axis=0)`) deduplicate under
+  `optimize_graph` CSE.
 - **Automatic multi-output unpacking**: Multi-output ufuncs (`divmod`, `modf`,
   `frexp`, including `.outer`) and `numpy.linalg` routines (`eig`, `eigh`,
   `lstsq`, `qr`, `slogdet`, `svd`) automatically unpack into tuples of projected
