@@ -4246,25 +4246,32 @@ def _is_pruned_prefix(
     skip_exact: frozenset[str],
     skip_ancestors: frozenset[str],
     ancestors: Sequence[str] | None = None,
+    max_expand_depth: int | None = None,
 ) -> bool:
   """Returns True when `prefix` is omitted from interactive expansion views."""
   if prefix in skip_exact:
     return True
   ancs = _ancestor_prefixes(prefix) if ancestors is None else ancestors
+  if max_expand_depth is not None and len(ancs) > max_expand_depth:
+    return True
   return any(anc in skip_ancestors for anc in ancs[:-1])
 
 
-def _validate_max_workers(max_workers: int | None) -> int | None:
-  if max_workers is None:
+def _validate_optional_int(
+    value: int | None, name: str, *, min_value: int
+) -> int | None:
+  """Validates an optional plain `int` (rejecting `bool`) with a lower bound."""
+  if value is None:
     return None
-  if isinstance(max_workers, bool) or not isinstance(max_workers, int):
+  if isinstance(value, bool) or not isinstance(value, int):
+    kind = 'positive' if min_value >= 1 else 'non-negative'
     raise TypeError(
-        f'max_workers must be a positive int or None, got '
-        f'{type(max_workers).__name__}.'
+        f'{name} must be a {kind} int or None, got {type(value).__name__}.'
     )
-  if max_workers <= 0:
-    raise ValueError(f'max_workers must be > 0, got {max_workers}.')
-  return max_workers
+  if value < min_value:
+    cmp_desc = '> 0' if min_value == 1 else f'>= {min_value}'
+    raise ValueError(f'{name} must be {cmp_desc}, got {value}.')
+  return value
 
 
 def _build_schematic_bundle(
@@ -4276,13 +4283,19 @@ def _build_schematic_bundle(
     dot_prog: str | None,
     skip_prefix_roots: Iterable[str] = (),
     skip_exact_prefixes: Iterable[str] = (),
+    max_expand_depth: int | None = None,
     include_expand_all: bool = True,
+    max_expand_all_nodes: int | None = None,
     max_workers: int | None = None,
     embed_document: bool = False,
 ) -> gui.SchematicBundle:
   """Builds a `gui.SchematicBundle` covering all automaton expansion states."""
   gui.validate_height_px(height_px)
-  _validate_max_workers(max_workers)
+  _validate_optional_int(max_workers, 'max_workers', min_value=1)
+  _validate_optional_int(max_expand_depth, 'max_expand_depth', min_value=0)
+  _validate_optional_int(
+      max_expand_all_nodes, 'max_expand_all_nodes', min_value=0
+  )
   viz_ctx = _GraphVizContext(target_graph)
   fsm_prefixes = viz_ctx.fsm_prefixes
   skip_desc = _normalize_prefix_filters(
@@ -4296,13 +4309,21 @@ def _build_schematic_bundle(
       pfx
       for pfx in fsm_prefixes
       if not _is_pruned_prefix(
-          pfx, skip_ex, skip_ancestors, viz_ctx.ancestors_by_pfx.get(pfx)
+          pfx,
+          skip_ex,
+          skip_ancestors,
+          viz_ctx.ancestors_by_pfx.get(pfx),
+          max_expand_depth=max_expand_depth,
       )
   )
   kept_set = frozenset(kept_prefixes)
   has_pruned_prefixes = len(kept_prefixes) < len(fsm_prefixes)
+  eff_include_expand_all = include_expand_all and (
+      max_expand_all_nodes is None
+      or len(viz_ctx.nodes) <= max_expand_all_nodes
+  )
   valid_states = _valid_expansion_states(
-      kept_prefixes, include_expand_all=include_expand_all
+      kept_prefixes, include_expand_all=eff_include_expand_all
   )
   if opts.expanded_automata is not None:
     req = _validate_expanded_automata(opts.expanded_automata, fsm_prefixes)
@@ -4370,7 +4391,7 @@ def _build_schematic_bundle(
       height_px=height_px,
       embed_document=embed_document,
       has_pruned_prefixes=has_pruned_prefixes,
-      include_expand_all=include_expand_all,
+      include_expand_all=eff_include_expand_all,
   )
 
 
@@ -4443,7 +4464,9 @@ def render_html(
     expanded_automata: Iterable[str] | None = None,
     skip_prefix_roots: Iterable[str] = (),
     skip_exact_prefixes: Iterable[str] = (),
+    max_expand_depth: int | None = None,
     include_expand_all: bool = True,
+    max_expand_all_nodes: int | None = None,
     max_workers: int | None = None,
     embed_document: bool = False,
     dot_prog: str | None = None,
@@ -4462,7 +4485,9 @@ def render_html(
       expanded_automata=expanded_automata,
       skip_prefix_roots=skip_prefix_roots,
       skip_exact_prefixes=skip_exact_prefixes,
+      max_expand_depth=max_expand_depth,
       include_expand_all=include_expand_all,
+      max_expand_all_nodes=max_expand_all_nodes,
       max_workers=max_workers,
       embed_document=embed_document,
       dot_prog=dot_prog,
@@ -4483,7 +4508,9 @@ def visualize_graph(
     expanded_automata: Iterable[str] | None = None,
     skip_prefix_roots: Iterable[str] = (),
     skip_exact_prefixes: Iterable[str] = (),
+    max_expand_depth: int | None = None,
     include_expand_all: bool = True,
+    max_expand_all_nodes: int | None = None,
     max_workers: int | None = None,
     embed_document: bool = False,
     dot_prog: str | None = None,
@@ -4505,7 +4532,9 @@ def visualize_graph(
       dot_prog=dot_prog,
       skip_prefix_roots=skip_prefix_roots,
       skip_exact_prefixes=skip_exact_prefixes,
+      max_expand_depth=max_expand_depth,
       include_expand_all=include_expand_all,
+      max_expand_all_nodes=max_expand_all_nodes,
       max_workers=max_workers,
       embed_document=embed_document,
   )

@@ -388,7 +388,9 @@ def visualize_graph(
     expanded_automata: Iterable[str] | None = None,
     skip_prefix_roots: Iterable[str] = (),
     skip_exact_prefixes: Iterable[str] = (),
+    max_expand_depth: int | None = None,
     include_expand_all: bool = True,
+    max_expand_all_nodes: int | None = None,
     max_workers: int | None = None,
     embed_document: bool = False,
     dot_prog: str | None = None,
@@ -410,11 +412,18 @@ and `.save_html()`.
   expansions (`{root}/...`) while keeping `{root}` expandable;
   `skip_exact_prefixes` omits both the named prefixes and their descendants
   (both reject bare `str`/`bytes`/`bytearray` with `TypeError`, and pruning a
-  prefix required by `expanded_automata` raises `ValueError`). Setting
+  prefix required by `expanded_automata` raises `ValueError`).
+  `max_expand_depth` prunes scopes deeper than the given non-negative segment
+  count before invoking Graphviz (`0` keeps all scopes collapsed; `1` keeps
+  only top-level scopes; `None` imposes no depth limit). Setting
   `include_expand_all=False` omits simultaneous multi-branch union states and
   the `Expand All` toolbar button, keeping only single-branch ancestor chains
-  plus the initial and collapsed states. Setting `embed_document=True` wraps
-  `html` in a flush-margin HTML5 document ready for iframe embedding.
+  plus the initial and collapsed states; `max_expand_all_nodes` applies the same
+  omission automatically when the graph's visible primitive node count exceeds
+  the given non-negative threshold (both `max_expand_depth` and
+  `max_expand_all_nodes` reject booleans and non-`int`s with `TypeError` and
+  negative values with `ValueError`). Setting `embed_document=True` wraps `html`
+  in a flush-margin HTML5 document ready for iframe embedding.
 - **Header badge**: Shows the graph's timing and domain (`SYNC + KAHN`,
   `ASYNC + KAHN`, or `SYNC + SCOTT`; `Psyre` when
   `target_graph.timing is None`) and its node count. The label reaches
@@ -437,7 +446,9 @@ def render_html(
     expanded_automata: Iterable[str] | None = None,
     skip_prefix_roots: Iterable[str] = (),
     skip_exact_prefixes: Iterable[str] = (),
+    max_expand_depth: int | None = None,
     include_expand_all: bool = True,
+    max_expand_all_nodes: int | None = None,
     max_workers: int | None = None,
     embed_document: bool = False,
     dot_prog: str | None = None,

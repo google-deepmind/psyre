@@ -337,9 +337,10 @@ const setExpandedFromKey = (k) => {
 };
 setExpandedFromKey(__INIT_KEY__);
 const defaultMsg = __DEFAULT_HINT__;
-const MAX_SCALE = 12.0, LOG_MAX = Math.log(MAX_SCALE), TRACK_PAD = 8;
-let scale = 1, tx = 0, ty = 0, minScale = 0.03;
-let logMin = Math.log(minScale), logSpan = LOG_MAX - logMin;
+const BASE_MAX_SCALE = 12.0, TRACK_PAD = 8;
+let scale = 1, tx = 0, ty = 0, minScale = 0.03, maxScale = BASE_MAX_SCALE;
+let logMin = Math.log(minScale), logMax = Math.log(maxScale);
+let logSpan = logMax - logMin;
 let dragging = false, moved = false, startX = 0, startY = 0;
 let userMoved = false, lockedEl = null, lockedInfo = null, hoverG = null;
 let selectedEls = [], trackH = 140, tickDirty = true;
@@ -351,19 +352,29 @@ const setInfo = (msg) => {
   infoEl.textContent = text;
   infoEl.title = text;
 };
-const setMinScale = (v) => {
-  if (v === minScale) return;
-  minScale = v; logMin = Math.log(v); logSpan = LOG_MAX - logMin;
+const setZoomBounds = (lo, hi) => {
+  if (lo === minScale && hi === maxScale) return;
+  minScale = lo; maxScale = hi;
+  logMin = Math.log(lo); logMax = Math.log(hi); logSpan = logMax - logMin;
   tickDirty = true;
-  if (zoomTrack) zoomTrack.setAttribute(
-    "aria-valuemin", String(Math.max(0.2, +(v * 100).toFixed(1))));
+  if (zoomTrack) {
+    zoomTrack.setAttribute(
+      "aria-valuemin", String(Math.max(0.05, +(lo * 100).toFixed(2))));
+    zoomTrack.setAttribute("aria-valuemax", String(Math.round(hi * 100)));
+  }
+};
+const formatPct = (s) => {
+  const raw = s * 100;
+  if (raw < 1) return +raw.toFixed(2);
+  if (raw < 10) return +raw.toFixed(1);
+  return Math.round(raw);
 };
 const scaleToRatio = (s) =>
-  (Math.log(Math.min(MAX_SCALE, Math.max(minScale, s))) - logMin) / logSpan;
+  (Math.log(Math.min(maxScale, Math.max(minScale, s))) - logMin) / logSpan;
 const ratioToScale = (r) =>
   Math.exp(logMin + Math.min(1, Math.max(0, r)) * logSpan);
 const updateZoomCursor = () => {
-  const pct = Math.round(scale * 100), pctText = `${pct}%`;
+  const pct = formatPct(scale), pctText = `${pct}%`;
   zoomEl.textContent = pctText;
   if (zoomRailVal) zoomRailVal.textContent = pctText;
   if (!zoomTrack || !zoomThumb) return;
@@ -379,8 +390,9 @@ const updateZoomCursor = () => {
 };
 const commitTransform = () => {
   rafId = 0;
+  const sStr = scale.toFixed(scale < 0.05 ? 6 : 4);
   canvas.style.transform =
-    `translate(${tx.toFixed(1)}px,${ty.toFixed(1)}px) scale(${scale.toFixed(4)})`;
+    `translate(${tx.toFixed(1)}px,${ty.toFixed(1)}px) scale(${sStr})`;
   if (dirtyScale) { dirtyScale = false; updateZoomCursor(); }
 };
 const scheduleRender = (scaleChanged, immediate = false) => {
@@ -408,8 +420,13 @@ const fitToStage = () => {
   const sw = stage.clientWidth || 640, sh = stage.clientHeight || __H__;
   lastStageW = sw; lastStageH = sh;
   const { w, h } = svgNaturalSize();
-  const fit = Math.min((sw - 28) / w, (sh - 28) / h);
-  setMinScale(Math.min(0.03, Math.max(0.002, fit * 0.5)));
+  const availW = Math.max(1, sw - 28), availH = Math.max(1, sh - 28);
+  const fit = Math.min(availW / w, availH / h);
+  const span = Math.max(w / availW, h / availH);
+  const lo = Math.min(0.03, Math.max(0.0005, fit * 0.5));
+  const hi = Math.min(
+    64.0, Math.max(BASE_MAX_SCALE, fit * 6, BASE_MAX_SCALE * (span / 4)));
+  setZoomBounds(lo, hi);
   scale = Math.min(2.0, Math.max(minScale, fit));
   tx = (sw - w * scale) * 0.5; ty = (sh - h * scale) * 0.5;
   scheduleRender(true, true);
@@ -423,7 +440,7 @@ const resetOneToOne = () => {
 };
 const setScaleAtLocal = (targetScale, px, py) => {
   userMoved = true;
-  const next = Math.min(MAX_SCALE, Math.max(minScale, targetScale));
+  const next = Math.min(maxScale, Math.max(minScale, targetScale));
   const ratio = next / scale;
   tx = px - (px - tx) * ratio; ty = py - (py - ty) * ratio; scale = next;
   scheduleRender(true);
@@ -604,7 +621,7 @@ if (zoomTrack && zoomThumb) {
     else if (k === "PageUp") zoomCenter(1.8);
     else if (k === "PageDown") zoomCenter(1 / 1.8);
     else if (k === "Home") fitToStage();
-    else if (k === "End") zoomCenter(MAX_SCALE / scale);
+    else if (k === "End") zoomCenter(maxScale / scale);
     else if (k === "0") resetOneToOne();
     else if (k === "Escape") clearSelection();
     else return;

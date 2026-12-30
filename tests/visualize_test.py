@@ -3625,6 +3625,48 @@ class VisualizeTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, 'max_workers'):
       visualize.visualize_graph(g, max_workers=0)
 
+    # max_expand_depth prunes scopes before invoking Graphviz `dot`, and
+    # composes with max_expand_all_nodes to omit simultaneous union views.
+    with mock.patch.object(
+        visualize, '_run_dot_svg', wraps=visualize._run_dot_svg
+    ) as dot_spy:
+      html_d0 = visualize.render_html(g, max_expand_depth=0, max_workers=1)
+      self.assertEqual(dot_spy.call_count, 1)
+      dot_spy.reset_mock()
+      html_d1 = visualize.render_html(
+          g, max_expand_depth=1, max_expand_all_nodes=0, max_workers=1
+      )
+      self.assertEqual(dot_spy.call_count, 3)
+      dot_spy.reset_mock()
+      html_d1_all = visualize.render_html(
+          g,
+          max_expand_depth=1,
+          max_expand_all_nodes=len(g.nodes),
+          max_workers=1,
+      )
+      self.assertEqual(dot_spy.call_count, 4)
+    self.assertEqual(_parse_js_lists(html_d0), ([], ['']))
+    self.assertIn('automaton / node', html_d0)
+    self.assertEqual(
+        _parse_js_lists(html_d1),
+        (['outer', 'side'], ['', 'outer', 'side']),
+    )
+    self.assertNotIn('data-act="expand-all"', html_d1)
+    self.assertIn('outer|side', _parse_js_lists(html_d1_all)[1])
+    self.assertIn('data-act="expand-all"', html_d1_all)
+    self.assertIn('aria-valuemax', html_d1)
+    self.assertIn('formatPct(scale)', html_d1)
+
+    with self.assertRaisesRegex(ValueError, 'Cannot prune active initial view'):
+      visualize.visualize_graph(
+          g, expanded_automata=('outer/leaf_a',), max_expand_depth=1
+      )
+    for kwarg in ('max_expand_depth', 'max_expand_all_nodes'):
+      with self.assertRaisesRegex(TypeError, kwarg):
+        visualize.visualize_graph(g, **{kwarg: False})
+      with self.assertRaisesRegex(ValueError, kwarg):
+        visualize.visualize_graph(g, **{kwarg: -1})
+
 
 if __name__ == '__main__':
   absltest.main()

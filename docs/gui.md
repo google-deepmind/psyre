@@ -157,7 +157,11 @@ pass:
 - **Navigation controls**: Focusable, keyboard-accessible logarithmic vertical
   zoom slider (`tabindex="0"`, `ArrowUp`/`ArrowRight`/`+`,
   `ArrowDown`/`ArrowLeft`/`-`, `PageUp`/`PageDown`, `Home`/`End`, `0`, `Escape`)
-  with a 1:1 marker, Ctrl/Meta+wheel zoom, two-finger pinch (with midpoint pan)
+  with a 1:1 marker and `viewBox`-adaptive zoom bounds (minimum scale down to
+  `0.05%` with fractional readouts below `10%` and 6-digit CSS scale precision
+  below `5%`; maximum scale starting at `1200%` and scaling up to `6400%` on
+  very small or wide schematics, updating `aria-valuemin`/`aria-valuemax`),
+  Ctrl/Meta+wheel zoom, two-finger pinch (with midpoint pan)
   and Safari gesture zoom, drag pan, double-click fit, `Expand all blocks`
   (when `include_expand_all=True`) and `Collapse all blocks` toolbar buttons
   (shown when expandable hierarchies exist), a
