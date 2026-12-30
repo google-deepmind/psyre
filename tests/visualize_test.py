@@ -14,6 +14,7 @@
 """Unit tests for Psyre Graphviz/DOT layout and SVG schematic rendering."""
 
 import base64
+import dataclasses
 import gzip
 import json
 import logging
@@ -1402,8 +1403,8 @@ class VisualizeTest(absltest.TestCase):
         set(id_re.findall(fast_dot)), set(id_re.findall(pydot_str))
     )
 
-    bundle = visualize._build_schematic_bundle(  # pylint: disable=protected-access
-        g, opts, title='Mesh4x4', height_px=480, dot_prog=None
+    bundle = visualize.build_bundle(
+        g, title='Mesh4x4', height_px=480, collapse_automata=True
     )
     self.assertTrue(bundle.views[bundle.initial_view_key].dot_src)
     self.assertIn('pe_1_2', bundle.views)
@@ -3486,7 +3487,7 @@ class VisualizeTest(absltest.TestCase):
     # Default unpruned render preserves legacy JS hooks and fragment output.
     html_default = visualize.render_html(g, max_workers=1)
     self.assertFalse(html_default.startswith('<!DOCTYPE html>'))
-    self.assertIn('let bestKey = encodeStateKey(allPrefixes)', html_default)
+    self.assertIn('let bestKey = encodeStateKey(curPrefixes)', html_default)
     self.assertIn(
         'switchView(encodeStateKey(allPrefixes), "Expanded all blocks")',
         html_default,
@@ -3666,6 +3667,181 @@ class VisualizeTest(absltest.TestCase):
         visualize.visualize_graph(g, **{kwarg: False})
       with self.assertRaisesRegex(ValueError, kwarg):
         visualize.visualize_graph(g, **{kwarg: -1})
+
+  def test_hierarchical_breadcrumb_drilldown_and_deduplication(self):
+    @psyre_node('alu')
+    def alu(x):
+      return fby(0, (x + 1) * 2)
+
+    @psyre_node('pe')
+    def pe(x):
+      return alu(x) + 3
+
+    @psyre_node('tile')
+    def tile(x):
+      c0 = pe(x, name='cell_0_0')
+      c1 = pe(c0, name='cell_0_1')
+      return c0 + c1
+
+    @psyre_node('array')
+    def array(x):
+      t00 = tile(x, name='tile_0_0')
+      t01 = tile(t00, name='tile_0_1')
+      t10 = tile(t00, name='tile_1_0')
+      t11 = tile(t01 + t10, name='tile_1_1')
+      return t11
+
+    pe_graph = build_graph(lambda: pe(Stream(name='x')), timing=Timing.SYNC)
+    tile_graph = build_graph(lambda: tile(Stream(name='x')), timing=Timing.SYNC)
+    arr_graph = build_graph(lambda: array(Stream(name='x')), timing=Timing.SYNC)
+
+    # 3-level hierarchy: 4 tiles -> 1 shared tile template -> 2 cells -> 1 PE.
+    pe_bundle = visualize.build_bundle(
+        pe_graph,
+        label='PE',
+        expanded_automata=('pe',),
+        max_workers=1,
+    )
+    # Nested template registration + a duplicate alias verifying SVG content
+    # deduplication across distinct template IDs.
+    tile_bundle = visualize.build_bundle(
+        tile_graph,
+        label='1x2 tile',
+        expanded_automata=('tile',),
+        drilldown_targets={
+            'tile/cell_0_0': 'pe_tpl',
+            'tile/cell_0_1': 'pe_alias',
+        },
+        templates={'pe_tpl': pe_bundle, 'pe_alias': pe_bundle},
+        max_workers=1,
+    )
+    tile_targets = {}
+    for r in range(2):
+      for c in range(2):
+        tile_targets[f'array/tile_{r}_{c}'] = 'tile_tpl'
+    with mock.patch.object(
+        visualize, '_run_dot_svg', wraps=visualize._run_dot_svg
+    ) as dot_spy:
+      viz = visualize.visualize_graph(
+          arr_graph,
+          title='2x2 Tiled Array',
+          label='array',
+          expanded_automata=('array',),
+          drilldown_targets=tile_targets,
+          templates={'tile_tpl': tile_bundle},
+          embed_document=True,
+          max_workers=1,
+      )
+    # Only '' and 'array' are rendered for root; none of the 4 tile instances
+    # are expanded in place by Graphviz.
+    self.assertEqual(dot_spy.call_count, 2)
+    self.assertIn('class="psyre-viz-crumbs"', viz.html)
+    self.assertIn('aria-label="Hierarchy breadcrumb"', viz.html)
+    self.assertIn('data-psyre-drilldown="tile_tpl"', viz.svg)
+    self.assertIn('↗ tile_0_0', viz.svg)
+    self.assertIn('(1x2 tile)', viz.svg)
+    self.assertIn('Click to open tile_tpl', viz.svg)
+    self.assertIn('automaton / node (⊞/⊟/↗)', viz.html)
+
+    # Single-level viewer omits the breadcrumb bar entirely.
+    flat_html = gui.render_bundle_html(pe_bundle)
+    self.assertNotIn('class="psyre-viz-crumbs"', flat_html)
+    self.assertIn('const levels = JSON.parse("{}");', flat_html)
+
+    # Verify serialized `levels` metadata, unprefixed root keys, and SVG
+    # content deduplication between `pe_tpl` and `pe_alias`.
+    m_levels = re.search(
+        r'const levels = JSON\.parse\(("[^\n]*")\);', viz.html
+    )
+    self.assertIsNotNone(m_levels)
+    levels = json.loads(json.loads(m_levels.group(1)))
+    self.assertCountEqual(levels.keys(), ['', 'tile_tpl', 'pe_tpl', 'pe_alias'])
+    self.assertEqual(levels['']['label'], 'array')
+    self.assertEqual(levels['']['viewIds'], {'': '', 'array': 'array'})
+    self.assertEqual(levels['']['drilldown'], tile_targets)
+    self.assertEqual(levels['tile_tpl']['label'], '1x2 tile')
+    self.assertEqual(
+        levels['pe_tpl']['viewIds'], levels['pe_alias']['viewIds']
+    )
+    self.assertTrue(levels['pe_tpl']['showExpand'])
+    self.assertIn('pe|pe/alu', levels['pe_tpl']['keys'])
+
+    # Direct SchematicBundle: root with no expandable prefixes still emits
+    # hidden expand/collapse buttons when a child template can expand in place,
+    # and render_view_svg rewrites 'Click to expand' on drilldown boxes.
+    raw_view = gui.SchematicView(
+        raw_svg=(
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 50">'
+            '<g id="graph0"><g id="b0" class="node"><title>b0</title>'
+            '<polygon points="0,0 80,0 80,30 0,30"/></g></g></svg>'
+        ),
+        dot_src='',
+        fsm_box_by_dom_id={'b0': 'sub'},
+        info_by_dom_id={'b0': 'scope=sub | Click to expand'},
+    )
+    direct_viz = gui.build_visualization(
+        gui.SchematicBundle(
+            views={'': raw_view},
+            drilldown_targets={'sub': 'pe_tpl'},
+            templates={'pe_tpl': pe_bundle},
+        )
+    )
+    self.assertIn('data-psyre-drilldown="pe_tpl"', direct_viz.svg)
+    self.assertIn('Click to open pe_tpl', direct_viz.svg)
+    self.assertIn(
+        'data-act="expand-all" title="Expand all blocks" hidden',
+        direct_viz.html,
+    )
+    self.assertIn(
+        'data-act="collapse-all" title="Collapse all blocks" hidden',
+        direct_viz.html,
+    )
+    # Caller keys named "__proto__" serialize via JSON.parse() without mutating
+    # Object.prototype under JS Annex B.3.1.
+    proto_viz = gui.build_visualization(
+        gui.SchematicBundle(
+            views={'': raw_view},
+            drilldown_targets={'__proto__': '__proto__'},
+            templates={'__proto__': pe_bundle},
+        )
+    )
+    m_proto = re.search(
+        r'const levels = JSON\.parse\(("[^\n]*")\);', proto_viz.html
+    )
+    self.assertIsNotNone(m_proto)
+    proto_levels = json.loads(json.loads(m_proto.group(1)))
+    self.assertIn('__proto__', proto_levels)
+    self.assertEqual(proto_levels['']['drilldown'], {'__proto__': '__proto__'})
+    self.assertIn('hasOwn(gzViews, key)', proto_viz.html)
+
+    # Validation: unknown prefix, empty ID, active initial prefix, dangling
+    # template reference, empty template ID, and conflicting template defs.
+    for kwargs, err_re in (
+        (dict(drilldown_targets={'array/missing': 'tile_tpl'}), 'Unknown'),
+        (dict(drilldown_targets={'array': ''}), 'non-empty template ID'),
+        (
+            dict(
+                expanded_automata=('array',),
+                drilldown_targets={'array': 'tile_tpl'},
+            ),
+            'Cannot prune active initial view',
+        ),
+    ):
+      with self.assertRaisesRegex(ValueError, err_re):
+        visualize.build_bundle(arr_graph, **kwargs)
+    other_pe = dataclasses.replace(pe_bundle, label='Different PE')
+    for kwargs, err_re in (
+        (dict(drilldown_targets={'sub': 'missing'}), 'Unknown drill-down'),
+        (dict(templates={'': pe_bundle}), 'non-empty string'),
+        (
+            dict(templates={'tile_tpl': tile_bundle, 'pe_tpl': other_pe}),
+            'Conflicting template definitions',
+        ),
+    ):
+      with self.assertRaisesRegex(ValueError, err_re):
+        gui.build_visualization(
+            gui.SchematicBundle(views={'': raw_view}, **kwargs)
+        )
 
 
 if __name__ == '__main__':

@@ -66,6 +66,7 @@ _JS_PLACEHOLDER_RE = re.compile(
             '__DEFAULT_HINT__',
             '__EXPAND_ALL_EXPR__',
             '__EXPAND_ALL_MSG__',
+            '__LEVELS__',
             '__H__',
         )
     )
@@ -239,6 +240,21 @@ _VIEWER_CSS = (
     '__R__ .psyre-viz-btn:hover{background:#F1F5F9;border-color:#94A3B8}'
     '__R__ .psyre-viz-zoom-label{min-width:46px;text-align:center;'
     'font-variant-numeric:tabular-nums;color:#475569;font-size:11.5px}'
+    '__R__ .psyre-viz-crumbs{display:flex;flex-wrap:wrap;align-items:center;'
+    'gap:4px;padding:5px 12px;background:#F1F5F9;'
+    'border-bottom:1px solid #E2E8F0;font-size:11.5px;color:#475569}'
+    '__R__ .psyre-viz-crumb{border:none;background:transparent;color:#2563EB;'
+    'padding:1px 5px;border-radius:4px;font:inherit;font-weight:500;'
+    'cursor:pointer}'
+    '__R__ .psyre-viz-crumb:hover{background:#E2E8F0;text-decoration:underline}'
+    '__R__ .psyre-viz-crumb-cur{font-weight:600;color:#0F172A;padding:1px 4px}'
+    '__R__ .psyre-viz-crumb-tpl{font-weight:400;color:#64748B;margin-left:3px}'
+    '__R__ .psyre-viz-crumb-sep{color:#94A3B8}'
+    '__R__ .psyre-viz-up{margin-right:4px;padding:1px 7px;font-size:11px}'
+    '__R__ .psyre-viz-up:disabled{opacity:.45;cursor:default}'
+    '__R__ g.node[data-psyre-drilldown]:hover polygon,'
+    '__R__ g.node[data-psyre-drilldown]:hover path{'
+    'stroke:#0284C7;stroke-width:2.8px}'
     '__R__ .psyre-viz-stage{position:relative;width:100%;height:__H__px;'
     'overflow:hidden;overflow:clip;overflow-anchor:none;cursor:grab;'
     'background-color:#FFF;'
@@ -309,10 +325,21 @@ const root = $("_root"), stage = $("_stage"), canvas = $("_canvas");
 const zoomEl = $("_zoom"), zoomRail = $("_zoom_rail");
 const zoomTrack = $("_zoom_track"), zoomThumb = $("_zoom_thumb");
 const zoomTick = $("_zoom_tick"), zoomRailVal = $("_zoom_rail_val");
-const infoEl = $("_info");
+const infoEl = $("_info"), badgeEl = $("_badge"), crumbsEl = $("_crumbs");
 if (!root || !stage || !canvas) return;
+const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 const allPrefixes = __ALL_PREFIXES__, allPrefixSet = new Set(allPrefixes);
 const availableKeys = __AVAIL_KEYS__, availableKeySet = new Set(availableKeys);
+const levels = __LEVELS__;
+const expandBtn = $("_expand_all"), collapseBtn = $("_collapse_all");
+let curLevelId = "", curLocalKey = __INIT_KEY__;
+let curPrefixes = allPrefixes, curPrefixSet = allPrefixSet;
+let curKeys = availableKeys, curKeySet = availableKeySet;
+let curDrilldown = hasOwn(levels, "") ? levels[""].drilldown : {};
+let navStack = hasOwn(levels, "") ? [{
+  level: "", label: levels[""].label, viewKey: curLocalKey,
+  scale: 1, tx: 0, ty: 0, userMoved: false,
+}] : [];
 const gzViews = __GZ_VIEWS__;
 const lazyMode = Object.keys(gzViews).length > 0;
 const viewCache = new Map(), pendingViews = new Map();
@@ -506,7 +533,7 @@ const ensureViewEl = (key) => {
   if (cached) return Promise.resolve(cached);
   const inflight = pendingViews.get(key);
   if (inflight) return inflight;
-  const b64 = gzViews[key];
+  const b64 = hasOwn(gzViews, key) ? gzViews[key] : "";
   if (!b64) return Promise.resolve(null);
   setInfo("Decompressing view...");
   const p = decodeGzSvg(b64).then((svgMarkup) => {
@@ -522,16 +549,76 @@ const ensureViewEl = (key) => {
   pendingViews.set(key, p);
   return p;
 };
-const switchView = async (nextKey, statusMsg) => {
-  if (!availableKeySet.has(nextKey)) return;
+const renderCrumbs = () => {
+  if (!crumbsEl) return;
+  crumbsEl.textContent = "";
+  const up = document.createElement("button");
+  up.type = "button";
+  up.className = "psyre-viz-btn psyre-viz-up";
+  up.textContent = "↑ Up";
+  up.title = "Return to parent level (Alt+←)";
+  up.disabled = navStack.length <= 1;
+  up.addEventListener("click", () => jumpToCrumb(navStack.length - 2));
+  crumbsEl.appendChild(up);
+  navStack.forEach((entry, idx) => {
+    if (idx > 0) {
+      const sep = document.createElement("span");
+      sep.className = "psyre-viz-crumb-sep";
+      sep.textContent = "›";
+      crumbsEl.appendChild(sep);
+    }
+    const isLast = idx === navStack.length - 1;
+    if (isLast) {
+      const cur = document.createElement("span");
+      cur.className = "psyre-viz-crumb-cur";
+      cur.setAttribute("aria-current", "location");
+      cur.textContent = entry.label;
+      const lvl = hasOwn(levels, entry.level) ? levels[entry.level] : null;
+      if (entry.level && lvl && lvl.label && lvl.label !== entry.label) {
+        const tag = document.createElement("span");
+        tag.className = "psyre-viz-crumb-tpl";
+        tag.textContent = `(${lvl.label})`;
+        cur.appendChild(tag);
+      }
+      crumbsEl.appendChild(cur);
+    } else {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "psyre-viz-crumb";
+      btn.textContent = entry.label;
+      btn.addEventListener("click", () => jumpToCrumb(idx));
+      crumbsEl.appendChild(btn);
+    }
+  });
+};
+const syncLevelChrome = (lvlId) => {
+  const lvl = hasOwn(levels, lvlId) ? levels[lvlId] : null;
+  if (!lvl) return;
+  curLevelId = lvlId;
+  curPrefixes = lvl.prefixes; curPrefixSet = new Set(curPrefixes);
+  curKeys = lvl.keys; curKeySet = new Set(curKeys);
+  curDrilldown = lvl.drilldown || {};
+  if (badgeEl) badgeEl.textContent = lvl.badge;
+  if (expandBtn) expandBtn.hidden = !lvl.showExpand;
+  if (collapseBtn) collapseBtn.hidden = !lvl.showCollapse;
+  renderCrumbs();
+};
+const mountView = async (lvlId, localKey, statusMsg, nextStack, restoreCam) => {
+  const lvl = hasOwn(levels, lvlId) ? levels[lvlId] : null;
+  const keyOk = lvl
+    ? hasOwn(lvl.viewIds, localKey) : availableKeySet.has(localKey);
+  if (!keyOk) return;
+  const storageKey = lvl ? lvl.viewIds[localKey] : localKey;
   const seq = ++switchSeq;
   let targetEl;
-  try { targetEl = await ensureViewEl(nextKey); } catch (err) {
+  try { targetEl = await ensureViewEl(storageKey); } catch (err) {
     if (seq === switchSeq) setInfo(`Failed to render view: ${err}`);
     return;
   }
   if (seq !== switchSeq || !targetEl) return;
-  setExpandedFromKey(nextKey);
+  if (nextStack) { navStack = nextStack; syncLevelChrome(lvlId); }
+  curLocalKey = localKey;
+  setExpandedFromKey(localKey);
   if (curViewEl && curViewEl !== targetEl) {
     curViewEl.classList.remove("active");
     if (lazyMode) curViewEl.remove();
@@ -542,28 +629,68 @@ const switchView = async (nextKey, statusMsg) => {
   clearSelection();
   if (statusMsg) setInfo(statusMsg);
   userMoved = false; fitToStage();
+  if (restoreCam && restoreCam.userMoved) {
+    scale = Math.min(maxScale, Math.max(minScale, restoreCam.scale));
+    tx = restoreCam.tx; ty = restoreCam.ty; userMoved = true;
+    scheduleRender(true, true);
+  }
+};
+const switchView = (nextKey, statusMsg) =>
+  mountView(curLevelId, nextKey, statusMsg, null, null);
+const snapshotTop = () => {
+  if (!navStack.length) return;
+  const top = navStack[navStack.length - 1];
+  top.viewKey = curLocalKey; top.scale = scale;
+  top.tx = tx; top.ty = ty; top.userMoved = userMoved;
+};
+const drillInto = (pfx, targetId) => {
+  if (!hasOwn(levels, targetId)) return;
+  const tpl = levels[targetId];
+  snapshotTop();
+  const seg = decodeLabel(pfx.split("/").filter(Boolean).pop() || pfx);
+  const nextStack = navStack.concat([{
+    level: targetId, label: seg, viewKey: tpl.initKey,
+    scale: 1, tx: 0, ty: 0, userMoved: false,
+  }]);
+  const note = tpl.label && tpl.label !== seg ? ` (${tpl.label})` : "";
+  mountView(
+    targetId, tpl.initKey,
+    `Opened '${seg}'${note} · click breadcrumb or Alt+← to return`,
+    nextStack, null);
+};
+const jumpToCrumb = (idx) => {
+  if (idx < 0 || idx >= navStack.length - 1) return;
+  const nextStack = navStack.slice(0, idx + 1);
+  const entry = nextStack[idx];
+  mountView(
+    entry.level, entry.viewKey, `Returned to '${entry.label}'`,
+    nextStack, entry);
 };
 const ancestorPrefixes = (pfx, includeSelf) => {
   const parts = pfx.split("/").filter(Boolean);
   const lim = includeSelf ? parts.length : parts.length - 1, res = [];
   for (let i = 1; i <= lim; i++) {
     const anc = parts.slice(0, i).join("/");
-    if (allPrefixSet.has(anc)) res.push(anc);
+    if (curPrefixSet.has(anc)) res.push(anc);
   }
   return res;
 };
 const expandPrefix = (pfx) => {
-  if (pfx && !allPrefixSet.has(pfx)) {
+  if (pfx && hasOwn(curDrilldown, pfx)) {
+    drillInto(pfx, curDrilldown[pfx]);
+    return;
+  }
+  if (pfx && !curPrefixSet.has(pfx)) {
     setInfo(`${decodeLabel(pfx)} expansion omitted in compact view.`);
     return;
   }
   const ancs = ancestorPrefixes(pfx, true), cand = new Set(expandedSet);
   for (const a of ancs) cand.add(a);
   let nextKey = encodeStateKey(cand);
-  if (!availableKeySet.has(nextKey)) nextKey = encodeStateKey(ancs);
-  if (!availableKeySet.has(nextKey)) {
-    let bestKey = encodeStateKey(allPrefixes), bestLen = Infinity;
-    for (const k of availableKeys) {
+  if (!curKeySet.has(nextKey)) nextKey = encodeStateKey(ancs);
+  if (!curKeySet.has(nextKey)) {
+    let bestKey = encodeStateKey(curPrefixes), bestLen = Infinity;
+    for (const k of curKeys) {
       const ks = decodeStateKey(k);
       if (ancs.every((a) => ks.includes(a)) && ks.length < bestLen) {
         bestKey = k; bestLen = ks.length;
@@ -583,10 +710,10 @@ const collapsePrefix = (pfx) => {
   const cand = Array.from(expandedSet).filter(
     (it) => it !== pfx && !it.startsWith(pfx + "/"));
   let nextKey = encodeStateKey(cand);
-  if (!availableKeySet.has(nextKey)) {
+  if (!curKeySet.has(nextKey)) {
     nextKey = encodeStateKey(ancestorPrefixes(pfx, false));
   }
-  if (!availableKeySet.has(nextKey)) nextKey = "";
+  if (!curKeySet.has(nextKey)) nextKey = "";
   switchView(
     nextKey, `Collapsed '${decodeLabel(pfx)}' (click ⊞ box to expand)`);
 };
@@ -738,6 +865,9 @@ stage.addEventListener("scroll", () => {
 stage.addEventListener("dblclick", fitToStage);
 root.addEventListener("keydown", (ev) => {
   if (ev.key === "Escape" && lockedEl) clearSelection();
+  else if (ev.altKey && ev.key === "ArrowLeft" && navStack.length > 1) {
+    ev.preventDefault(); jumpToCrumb(navStack.length - 2);
+  }
 });
 for (const btn of root.querySelectorAll(".psyre-viz-btn")) {
   btn.addEventListener("click", () => {
@@ -747,8 +877,14 @@ for (const btn of root.querySelectorAll(".psyre-viz-btn")) {
     else if (act === "fit") { userMoved = false; fitToStage(); }
     else if (act === "reset") resetOneToOne();
     else if (act === "expand-all") {
-      switchView(__EXPAND_ALL_EXPR__, __EXPAND_ALL_MSG__);
-    } else if (act === "collapse-all") switchView("", "Collapsed all blocks");
+      const lvl = hasOwn(levels, curLevelId) ? levels[curLevelId] : null;
+      if (lvl) switchView(lvl.expandKey, lvl.expandMsg);
+      else switchView(__EXPAND_ALL_EXPR__, __EXPAND_ALL_MSG__);
+    } else if (act === "collapse-all") {
+      const ck = curKeySet.has("") || !hasOwn(levels, curLevelId)
+        ? "" : levels[curLevelId].initKey;
+      switchView(ck, "Collapsed all blocks");
+    }
   });
 }
 const infoTarget = (t) =>
@@ -847,6 +983,7 @@ if (typeof ResizeObserver !== "undefined") {
     }
   }).observe(stage);
 }
+if (crumbsEl) renderCrumbs();
 if ((stage.clientWidth || 0) > 4) fitToStage();
 else requestAnimationFrame(fitToStage);
 })();"""
@@ -918,6 +1055,11 @@ class SchematicBundle:
   embed_document: bool = False
   has_pruned_prefixes: bool = False
   include_expand_all: bool = True
+  label: str = ''
+  drilldown_targets: Mapping[str, str] = dataclasses.field(default_factory=dict)
+  templates: Mapping[str, 'SchematicBundle'] = dataclasses.field(
+      default_factory=dict
+  )
 
   def __post_init__(self) -> None:
     validate_height_px(self.height_px)
@@ -2163,7 +2305,11 @@ def _snap_edge_tail(
   path_el.set('d', new_d)
 
 
-def render_view_svg(view: SchematicView) -> str:
+def render_view_svg(
+    view: SchematicView,
+    *,
+    drilldown_targets: Mapping[str, str] | None = None,
+) -> str:
   """Post-processes a `SchematicView` into custom schematic SVG markup."""
   root = ET.fromstring(view.raw_svg)
   if _SVG_ANCHOR_RE.search(view.raw_svg):
@@ -2234,6 +2380,18 @@ def render_view_svg(view: SchematicView) -> str:
       group.set('data-psyre-info', info)
       if title_el is not None:
         title_el.text = info
+    if drilldown_targets and (box_pfx := group.get('data-psyre-fsm-box')):
+      if (target_id := drilldown_targets.get(box_pfx)) is not None:
+        group.set('data-psyre-drilldown', target_id)
+        cur_info = group.get('data-psyre-info', '')
+        if cur_info.endswith('Click to expand'):
+          new_info = (
+              f'{cur_info.removesuffix("Click to expand")}'
+              f'Click to open {target_id}'
+          )
+          group.set('data-psyre-info', new_info)
+          if title_el is not None:
+            title_el.text = new_info
     if group_cls == 'node' and (
         static_start := view.static_seq_start_by_dom_id.get(dom_id)
     ) is not None:
@@ -2272,6 +2430,28 @@ def render_view_svg(view: SchematicView) -> str:
   return ET.tostring(root, encoding='unicode')
 
 
+def _expand_all_policy(
+    fsm_prefixes: Sequence[str],
+    available_keys: Sequence[str] | Mapping[str, Any],
+    *,
+    include_expand_all: bool,
+    has_pruned_prefixes: bool,
+) -> tuple[str, bool, str]:
+  """Returns `(full_key, show_expand_btn, expand_all_msg)` for one level."""
+  full_key = canonical_state_key(fsm_prefixes)
+  show_expand = (
+      bool(fsm_prefixes)
+      and include_expand_all
+      and (full_key in available_keys or not has_pruned_prefixes)
+  )
+  expand_msg = (
+      'Expanded all blocks'
+      if not has_pruned_prefixes and include_expand_all
+      else 'Expanded available blocks'
+  )
+  return full_key, show_expand, expand_msg
+
+
 def _wrap_interactive_html(
     svg_views: Mapping[str, str],
     *,
@@ -2284,52 +2464,80 @@ def _wrap_interactive_html(
     embed_document: bool = False,
     has_pruned_prefixes: bool = False,
     include_expand_all: bool = True,
+    root_view_keys: Sequence[str] | None = None,
+    levels: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> str:
   """Wraps schematic SVG views in a zoom/pan/expand/inspect HTML widget."""
   uid = f'psyre_viz_{uuid.uuid4().hex[:8]}'
   header_title = html.escape(title or 'Psyre Stage-1 Primitive Graph')
   sem_badge = html.escape(semantics_label)
-  full_key = canonical_state_key(fsm_prefixes)
-  has_full_view = full_key in svg_views
-  show_expand_btn = include_expand_all and (
-      has_full_view or not has_pruned_prefixes
+  eff_root_keys = (
+      list(svg_views.keys()) if root_view_keys is None else list(root_view_keys)
   )
-  if fsm_prefixes:
+  has_hierarchy = bool(levels)
+  full_key, show_expand_btn, expand_msg_text = _expand_all_policy(
+      fsm_prefixes,
+      eff_root_keys,
+      include_expand_all=include_expand_all,
+      has_pruned_prefixes=has_pruned_prefixes,
+  )
+  show_collapse_btn = bool(fsm_prefixes)
+  emit_expand_btn = show_expand_btn or (
+      has_hierarchy
+      and levels is not None
+      and any(bool(lvl['showExpand']) for lvl in levels.values())
+  )
+  emit_collapse_btn = show_collapse_btn or (
+      has_hierarchy
+      and levels is not None
+      and any(bool(lvl['showCollapse']) for lvl in levels.values())
+  )
+  if has_hierarchy:
+    default_hint = (
+        'Pinch or use left slider to zoom · drag to pan · click ↗ box to '
+        'drill down or ⊞/⊟ to expand/collapse · hover or click to inspect'
+    )
+  elif fsm_prefixes:
     default_hint = (
         'Pinch or use left slider to zoom · drag to pan · click ⊞/⊟ automaton '
         'box to expand/collapse · hover or click a node/edge to inspect'
-    )
-    expand_btn = ''
-    if show_expand_btn:
-      expand_btn = (
-          '<button type="button" class="psyre-viz-btn" data-act="expand-all" '
-          'title="Expand all blocks">⊞ Expand All</button>'
-      )
-    fsm_buttons_html = (
-        expand_btn
-        + '<button type="button" class="psyre-viz-btn" data-act="collapse-all" '
-        'title="Collapse all blocks">⊟ Collapse All</button>'
     )
   else:
     default_hint = (
         'Pinch or use left slider to zoom · drag to pan · hover or click a '
         'node/edge to inspect'
     )
-    fsm_buttons_html = ''
-  if fsm_prefixes or has_pruned_prefixes:
+  btn_parts: list[str] = []
+  if emit_expand_btn:
+    hidden_attr = '' if show_expand_btn else ' hidden'
+    btn_parts.append(
+        f'<button type="button" id="{uid}_expand_all" class="psyre-viz-btn" '
+        'data-act="expand-all" '
+        f'title="Expand all blocks"{hidden_attr}>⊞ Expand All</button>'
+    )
+  if emit_collapse_btn:
+    hidden_attr = '' if show_collapse_btn else ' hidden'
+    btn_parts.append(
+        f'<button type="button" id="{uid}_collapse_all" class="psyre-viz-btn" '
+        'data-act="collapse-all" '
+        f'title="Collapse all blocks"{hidden_attr}>⊟ Collapse All</button>'
+    )
+  fsm_buttons_html = ''.join(btn_parts)
+  if fsm_prefixes or has_pruned_prefixes or has_hierarchy:
+    glyph_hint = '⊞/⊟/↗' if has_hierarchy else '⊞/⊟'
     fsm_legend_html = (
         f'<span><i class="psyre-swatch" style="background:{STYLE_AGGREGATE[0]};'
-        f'border:1px solid {STYLE_AGGREGATE[1]}"></i>automaton / node (⊞/⊟)'
-        '</span>'
+        f'border:1px solid {STYLE_AGGREGATE[1]}"></i>'
+        f'automaton / node ({glyph_hint})</span>'
     )
   else:
     fsm_legend_html = ''
-  if not has_pruned_prefixes and include_expand_all:
-    expand_all_expr = 'encodeStateKey(allPrefixes)'
-    expand_all_msg = '"Expanded all blocks"'
-  else:
-    expand_all_expr = _safe_inline_json(full_key)
-    expand_all_msg = _safe_inline_json('Expanded available blocks')
+  expand_all_expr = (
+      'encodeStateKey(allPrefixes)'
+      if not has_pruned_prefixes and include_expand_all
+      else _safe_inline_json(full_key)
+  )
+  expand_all_msg = _safe_inline_json(expand_msg_text)
   encoded_views = (
       {k: v.encode('utf-8') for k, v in svg_views.items()}
       if len(svg_views) > 1
@@ -2380,24 +2588,45 @@ def _wrap_interactive_html(
       .replace('__FONT__', _FONT_STACK)
       .replace('__H__', str(height_px))
   )
+  def _inline_json_parse(mapping: Mapping[str, Any]) -> str:
+    return (
+        'JSON.parse('
+        + _safe_inline_json(json.dumps(mapping, separators=(',', ':')))
+        + ')'
+    )
+
   js_subs = {
       '__UID__': uid,
       '__ALL_PREFIXES__': _safe_inline_json(list(fsm_prefixes)),
-      '__AVAIL_KEYS__': _safe_inline_json(list(svg_views.keys())),
-      '__GZ_VIEWS__': _safe_inline_json(gz_views),
+      '__AVAIL_KEYS__': _safe_inline_json(eff_root_keys),
+      '__GZ_VIEWS__': (
+          _inline_json_parse(gz_views)
+          if '__proto__' in gz_views
+          else _safe_inline_json(gz_views)
+      ),
       '__INIT_KEY__': _safe_inline_json(initial_view_key),
       '__DEFAULT_HINT__': _safe_inline_json(default_hint),
       '__EXPAND_ALL_EXPR__': expand_all_expr,
       '__EXPAND_ALL_MSG__': expand_all_msg,
+      '__LEVELS__': _inline_json_parse(dict(levels) if levels else {}),
       '__H__': str(height_px),
   }
   js = _JS_PLACEHOLDER_RE.sub(lambda m: js_subs[m.group(0)], _VIEWER_JS)
+  if has_hierarchy:
+    crumbs_html = (
+        f'<nav class="psyre-viz-crumbs" id="{uid}_crumbs" '
+        'aria-label="Hierarchy breadcrumb"></nav>'
+    )
+  else:
+    crumbs_html = ''
+  root_tab = ' tabindex="-1"' if has_hierarchy else ''
   card_html = (
-      f'<div id="{uid}_root" class="psyre-viz-card">'
+      f'<div id="{uid}_root" class="psyre-viz-card"{root_tab}>'
       f'<style>{css}</style>'
       '<div class="psyre-viz-toolbar">'
       f'<div class="psyre-viz-title"><span>{header_title}</span>'
-      f'<span class="psyre-viz-badge">{sem_badge} · {node_count} nodes</span>'
+      f'<span id="{uid}_badge" class="psyre-viz-badge">'
+      f'{sem_badge} · {node_count} nodes</span>'
       '</div>'
       f'<div class="psyre-viz-controls">{fsm_buttons_html}'
       '<button type="button" class="psyre-viz-btn" data-act="out" '
@@ -2410,6 +2639,7 @@ def _wrap_interactive_html(
       '<button type="button" class="psyre-viz-btn" data-act="reset" '
       'title="Reset 1:1 scale">1:1</button>'
       '</div></div>'
+      f'{crumbs_html}'
       f'<div class="psyre-viz-stage" id="{uid}_stage">'
       f'<div class="psyre-viz-zoom-rail" id="{uid}_zoom_rail" '
       'title="Drag slider to zoom">'
@@ -2520,12 +2750,110 @@ class GraphVisualization:
     return _write_export_text(doc, path, suffix='.html')
 
 
+def _collect_templates(
+    root: SchematicBundle,
+) -> dict[str, SchematicBundle]:
+  """Collects nested drill-down templates and validates all target IDs."""
+  registry: dict[str, SchematicBundle] = {}
+  stack: list[SchematicBundle] = [root]
+  visited_ids: set[int] = set()
+  while stack:
+    cur = stack.pop()
+    if id(cur) in visited_ids:
+      continue
+    visited_ids.add(id(cur))
+    for tid, tpl in cur.templates.items():
+      if not isinstance(tid, str) or not tid:
+        raise ValueError(
+            f'Template ID must be a non-empty string, got {tid!r}.'
+        )
+      prev = registry.get(tid)
+      if prev is not None and prev is not tpl and prev != tpl:
+        raise ValueError(f'Conflicting template definitions for {tid!r}.')
+      if prev is None:
+        registry[tid] = tpl
+        stack.append(tpl)
+  for owner_name, owner in (('', root), *registry.items()):
+    for pfx, target_id in owner.drilldown_targets.items():
+      if target_id not in registry:
+        where = f'template {owner_name!r}' if owner_name else 'root bundle'
+        raise ValueError(
+            f'Unknown drill-down template {target_id!r} referenced by '
+            f'prefix {pfx!r} in {where} (available: {sorted(registry)}).'
+        )
+  return registry
+
+
+def _build_level_meta(
+    lvl: SchematicBundle,
+    view_ids: Mapping[str, str],
+    init_key: str,
+    label: str,
+) -> dict[str, Any]:
+  """Builds JSON-serializable viewer metadata for one hierarchy level."""
+  full_key, show_expand, expand_msg = _expand_all_policy(
+      lvl.fsm_prefixes,
+      view_ids,
+      include_expand_all=lvl.include_expand_all,
+      has_pruned_prefixes=lvl.has_pruned_prefixes,
+  )
+  return {
+      'label': label,
+      'prefixes': list(lvl.fsm_prefixes),
+      'keys': list(view_ids.keys()),
+      'viewIds': dict(view_ids),
+      'initKey': init_key,
+      'drilldown': dict(lvl.drilldown_targets),
+      'badge': f'{lvl.semantics_label} · {lvl.node_count} nodes',
+      'expandKey': full_key,
+      'expandMsg': expand_msg,
+      'showExpand': show_expand,
+      'showCollapse': bool(lvl.fsm_prefixes),
+  }
+
+
 def build_visualization(bundle: SchematicBundle) -> GraphVisualization:
   """Builds a `GraphVisualization` from a `SchematicBundle`."""
   initial_key = _resolve_initial_view_key(bundle)
-  svg_views = {key: render_view_svg(view) for key, view in bundle.views.items()}
+  templates = _collect_templates(bundle)
+  root_targets = bundle.drilldown_targets or None
+  root_svgs = {
+      key: render_view_svg(view, drilldown_targets=root_targets)
+      for key, view in bundle.views.items()
+  }
+  all_svgs: dict[str, str] = dict(root_svgs)
+  levels: dict[str, dict[str, Any]] | None = None
+  if templates:
+    svg_to_key = {markup: key for key, markup in root_svgs.items()}
+    levels = {
+        '': _build_level_meta(
+            bundle,
+            {key: key for key in root_svgs},
+            initial_key,
+            bundle.label or bundle.title or 'root',
+        )
+    }
+    for idx, (tid, tpl) in enumerate(templates.items()):
+      tpl_init = _resolve_initial_view_key(tpl)
+      tpl_targets = tpl.drilldown_targets or None
+      view_ids: dict[str, str] = {}
+      for local_key, view in tpl.views.items():
+        markup = render_view_svg(view, drilldown_targets=tpl_targets)
+        storage_key = svg_to_key.get(markup)
+        if storage_key is None:
+          storage_key = f'__tpl{idx}:{local_key}'
+          suffix = 0
+          while storage_key in all_svgs:
+            suffix += 1
+            storage_key = f'__tpl{idx}_{suffix}:{local_key}'
+          all_svgs[storage_key] = markup
+          svg_to_key[markup] = storage_key
+        view_ids[local_key] = storage_key
+      levels[tid] = _build_level_meta(
+          tpl, view_ids, tpl_init, tpl.label or tpl.title or tid
+      )
   html_markup = _wrap_interactive_html(
-      svg_views,
+      all_svgs,
       title=bundle.title,
       semantics_label=bundle.semantics_label,
       node_count=bundle.node_count,
@@ -2535,9 +2863,11 @@ def build_visualization(bundle: SchematicBundle) -> GraphVisualization:
       embed_document=bundle.embed_document,
       has_pruned_prefixes=bundle.has_pruned_prefixes,
       include_expand_all=bundle.include_expand_all,
+      root_view_keys=tuple(root_svgs.keys()) if templates else None,
+      levels=levels,
   )
   return GraphVisualization(
-      svg=svg_views[initial_key],
+      svg=root_svgs[initial_key],
       html=html_markup,
       dot=bundle.views[initial_key].dot_src,
   )

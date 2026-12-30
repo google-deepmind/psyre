@@ -134,8 +134,10 @@ pass:
   pan/zoom updates coalesce into `requestAnimationFrame`.
 - **Click precedence**: Clicking inside the interactive canvas resolves targets
   in strict priority order (ignoring drag gestures > 4px):
-  1. Collapsed box (`g.node[data-psyre-fsm-box]`): expands that hierarchy prefix
-     (percent-escaped state keys matching `visualize.py`).
+  1. Collapsed box (`g.node[data-psyre-fsm-box]`): if the prefix is in the
+     active level's `drilldown_targets`, navigates into the linked template
+     bundle and pushes a breadcrumb entry; otherwise expands that hierarchy
+     prefix in place (percent-escaped state keys matching `visualize.py`).
   2. Regular node (`g.node`): locks tooltip info in the footer and highlights
      the node, all stubs sharing its `data-psyre-net`, incident edges, and
      immediate neighbors while dimming the rest (`opacity: 0.22`).
@@ -246,6 +248,9 @@ class SchematicBundle:
     embed_document: bool = False
     has_pruned_prefixes: bool = False
     include_expand_all: bool = True
+    label: str = ''
+    drilldown_targets: Mapping[str, str] = ...
+    templates: Mapping[str, SchematicBundle] = ...
 ```
 
 Complete multi-view schematic payload transferred from `psyre.visualize` to
@@ -259,6 +264,20 @@ instead of switching views. When `has_pruned_prefixes=True`,
 `fsm_prefixes` is empty and changes the `Expand All` status message to
 `"Expanded available blocks"`. Setting `include_expand_all=False` omits the
 `Expand All` toolbar button.
+
+When `templates` is non-empty, `build_visualization` renders a hierarchical
+breadcrumb drill-down viewer (`<nav class="psyre-viz-crumbs">` with an `↑ Up`
+button, clickable ancestor crumbs, and `Alt+ArrowLeft` navigation). Each
+`drilldown_targets` entry maps an encoded scope prefix to a non-empty template
+ID collected recursively from `templates` (rejecting empty IDs, conflicting
+duplicate definitions, and dangling target IDs with `ValueError`). Many
+instances can share one template bundle, and identical post-processed template
+SVGs are stored once in the shared (lazily gzip-compressed) view pool. Root
+view keys remain unprefixed, each level updates the header badge and
+`Expand All`/`Collapse All` visibility on entry, and returning via a breadcrumb
+restores the parent level's active expansion state and pan/zoom camera. `label`
+sets the concise breadcrumb/template display name (falling back to `title`, then
+the template ID or `'root'`).
 
 #### `GraphVisualization`
 
@@ -306,11 +325,17 @@ Validates that `height_px` is a positive plain `int` (rejecting `bool` with
 #### `render_view_svg`
 
 ```python
-def render_view_svg(view: SchematicView) -> str
+def render_view_svg(
+    view: SchematicView,
+    *,
+    drilldown_targets: Mapping[str, str] | None = None,
+) -> str
 ```
 
 Runs the complete SVG post-processing pipeline on a single `SchematicView` and
-returns the transformed UTF-8 SVG markup.
+returns the transformed UTF-8 SVG markup. When `drilldown_targets` is provided,
+matching `data-psyre-fsm-box` groups receive `data-psyre-drilldown="<id>"` and
+any trailing `Click to expand` tooltip becomes `Click to open <id>`.
 
 #### `build_visualization`
 

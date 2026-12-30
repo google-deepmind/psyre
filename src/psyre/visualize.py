@@ -1409,6 +1409,9 @@ class _LayoutOptions:
   show_reset_edges: bool = True
   collapse_automata: bool = False
   expanded_automata: Iterable[str] | None = None
+  drilldown_labels: Mapping[str, tuple[str, str]] = dataclasses.field(
+      default_factory=dict
+  )
 
 
 def _net_ref_label(
@@ -2819,11 +2822,19 @@ class _DotBuilder:
       self.box_left_inputs[pfx] = box_left_in
       use_box_table = rankdir == 'LR' and box_left_in >= 2
       dec_pfx = ctx.decoded_pfx_by_pfx[pfx]
+      drill_info = self.opts.drilldown_labels.get(pfx)
+      if drill_info is not None:
+        target_id, tpl_label = drill_info
+        local_pfx = _decode_prefix_label(pfx.rsplit('/', 1)[-1])
+        box_label = f'↗ {local_pfx}\n({tpl_label})'
+      else:
+        target_id = ''
+        box_label = f'⊞ {dec_pfx}\n({len(members)} nodes)'
       box_node = self._node(
           box_dot,
           id=_quote_dot(box_dom),
           label=_format_dot_label(
-              f'⊞ {dec_pfx}\n({len(members)} nodes)',
+              box_label,
               box_left_in,
               rankdir,
               min_width_in=1.10,
@@ -2850,11 +2861,17 @@ class _DotBuilder:
       if (scope_sig := ctx.scope_sig_by_pfx.get(pfx)) is not None:
         self.signature_by_dom_id[box_dom] = scope_sig
         sig_part = f' | sig={ctx.scope_sig_body_by_pfx[pfx]}'
-      self.info_by_dom_id[box_dom] = (
-          f'scope={dec_pfx} | nodes={len(members)} | '
-          f'clock={_format_act_clock(b_act, graph=ctx.graph)}{sig_part} | '
-          'Click to expand'
-      )
+      clk_desc = _format_act_clock(b_act, graph=ctx.graph)
+      if drill_info is not None:
+        self.info_by_dom_id[box_dom] = (
+            f'scope={dec_pfx} | template={target_id} | '
+            f'clock={clk_desc}{sig_part} | Click to open {target_id}'
+        )
+      else:
+        self.info_by_dom_id[box_dom] = (
+            f'scope={dec_pfx} | nodes={len(members)} | '
+            f'clock={clk_desc}{sig_part} | Click to expand'
+        )
 
   def _add_visible_nodes(self) -> None:
     """Emits DOT nodes and port specs for all uncollapsed nodes."""
@@ -4214,6 +4231,16 @@ def _build_schematic_view(
   )
 
 
+def _normalize_one_prefix(raw: str, avail_ancestors: set[str]) -> str:
+  """Normalizes one raw prefix path against encoded `avail_ancestors`."""
+  direct = re.sub(r'/+', '/', raw.strip('/'))
+  if not direct:
+    return ''
+  if direct in avail_ancestors:
+    return direct
+  return direct.replace('%', '%25')
+
+
 def _normalize_prefix_filters(
     prefixes: Iterable[str],
     available: Sequence[str],
@@ -4231,14 +4258,34 @@ def _normalize_prefix_filters(
     avail_ancestors.update(_ancestor_prefixes(pfx))
   result: set[str] = set()
   for raw in prefixes:
-    direct = re.sub(r'/+', '/', raw.strip('/'))
-    if not direct:
-      continue
-    if direct in avail_ancestors:
-      result.add(direct)
-    else:
-      result.add(direct.replace('%', '%25'))
+    if norm := _normalize_one_prefix(raw, avail_ancestors):
+      result.add(norm)
   return frozenset(result)
+
+
+def _normalize_drilldown_targets(
+    targets: Mapping[str, str] | None,
+    available: Sequence[str],
+) -> dict[str, str]:
+  """Validates and normalizes `drilldown_targets` keys against `available`."""
+  if not targets:
+    return {}
+  avail_set = set(available)
+  normalized: dict[str, str] = {}
+  for raw_pfx, target_id in targets.items():
+    if not isinstance(target_id, str) or not target_id:
+      raise ValueError(
+          f'drilldown_targets[{raw_pfx!r}] must be a non-empty template ID '
+          f'string, got {target_id!r}.'
+      )
+    norm = _normalize_one_prefix(raw_pfx, avail_set)
+    if norm not in avail_set:
+      raise ValueError(
+          f'Unknown drilldown_targets prefix {raw_pfx!r}; '
+          f'available prefixes: {sorted(avail_set)}.'
+      )
+    normalized[norm] = target_id
+  return normalized
 
 
 def _is_pruned_prefix(
@@ -4274,13 +4321,18 @@ def _validate_optional_int(
   return value
 
 
-def _build_schematic_bundle(
+def build_bundle(
     target_graph: graph_lib.Graph,
-    opts: _LayoutOptions,
     *,
-    title: str,
-    height_px: int,
-    dot_prog: str | None,
+    title: str = '',
+    height_px: int = 560,
+    rankdir: RankDir = 'LR',
+    splines: SplineMode = 'spline',
+    show_constants: bool = True,
+    group_by_activity: bool = True,
+    show_reset_edges: bool = True,
+    collapse_automata: bool = True,
+    expanded_automata: Iterable[str] | None = None,
     skip_prefix_roots: Iterable[str] = (),
     skip_exact_prefixes: Iterable[str] = (),
     max_expand_depth: int | None = None,
@@ -4288,22 +4340,48 @@ def _build_schematic_bundle(
     max_expand_all_nodes: int | None = None,
     max_workers: int | None = None,
     embed_document: bool = False,
+    label: str = '',
+    drilldown_targets: Mapping[str, str] | None = None,
+    templates: Mapping[str, gui.SchematicBundle] | None = None,
+    dot_prog: str | None = None,
 ) -> gui.SchematicBundle:
-  """Builds a `gui.SchematicBundle` covering all automaton expansion states."""
+  """Builds a reusable `gui.SchematicBundle` for a Stage-1 Psyre `Graph`."""
   gui.validate_height_px(height_px)
   _validate_optional_int(max_workers, 'max_workers', min_value=1)
   _validate_optional_int(max_expand_depth, 'max_expand_depth', min_value=0)
   _validate_optional_int(
       max_expand_all_nodes, 'max_expand_all_nodes', min_value=0
   )
+  opts = _LayoutOptions(
+      rankdir=rankdir,
+      splines=splines,
+      show_constants=show_constants,
+      group_by_activity=group_by_activity,
+      show_reset_edges=show_reset_edges,
+      collapse_automata=collapse_automata,
+      expanded_automata=expanded_automata,
+  )
   viz_ctx = _GraphVizContext(target_graph)
   fsm_prefixes = viz_ctx.fsm_prefixes
+  norm_targets = _normalize_drilldown_targets(drilldown_targets, fsm_prefixes)
+  tpl_map = dict(templates) if templates else {}
+  drill_labels = {
+      pfx: (
+          tid,
+          (tpl_map[tid].label or tpl_map[tid].title or tid)
+          if tid in tpl_map
+          else tid,
+      )
+      for pfx, tid in norm_targets.items()
+  }
+  if drill_labels:
+    opts = dataclasses.replace(opts, drilldown_labels=drill_labels)
   skip_desc = _normalize_prefix_filters(
       skip_prefix_roots, fsm_prefixes, param_name='skip_prefix_roots'
   )
   skip_ex = _normalize_prefix_filters(
       skip_exact_prefixes, fsm_prefixes, param_name='skip_exact_prefixes'
-  )
+  ) | frozenset(norm_targets)
   skip_ancestors = skip_desc | skip_ex
   kept_prefixes = tuple(
       pfx
@@ -4392,6 +4470,9 @@ def _build_schematic_bundle(
       embed_document=embed_document,
       has_pruned_prefixes=has_pruned_prefixes,
       include_expand_all=eff_include_expand_all,
+      label=label,
+      drilldown_targets=norm_targets,
+      templates=tpl_map,
   )
 
 
@@ -4469,6 +4550,9 @@ def render_html(
     max_expand_all_nodes: int | None = None,
     max_workers: int | None = None,
     embed_document: bool = False,
+    label: str = '',
+    drilldown_targets: Mapping[str, str] | None = None,
+    templates: Mapping[str, gui.SchematicBundle] | None = None,
     dot_prog: str | None = None,
 ) -> str:
   """Renders a Stage-1 Psyre `Graph` as a self-contained interactive HTML viewer."""
@@ -4490,6 +4574,9 @@ def render_html(
       max_expand_all_nodes=max_expand_all_nodes,
       max_workers=max_workers,
       embed_document=embed_document,
+      label=label,
+      drilldown_targets=drilldown_targets,
+      templates=templates,
       dot_prog=dot_prog,
   ).html
 
@@ -4513,12 +4600,17 @@ def visualize_graph(
     max_expand_all_nodes: int | None = None,
     max_workers: int | None = None,
     embed_document: bool = False,
+    label: str = '',
+    drilldown_targets: Mapping[str, str] | None = None,
+    templates: Mapping[str, gui.SchematicBundle] | None = None,
     dot_prog: str | None = None,
 ) -> GraphVisualization:
   """Builds an interactive `GraphVisualization` for a Stage-1 Psyre `Graph`."""
-  bundle = _build_schematic_bundle(
-      target_graph,
-      _LayoutOptions(
+  return gui.build_visualization(
+      build_bundle(
+          target_graph,
+          title=title,
+          height_px=height_px,
           rankdir=rankdir,
           splines=splines,
           show_constants=show_constants,
@@ -4526,16 +4618,16 @@ def visualize_graph(
           show_reset_edges=show_reset_edges,
           collapse_automata=collapse_automata,
           expanded_automata=expanded_automata,
-      ),
-      title=title,
-      height_px=height_px,
-      dot_prog=dot_prog,
-      skip_prefix_roots=skip_prefix_roots,
-      skip_exact_prefixes=skip_exact_prefixes,
-      max_expand_depth=max_expand_depth,
-      include_expand_all=include_expand_all,
-      max_expand_all_nodes=max_expand_all_nodes,
-      max_workers=max_workers,
-      embed_document=embed_document,
+          skip_prefix_roots=skip_prefix_roots,
+          skip_exact_prefixes=skip_exact_prefixes,
+          max_expand_depth=max_expand_depth,
+          include_expand_all=include_expand_all,
+          max_expand_all_nodes=max_expand_all_nodes,
+          max_workers=max_workers,
+          embed_document=embed_document,
+          label=label,
+          drilldown_targets=drilldown_targets,
+          templates=templates,
+          dot_prog=dot_prog,
+      )
   )
-  return gui.build_visualization(bundle)

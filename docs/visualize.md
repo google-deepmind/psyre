@@ -371,6 +371,14 @@ Compiles a single schematic view through Graphviz `dot -Tsvg` and applies
   if `dot` cannot be found and `RuntimeError` if `dot` fails to produce valid
   SVG.
 
+#### `build_bundle`
+
+Same signature as `visualize_graph`, returning the intermediate
+[`gui.SchematicBundle`](gui.md#schematicbundle) instead of wrapping HTML. Use
+it to render reusable sub-block templates once and attach them to a parent
+bundle via `templates` and `drilldown_targets` for deduplicated breadcrumb
+drill-down.
+
 #### `visualize_graph`
 
 ```python
@@ -393,6 +401,9 @@ def visualize_graph(
     max_expand_all_nodes: int | None = None,
     max_workers: int | None = None,
     embed_document: bool = False,
+    label: str = '',
+    drilldown_targets: Mapping[str, str] | None = None,
+    templates: Mapping[str, gui.SchematicBundle] | None = None,
     dot_prog: str | None = None,
 ) -> GraphVisualization
 ```
@@ -424,6 +435,15 @@ and `.save_html()`.
   `max_expand_all_nodes` reject booleans and non-`int`s with `TypeError` and
   negative values with `ValueError`). Setting `embed_document=True` wraps `html`
   in a flush-margin HTML5 document ready for iframe embedding.
+- **Deduplicated breadcrumb drill-down**: `drilldown_targets` maps scope
+  prefixes in `target_graph` to non-empty template IDs (normalized like
+  `skip_exact_prefixes`; unknown prefixes or empty IDs raise `ValueError`).
+  Targeted boxes are automatically excluded from in-place Graphviz expansion
+  and labeled `↗ <local_name>` with their target template's `label` (or
+  `title`/ID) as subtitle. Attach shared [`SchematicBundle`](gui.md#schematicbundle)
+  instances via `templates` (either on each parent level or flat on the root)
+  and pass `label` for a concise breadcrumb name; `gui.build_visualization`
+  validates all template references and deduplicates identical rendered SVGs.
 - **Header badge**: Shows the graph's timing and domain (`SYNC + KAHN`,
   `ASYNC + KAHN`, or `SYNC + SCOTT`; `Psyre` when
   `target_graph.timing is None`) and its node count. The label reaches
@@ -451,6 +471,9 @@ def render_html(
     max_expand_all_nodes: int | None = None,
     max_workers: int | None = None,
     embed_document: bool = False,
+    label: str = '',
+    drilldown_targets: Mapping[str, str] | None = None,
+    templates: Mapping[str, gui.SchematicBundle] | None = None,
     dot_prog: str | None = None,
 ) -> str
 ```
