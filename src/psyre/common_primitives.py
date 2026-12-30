@@ -69,7 +69,7 @@ from psyre.payload import (
     is_stream_obj,
     validate_positive_int,
 )
-from psyre.stream import StreamPort, resolve_stream, wrap_const_literals
+from psyre.stream import Stream, StreamPort, resolve_stream, wrap_const_literals
 
 # pylint: enable=g-importing-member,g-multiple-import
 
@@ -175,19 +175,22 @@ def unpack_stream(stream: Any, spec: Any, *, name: str = '') -> Any:
   """Unpacks a `Stream` carrying a tuple or PyTree into projected `Stream`s."""
   if isinstance(spec, int):
     validate_positive_int(spec, 'unpack_stream spec')
-    target = resolve_stream(stream)
+    target = stream if is_thunk(stream) else resolve_stream(stream)
     return tuple(
-        target.__getitem__(i, name=f'{name}[{i}]') if name else target[i]
+        Stream.__getitem__(target, i, name=f'{name}[{i}]')
+        if name
+        else Stream.__getitem__(target, i)
         for i in range(spec)
     )
   tree_spec = (
       spec if isinstance(spec, PyTreeSpec) else compile_pytree_spec(spec)
   )
-  target = resolve_stream(stream)
   if tree_spec.num_leaves == 0:
+    resolve_stream(stream)
     return tree_spec.unflatten(())
   if isinstance(tree_spec.template, DynamicSlot):
-    return target
+    return resolve_stream(stream)
+  target = stream if is_thunk(stream) else resolve_stream(stream)
   emitted = emit_comb_node(
       _UNPACK_STEP_FUNC,
       (target,),

@@ -103,7 +103,10 @@ the shared stateful kernels is a never-taken pointer-identity check (`O(1)`):
   - `ifthenelse(c, t, f) -> Stream`
   - `is_(a, b) -> Stream`, `is_not(a, b) -> Stream`
   - `to_float(x) -> Stream`, `to_int(x) -> Stream`, `to_bool(x) -> Stream`
-  - `pack_stream(tree) -> Stream`, `unpack_stream(stream, spec, *, name='') -> Any`
+  - `pack_stream(tree) -> Stream`,
+    `unpack_stream(stream, spec, *, name='') -> Any` (defers Stage-1 thunk
+    resolution for integer and non-empty container specs so forward references
+    in `psyre_equations()` resolve at finalization)
 - **Buffer data structure & shared FIFO kernel**:
   - `class RingBuffer(size: int = 1)` with `enqueue(val)` / `dequeue() -> Any`
     (aliases `pull` / `push`) and `is_empty -> bool`
@@ -120,5 +123,5 @@ the shared stateful kernels is a never-taken pointer-identity check (`O(1)`):
 ## See Also
 
 - [`psyre.sync_primitives`](sync_primitives.md) and [`psyre.async_primitives`](async_primitives.md) — The 5 timing-specific primitive kernels for `Timing.SYNC` and `Timing.ASYNC`
-- [`psyre.jax.transforms`](jax_transforms.md) — JAX-tagged `pack_stream` / `unpack_stream`
+- [`psyre.jax.transforms`](jax_transforms.md) — JAX transformations and `pack_stream` / `unpack_stream` delegation
 - [`psyre.payload`](payload.md#pytree-registration--call-plans) — `PyTreeSpec` and `compile_pytree_spec`

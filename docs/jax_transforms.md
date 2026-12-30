@@ -60,15 +60,21 @@ Each transformed call emits a single JAX-tagged node whose output stays a single
 `Stream` carrying its PyTree payload (aside from top-level tuple `nout`, such as
 `nout=2` for `value_and_grad` and `grad(..., has_aux=True)`):
 
-- `pack_stream(tree)` flattens with `jax.tree_util` and bundles a PyTree of
-  `Stream`s into one JAX-tagged `Stream`.
-- `unpack_stream(stream, spec)` projects a `Stream` carrying an `n`-tuple
-  (`spec: int`, verifying `len == spec` on eager calls) or a PyTree
-  (`spec: PyTreeDef` or example tree) into static integer `Stream.__getitem__`
-  projections (over a JAX-tagged flatten node for PyTree specs) that fuse
-  cleanly under [`fuse_jit_islands`](jax_jit.md). Core
-  [`psyre.pack_stream`](common_primitives.md) and `psyre.unpack_stream` also
-  fuse when wired to JAX-tagged nodes.
+- `pack_stream(tree)` validates that no leaf is an unregistered `jax.tree_util`
+  PyTree (including purely static and zero-leaf ones; custom classes must be
+  bridged via [`register_jax_pytree`](jax.md#pytree-bridging-register_jax_pytree)
+  matching `psyre.jax.lift`), returns `tree` unchanged when it has no dynamic
+  leaves, and otherwise delegates to core
+  [`psyre.pack_stream`](common_primitives.md).
+- `unpack_stream(stream, spec)` projects a `Stream` (or eager value) carrying
+  an `n`-tuple (`spec: int`, verifying `len == spec` on eager calls) or a
+  PyTree (`spec: PyTreeSpec`, `PyTreeDef`, or example tree), delegating dynamic
+  calls to core [`psyre.unpack_stream`](common_primitives.md). Matching core
+  `PyTreeSpec`, `None` is treated as a leaf (a `PyTreeDef` containing `None` or
+  an unregistered JAX PyTree in either a `PyTreeDef` or an example-tree spec
+  raises `TypeError` on both eager and dynamic calls). Both `pack_stream` and
+  `unpack_stream` fuse under [`fuse_jit_islands`](jax_jit.md) when their inputs
+  are provably JAX-compatible.
 
 For stateful, cyclic, or clocked Psyre subgraphs (`fby`, `match`, `automaton`,
 `reset`), use structural Stage-1 [`batch_streams`](#public-api-reference).

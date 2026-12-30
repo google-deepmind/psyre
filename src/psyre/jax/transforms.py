@@ -37,6 +37,8 @@ from psyre.common import (
     emit_comb_node,
     is_step_of,
     make_comb_step_func,
+    pack_stream as _core_pack_stream,
+    unpack_stream as _core_unpack_stream,
     validate_positive_int,
 )
 from psyre.graph import Graph, Node, map_output_leaves
@@ -61,13 +63,14 @@ from psyre.lifting import (
     read_wrapper_nout_spec,
 )
 from psyre.payload import (
+    PyTreeSpec,
+    compile_pytree_spec,
     is_array_object,
     is_callable_target,
     is_dynamic_leaf,
     is_int_axis,
     is_numpy_scalar,
     materialize_comb_call,
-    partition_comb_args,
 )
 from psyre.stream import Stream
 
@@ -184,60 +187,52 @@ def unpack_struct(
   return tuple(field(stream, f, name=f'{prefix}{f}') for f in field_names)
 
 
-@functools.lru_cache(maxsize=128)
-def _make_unflatten_step(treedef: Any) -> Callable[..., Any]:
-  def _unflatten(*leaves: Any) -> Any:
-    return treedef.unflatten(leaves)
-
-  _unflatten.__name__ = 'pack_stream'
-  return make_jax_step_func(_unflatten, name='pack_stream', pure=True)
+def _reject_unregistered_jax_pytree(leaf: Any, caller: str) -> None:
+  """Raises `TypeError` if `leaf` is an unregistered `jax.tree_util` PyTree."""
+  if leaf is None:
+    return
+  children, _ = jax.tree_util.tree_flatten(
+      leaf, is_leaf=lambda x: x is not leaf
+  )
+  if len(children) != 1 or children[0] is not leaf:
+    raise TypeError(
+        f'{caller} cannot flatten unregistered JAX PyTree '
+        f'{type(leaf).__name__!r}; call psyre.jax.register_jax_pytree() '
+        'first.'
+    )
 
 
 def pack_stream(tree: Any, *, name: str = '') -> Any:
-  """Packs a PyTree of `Stream`s into a single JAX-tagged `Stream`."""
-  leaves, treedef = jax.tree_util.tree_flatten(tree, is_leaf=is_dynamic_leaf)
-  if not any(is_dynamic_leaf(leaf) for leaf in leaves):
+  """Packs a PyTree of `Stream`s into a single `Stream` (eager if static)."""
+  has_dyn = False
+  for leaf in compile_pytree_spec(tree).flatten_up_to(tree):
+    if is_dynamic_leaf(leaf):
+      has_dyn = True
+    else:
+      _reject_unregistered_jax_pytree(leaf, 'pack_stream')
+  if not has_dyn:
     return tree
-  dyn_inputs, node_kwargs = partition_comb_args(
-      tuple(leaves), {}, static_literals=True
-  )
-  return emit_comb_node(
-      _make_unflatten_step(treedef),
-      dyn_inputs,
-      node_kwargs,
-      name=name or 'pack_stream',
-  )
-
-
-@functools.lru_cache(maxsize=128)
-def _make_flatten_step(treedef: Any) -> Callable[..., Any]:
-  def _flatten(val: Any) -> Any:
-    leaves = treedef.flatten_up_to(val)
-    return leaves[0] if len(leaves) == 1 else tuple(leaves)
-
-  _flatten.__name__ = 'unpack_stream'
-  return make_jax_step_func(_flatten, name='unpack_stream', pure=True)
+  return _core_pack_stream(tree, name=name or 'pack_stream')
 
 
 def unpack_stream(stream: Any, spec: Any, *, name: str = '') -> Any:
-  """Unpacks a `Stream` carrying a tuple or PyTree into projected `Stream`s.
+  """Unpacks a `Stream` (or eager value) carrying a tuple or PyTree.
 
-  Emits static integer `Stream.__getitem__` projections (over a JAX-tagged
-  flatten node for PyTree specs) so `fuse_jit_islands` fuses across them
-  cleanly.
+  Delegates dynamic calls to core `psyre.unpack_stream`, which fuses under
+  `fuse_jit_islands` when its input is JAX-compatible. Custom `jax.tree_util`
+  PyTree classes must be registered via `register_jax_pytree`, and `None` is
+  treated as a leaf (matching core `PyTreeSpec`).
 
   Args:
-    stream: Input `Stream` (or eager tuple/PyTree outside Stage 1).
-    spec: Positive `int` tuple arity, `jax.tree_util.PyTreeDef`, or example
-      PyTree whose structure (treating `Stream`/thunks as leaves) defines the
-      projected output layout.
+    stream: Input `Stream`, Stage-1 thunk, or eager tuple/PyTree.
+    spec: Positive `int` tuple arity, `PyTreeSpec`, `jax.tree_util.PyTreeDef`,
+      or example PyTree whose structure defines the projected output layout.
     name: Optional Stage-1 node name prefix.
 
   Returns:
     Tuple or PyTree of projected `Stream`s (or eager value when `stream` is not
     dynamic).
   """
-  label = name or 'unpack_stream'
   if is_int_axis(spec):
     validate_positive_int(spec, 'unpack_stream spec')
     if not is_dynamic_leaf(stream):
@@ -247,24 +242,27 @@ def unpack_stream(stream: Any, spec: Any, *, name: str = '') -> Any:
             f'unpack_stream expected {spec} elements, got {len(res)}.'
         )
       return res
-    return tuple(
-        Stream.__getitem__(stream, i, name=f'{label}[{i}]')
-        for i in range(spec)
-    )
-  treedef = (
-      spec
-      if isinstance(spec, jax.tree_util.PyTreeDef)
-      else jax.tree_util.tree_structure(spec, is_leaf=is_dynamic_leaf)
-  )
+    return _core_unpack_stream(stream, spec, name=name or 'unpack_stream')
+  if isinstance(spec, jax.tree_util.PyTreeDef):
+    marker = object()
+    example = spec.unflatten((marker,) * spec.num_leaves)
+    tree_spec = compile_pytree_spec(example)
+    leaves = tree_spec.flatten_up_to(example)
+    if len(leaves) != spec.num_leaves or any(v is not marker for v in leaves):
+      raise TypeError(
+          'unpack_stream PyTreeDef does not match core PyTreeSpec (register '
+          'custom JAX PyTrees via register_jax_pytree(), and note core '
+          'PyTreeSpec treats None as a leaf).'
+      )
+  elif isinstance(spec, PyTreeSpec):
+    tree_spec = spec
+  else:
+    tree_spec = compile_pytree_spec(spec)
+    for leaf in tree_spec.flatten_up_to(spec):
+      _reject_unregistered_jax_pytree(leaf, 'unpack_stream')
   if not is_dynamic_leaf(stream):
-    return treedef.unflatten(treedef.flatten_up_to(stream))
-  n_leaves = treedef.num_leaves
-  if n_leaves == 0:
-    return treedef.unflatten(())
-  emitted = emit_comb_node(
-      _make_flatten_step(treedef), (stream,), {}, name=label, nout=n_leaves
-  )
-  return treedef.unflatten((emitted,) if n_leaves == 1 else emitted)
+    return tree_spec.unflatten(tree_spec.flatten_up_to(stream))
+  return _core_unpack_stream(stream, tree_spec, name=name)
 
 
 def lift_transform(

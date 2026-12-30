@@ -40,6 +40,7 @@ from psyre.automaton import automaton, state, until
 from psyre.builder import build_graph
 from psyre.common import Timing, fby, psyre_comb, psyre_sequ
 from psyre.equations import psyre_equations
+from psyre.payload import compile_pytree_spec
 from psyre.scheduler import Scheduler
 from psyre.stream import Stream
 
@@ -547,7 +548,9 @@ class JaxTransformsTest(absltest.TestCase):
       with self.assertRaisesRegex(TypeError, pat):
         srjax.vmap(bad_fn)  # type: ignore[arg-type]
 
-    # `pack_stream` handles jax.tree_util-only PyTrees and deduplicates via CSE.
+    # `pack_stream` / `unpack_stream` delegate to core for registered JAX
+    # PyTrees (with CSE and `PyTreeDef` support) and reject unregistered ones.
+    @srjax.register_jax_pytree
     @jax.tree_util.register_pytree_node_class
     class _JaxBox:
 
@@ -562,14 +565,80 @@ class JaxTransformsTest(absltest.TestCase):
         del aux
         return cls(*children)
 
+    @jax.tree_util.register_pytree_node_class
+    class _UnregBox(_JaxBox):
+      pass
+
+    @jax.tree_util.register_pytree_node_class
+    class _UnregEmpty:
+
+      def tree_flatten(self):
+        return (), None
+
+      @classmethod
+      def tree_unflatten(cls, aux, children):
+        del aux, children
+        return cls()
+
+    box_def = jax.tree_util.tree_structure(_JaxBox(0))
+    box_spec = compile_pytree_spec(_JaxBox(0))
+
+    # Static `pack_stream` returns eager tree unchanged without Stage 1.
+    self.assertEqual(
+        srjax.pack_stream({'a': 1, 'b': None}), {'a': 1, 'b': None}
+    )
+
     def pack_prog():
       s = Stream([jnp.array(1.0, jnp.float32)])
-      return srjax.pack_stream(_JaxBox(s)), srjax.pack_stream(_JaxBox(s))
+      p0 = srjax.pack_stream(_JaxBox(s))
+      p1 = srjax.pack_stream(_JaxBox(s))
+      p_named = srjax.pack_stream((s, None), name='custom_pack')
+      u_def = srjax.unpack_stream(p0, box_def).v
+      u_spec = srjax.unpack_stream(p0, box_spec).v
+      u_none, _ = srjax.unpack_stream(p_named, (0, None))
+      u_int0, _ = srjax.unpack_stream(p_named, 2)
+      _, u_int_named = srjax.unpack_stream(p_named, 2, name='custom_u')
+      return p0, p1, p_named, u_def, u_spec, u_none, u_int0, u_int_named
 
     g_pack = build_graph(pack_prog, optimize=True)
     self.assertIs(g_pack.output[0], g_pack.output[1])
+    for idx, expected in (
+        (0, 'pack_stream'),
+        (2, 'custom_pack'),
+        (6, 'unpack_stream[0]'),
+        (7, 'custom_u[1]'),
+    ):
+      prod = g_pack.producer(g_pack.output[idx])
+      assert prod is not None
+      self.assertEqual(prod.name, expected)
     out_p = Scheduler.run_graph(g_pack, horizon=1)
     np.testing.assert_allclose(out_p[0][0].v, 1.0)
+    np.testing.assert_allclose(out_p[3][0], 1.0)
+    np.testing.assert_allclose(out_p[4][0], 1.0)
+    np.testing.assert_allclose(out_p[5][0], 1.0)
+    np.testing.assert_allclose(out_p[6][0], 1.0)
+
+    for bad_tree in (
+        _UnregBox(1),
+        _UnregBox(Stream([1.0])),
+        (Stream([1.0]), _UnregBox(Stream([2.0]))),
+        _UnregEmpty(),
+    ):
+      with self.assertRaisesRegex(TypeError, 'register_jax_pytree'):
+        build_graph(lambda t=bad_tree: srjax.pack_stream(t))
+    for bad_spec in (_UnregBox(0), (0, _UnregBox(0)), _UnregEmpty()):
+      with self.assertRaisesRegex(TypeError, 'register_jax_pytree'):
+        srjax.unpack_stream(123, bad_spec)
+      with self.assertRaisesRegex(TypeError, 'register_jax_pytree'):
+        build_graph(
+            lambda sp=bad_spec: srjax.unpack_stream(Stream([1.0]), sp)
+        )
+    for bad_def in (
+        jax.tree_util.tree_structure(_UnregBox(0)),
+        jax.tree_util.tree_structure((0, None)),
+    ):
+      with self.assertRaisesRegex(TypeError, 'PyTreeSpec'):
+        srjax.unpack_stream(Stream([1.0]), bad_def)
 
     # `unpack_stream` validates length on eager int spec and preserves
     # `_psyre_allow_literal_stream` on `psyre_equations()` forward refs.
@@ -579,12 +648,14 @@ class JaxTransformsTest(absltest.TestCase):
 
       class _:
         a, b = srjax.unpack_stream(pair, 2)  # pylint: disable=used-before-assignment
+        d_out = srjax.unpack_stream(bundle, {'x': 0, 'y': 0})  # pylint: disable=used-before-assignment
         pair = (1.0, 2.0)
-        __output__ = (a, b)
+        bundle = {'x': 3.0, 'y': 4.0}
+        __output__ = (a, b, d_out['x'], d_out['y'])
 
     self.assertEqual(
         Scheduler.run_graph(eq_unpack.graph, horizon=2),
-        ([1.0, 1.0], [2.0, 2.0]),
+        ([1.0, 1.0], [2.0, 2.0], [3.0, 3.0], [4.0, 4.0]),
     )
 
     # `rewrite_dtype` handles `conv_general_dilated` positional `None` at idx 10
