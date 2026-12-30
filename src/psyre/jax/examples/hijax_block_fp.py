@@ -26,7 +26,7 @@ Defines two custom `jax.experimental.hijax` types without touching private
 
 Demonstrates three reactive Psyre circuits:
 1. `build_block_fp_filter`: multi-clock `match`/`case` + `fby` + `reset`
-   block-FP filter with `make_hijax_namespace` and `fuse_jit_islands` /
+   block-FP filter with `make_jax_namespace` and `fuse_jit_islands` /
    `jit_graph`.
 2. `build_ste_online_adapt`: online STE weight adaptation across ticks using
    `psyre.jax.value_and_grad` through `BlockFloat` quantization with `reset`.
@@ -421,7 +421,7 @@ def mask_packet(pkt: PackedPacket, gain: int = 1) -> PackedPacket:
   return _MakePacketPrim(gated, pkt.tag, pkt.valid)(gated, pkt.tag, pkt.valid)
 
 
-# External HiJAX module lifted onto Psyre Streams via `make_hijax_namespace`.
+# External HiJAX module lifted onto Psyre Streams via `make_jax_namespace`.
 _HIJAX_OPS_MODULE = types.SimpleNamespace(
     __name__='block_fp',
     BlockFloat=BlockFloat,
@@ -434,7 +434,7 @@ _HIJAX_OPS_MODULE = types.SimpleNamespace(
     make_packet=make_packet,
     mask_packet=mask_packet,
 )
-bfp = srjax.make_hijax_namespace(_HIJAX_OPS_MODULE, label='block_fp')
+bfp = srjax.make_jax_namespace(_HIJAX_OPS_MODULE, label='block_fp')
 
 
 # ---------------------------------------------------------------------------

@@ -17,7 +17,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
 import functools
-import operator
 import types
 from typing import Any
 
@@ -48,9 +47,10 @@ from psyre.lifting import (
     ARRAY_LINALG_NOUT,
     LiftedNamespace,
     NoutSpec,
-    attach_wrapper_meta as _attach_wrapper_meta,
+    attach_wrapper_meta,
     collect_attr_ids,
     merge_wrapper_static_args,
+    read_wrapper_nout_spec,
     resolve_nout,
 )
 from psyre.payload import (
@@ -175,62 +175,25 @@ def unwrap_jax_fn(
   return raw_fn, is_pure
 
 
-def read_wrapper_nout_spec(fn: Any) -> NoutSpec | None:
-  """Returns the attached static `nout` int or resolver on `fn`, if any."""
-  nout = getattr(fn, '_psyre_nout', None)
-  if nout is not None:
-    return nout
-  return getattr(fn, '_psyre_nout_resolver', None)
-
-
-def attach_wrapper_meta(
-    wrapper: Any,
-    *,
-    inst_func: Callable[..., Any],
-    step_func: Callable[..., Any] | None = None,
-    pure: bool = True,
-    primitive: Any = None,
-    static_argnums: frozenset[int] = frozenset(),
-    static_argnames: frozenset[str] = frozenset(),
-    nout_spec: NoutSpec | None = None,
-) -> Any:
-  """Attaches canonical Psyre lifting metadata onto a JAX wrapper callable."""
-  return _attach_wrapper_meta(
-      wrapper,
-      inst_func=inst_func,
-      step_func=step_func,
-      pure=pure,
-      static_argnums=static_argnums,
-      static_argnames=static_argnames,
-      nout_spec=nout_spec,
-      extra_attrs={BACKEND_ATTR: True, PRIMITIVE_ATTR: primitive},
-  )
-
-
-def get_primitive(obj: Any) -> Any:
-  """Returns the attached JAX `Primitive` metadata on `obj`, or `None`."""
+def _get_meta_attr(obj: Any, attr: str) -> Any:
   for holder in (
       obj,
       getattr(obj, 'step_func', None),
       getattr(obj, '_psyre_step_func', None),
   ):
-    if holder is not None:
-      prim = getattr(holder, PRIMITIVE_ATTR, None)
-      if prim is not None:
-        return prim
+    if holder is not None and (val := getattr(holder, attr, None)) is not None:
+      return val
   return None
+
+
+def get_primitive(obj: Any) -> Any:
+  """Returns the attached JAX `Primitive` metadata on `obj`, or `None`."""
+  return _get_meta_attr(obj, PRIMITIVE_ATTR)
 
 
 def is_jax_step_func(obj: Any) -> bool:
   """Returns True when `obj` is a `Node`, wrapper, or `step_func` from JAX."""
-  return any(
-      bool(holder is not None and getattr(holder, BACKEND_ATTR, False))
-      for holder in (
-          obj,
-          getattr(obj, 'step_func', None),
-          getattr(obj, '_psyre_step_func', None),
-      )
-  )
+  return bool(_get_meta_attr(obj, BACKEND_ATTR))
 
 
 def make_jax_step_func(
@@ -251,47 +214,6 @@ def make_jax_step_func(
   if primitive is not None:
     setattr(step_func, PRIMITIVE_ATTR, primitive)
   return step_func
-
-
-@functools.lru_cache(maxsize=128)
-def make_proj_step_func(
-    index: int, *, jax_tagged: bool = True
-) -> Callable[..., Any]:
-  """Returns a cached tuple-projection `step_func` for multi-output nodes."""
-  def _proj(bundle: Any) -> Any:
-    return operator.getitem(bundle, index)
-
-  label = f'jax_out_{index}' if jax_tagged else f'island_out_{index}'
-  _proj.__name__ = label
-  if jax_tagged:
-    return make_jax_step_func(_proj, name=label)
-  # Non-JAX-tagged projection keeps multi-exit `fuse_jit_islands` idempotent.
-  return make_comb_step_func(_proj, name=label)
-
-
-def emit_jax_comb_node(
-    step_func: Callable[..., Any],
-    dyn_inputs: tuple[Any, ...],
-    node_kwargs: Mapping[str, Any],
-    *,
-    name: str,
-    nout: int = 1,
-) -> Any:
-  """Emits a JAX combinational node, unpacking `nout > 1` via JAX projections."""
-  raw_out = emit_comb_node(
-      step_func, dyn_inputs, node_kwargs, name=name, nout=1
-  )
-  if nout <= 1:
-    return raw_out
-  return tuple(
-      emit_comb_node(
-          make_proj_step_func(i, jax_tagged=True),
-          (raw_out,),
-          {},
-          name=f'{name}[{i}]',
-      )
-      for i in range(nout)
-  )
 
 
 def lift(
@@ -430,7 +352,7 @@ def lift_with_nout_spec(
           'psyre.jax.to_jax(...) or psyre.jax.stack_streams(...) instead.'
       )
     out_arity = resolve_nout(nout_spec, args, clean_kwargs)
-    return emit_jax_comb_node(
+    return emit_comb_node(
         step_func, dyn_inputs, node_kwargs, name=op_name, nout=out_arity
     )
 
@@ -445,10 +367,10 @@ def lift_with_nout_spec(
       inst_func=raw_fn,
       step_func=step_func,
       pure=is_pure,
-      primitive=primitive,
       static_argnums=argnums,
       static_argnames=argnames,
       nout_spec=nout_spec,
+      extra_attrs={BACKEND_ATTR: True, PRIMITIVE_ATTR: primitive},
   )
 
 
@@ -465,7 +387,28 @@ def make_jax_namespace(
     rejected: frozenset[str] = _REJECTED_IMPURE_NAMES,
     pure: bool | None = True,
 ) -> LiftedNamespace:
-  """Constructs a lazy `LiftedNamespace` lifting a JAX module/submodule."""
+  """Constructs a lazy `LiftedNamespace` lifting a JAX or HiJAX module.
+
+  Preserves classes/types (such as `HiType` subclasses and record schemas)
+  verbatim for annotations while lifting functions and `HiPrim` instances into
+  JAX-tagged nodes eligible for `optimize_graph` CSE and `fuse_jit_islands`
+  (forcing `pure=False` on `HiPrim`s with non-empty `effects`).
+
+  Args:
+    module: Python module (or object) exposing JAX/HiJAX callables, `HiPrim`s,
+      and/or `HiType` classes.
+    label: Optional display label (defaults to `module.__name__`, or `'jax'`
+      for objects without `__name__`).
+    primitives: Optional mapping of attribute names to primitive objects.
+    multi_output: Optional mapping of attribute names to output-arity specs.
+    higher_order: Optional higher-order static argument specifications.
+    submodules: Optional pre-lifted child namespaces.
+    rejected: Attribute names rejected as impure or unsupported.
+    pure: Default purity for lifted callables without `HiPrim.effects`.
+
+  Returns:
+    A `LiftedNamespace` proxying `module` onto Psyre `Stream`s.
+  """
   prim_map = dict(primitives or {})
   nout_map = dict(multi_output or {})
   ho_map = dict(higher_order or {})
@@ -493,7 +436,7 @@ def make_jax_namespace(
 
   return LiftedNamespace(
       module,
-      label,
+      label or getattr(module, '__name__', 'jax'),
       wrap_attr=_wrap,
       submodules=submodules,
       rejected=rejected,
@@ -504,52 +447,6 @@ def make_jax_namespace(
   )
 
 
-def make_hijax_namespace(
-    module: types.ModuleType,
-    label: str = '',
-    *,
-    pure: bool = True,
-    primitives: Mapping[str, Any] | None = None,
-    multi_output: Mapping[str, NoutSpec] | None = None,
-    higher_order: Mapping[
-        str, tuple[tuple[int, ...], tuple[str, ...]]
-    ] | None = None,
-    submodules: Mapping[str, LiftedNamespace] | None = None,
-    rejected: frozenset[str] = _REJECTED_IMPURE_NAMES,
-) -> LiftedNamespace:
-  """Lifts an external HiJAX module (functions & `HiPrim`s) onto `Stream`s.
-
-  Preserves classes/types (such as `HiType` subclasses and record schemas)
-  verbatim for annotations while lifting module functions and `HiPrim`
-  instances into JAX-tagged nodes eligible for `optimize_graph` CSE and
-  `fuse_jit_islands`.
-
-  Args:
-    module: Python module (or object) exposing HiJAX functions, `HiPrim`s,
-      and/or `HiType` classes.
-    label: Optional display label for the lifted namespace.
-    pure: Default purity for lifted callables without `HiPrim.effects`.
-    primitives: Optional mapping of attribute names to primitive objects.
-    multi_output: Optional mapping of attribute names to output-arity specs.
-    higher_order: Optional higher-order argument specifications.
-    submodules: Optional pre-lifted child namespaces.
-    rejected: Attribute names rejected as impure or unsupported.
-
-  Returns:
-    A `LiftedNamespace` proxying `module` onto Psyre `Stream`s.
-  """
-  return make_jax_namespace(
-      module,
-      label or getattr(module, '__name__', 'hijax'),
-      primitives=primitives,
-      multi_output=multi_output,
-      higher_order=higher_order,
-      submodules=submodules,
-      rejected=rejected,
-      pure=pure,
-  )
-
-
 def _make_converter(
     asarray_fn: Callable[..., Any],
     default_label: str,
@@ -557,26 +454,20 @@ def _make_converter(
     doc: str,
 ) -> Callable[..., Any]:
   """Builds an explicit host/device boundary conversion helper."""
-
-  @functools.lru_cache(maxsize=64)
-  def _cached_step(dtype: Any) -> Callable[..., Any]:
-    def _convert(val: Any) -> Any:
-      return asarray_fn(val, dtype=dtype)
-
-    _convert.__name__ = default_label
-    return step_factory(_convert, name=default_label)
+  step_func = step_factory(asarray_fn, name=default_label)
+  static_dtype = frozenset({'dtype'})
 
   def _convert_stream(
       value: Any, *, dtype: Any = None, name: str = ''
   ) -> Any:
+    kw = {} if dtype is None else {'dtype': dtype}
     dyn_inputs, node_kwargs = partition_comb_args(
-        (value,), {}, static_literals=True
+        (value,), kw, static_argnames=static_dtype, static_literals=True
     )
     if not dyn_inputs:
       return asarray_fn(value, dtype=dtype)
-    label = name or default_label
     return emit_comb_node(
-        _cached_step(dtype), dyn_inputs, node_kwargs, name=label
+        step_func, dyn_inputs, node_kwargs, name=name or default_label
     )
 
   _convert_stream.__name__ = default_label

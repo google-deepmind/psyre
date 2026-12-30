@@ -34,7 +34,7 @@ else:  # pragma: no cover
   plax = None
   srnp = None
 
-from psyre.analysis import check_causality
+from psyre.analysis import CausalityError, check_causality
 from psyre.automaton import automaton, state, until
 from psyre.builder import build_graph
 from psyre.clock import check_clocks
@@ -175,7 +175,7 @@ class PsyreJaxJitTest(absltest.TestCase):
         np.testing.assert_allclose(t_fused[k][t], t_orig[k][t], atol=1e-5)
 
     # `jit_graph` convenience returns the fused `Graph` directly, and re-fusing
-    # a multi-exit island is idempotent (`island_out_*` does not re-wrap).
+    # a multi-exit island is idempotent (exit `__getitem__` does not re-wrap).
     self.assertEqual(len(pjax.jit_graph(orig).nodes), len(fused.nodes))
     _, second_islands = pjax.fuse_jit_islands(fused)
     self.assertEmpty(second_islands)
@@ -572,6 +572,31 @@ class PsyreJaxJitTest(absltest.TestCase):
         (t_got, l_got, tj_got, m_got),
         (['a', 'b'], ['lit', 'lit'], ['a', 'b'], [10, 20]),
     )
+
+    # A multi-output JAX node whose second output feeds a host-scalar test still
+    # fuses its first output projection with downstream JAX ops.
+    def multi_out_selector_prog():
+      x = Stream([jnp.array([3.0, 1.0, 2.0], jnp.float32)])
+      vals, idxs = plax.top_k(x, 2)
+      return pjax.jnp.cos(vals), is_(idxs, None)
+
+    g_mo = build_graph(multi_out_selector_prog, timing=Timing.SYNC)
+    f_mo, mo_islands = pjax.fuse_jit_islands(g_mo)
+    self.assertLen(mo_islands, 1)
+    self.assertEqual(mo_islands[0].num_nodes, 3)
+    mo_cos, mo_is = Scheduler.run_graph(f_mo, horizon=1)
+    np.testing.assert_allclose(mo_cos[0], np.cos([3.0, 2.0]), atol=1e-5)
+    self.assertEqual(mo_is, [False])
+
+    # Cyclic static-int `__getitem__` projections raise `CausalityError`
+    # instead of recursing unboundedly in `_is_core_pack_or_unpack`.
+    def cyclic_getitem_prog():
+      a, _ = pjax.unpack_stream(lambda: a, 2)
+      return a
+
+    g_cyc = build_graph(cyclic_getitem_prog, timing=Timing.SYNC)
+    with self.assertRaises(CausalityError):
+      pjax.fuse_jit_islands(g_cyc)
 
     # `jit` rejects impure JAX ops, host `to_numpy`, and inherits `pure=False`.
     for bad_fn, pat in (

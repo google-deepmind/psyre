@@ -19,7 +19,7 @@ without touching private `jax._src` internals:
 - **`HiPrim` lifting & external namespaces**:
   [`psyre.jax.lift`](jax.md#psyrejaxops-symbols) accepts `HiPrim` instances
   directly (inferring purity from `prim.effects`) and
-  `make_hijax_namespace(module)` lifts external HiJAX modules while leaving
+  `make_jax_namespace(module)` lifts external HiJAX modules while leaving
   `HiType` / record classes untouched for annotations.
 - **Full `fuse_jit_islands` fusion**: `HiType` values, static `HiType`
   constants, `field` / `unpack_struct` projections, and lifted `HiPrim` chains
@@ -45,7 +45,7 @@ All symbols below are re-exported from `psyre.jax`:
   array(s), working around `jax.device_get` skipping atomic `HiType` leaves.
 - `block_until_ready(tree)` — Synchronizes all `jax.Array`s and `HiType`
   component buffers across an arbitrary PyTree.
-- `make_hijax_namespace(module, label='', *, pure=True, ...)` (from
+- `make_jax_namespace(module, label='', *, pure=True, ...)` (from
   `psyre.jax.ops`)
 - `field(stream, attr, *, name='')` /
   `unpack_struct(stream, fields, *, name='')` /

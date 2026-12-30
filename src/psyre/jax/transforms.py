@@ -35,8 +35,7 @@ import jax.numpy as jnp
 from psyre.common import (
     callable_name,
     emit_comb_node,
-    force_thunk,
-    is_thunk,
+    is_step_of,
     make_comb_step_func,
     validate_positive_int,
 )
@@ -49,17 +48,18 @@ from psyre.jax.hijax import (
 )
 from psyre.jax.ops import (
     NON_TRACED_STREAM_OPS,
-    emit_jax_comb_node,
     get_primitive,
     is_jax_step_func,
     isolate_stage1,
     lift_with_nout_spec,
     make_jax_step_func,
-    make_proj_step_func,
-    read_wrapper_nout_spec,
     unwrap_jax_fn,
 )
-from psyre.lifting import make_batch_ops
+from psyre.lifting import (
+    make_batch_ops,
+    merge_wrapper_static_args,
+    read_wrapper_nout_spec,
+)
 from psyre.payload import (
     is_array_object,
     is_callable_target,
@@ -69,6 +69,7 @@ from psyre.payload import (
     materialize_comb_call,
     partition_comb_args,
 )
+from psyre.stream import Stream
 
 # pylint: enable=g-importing-member,g-multiple-import
 
@@ -143,7 +144,7 @@ def field(stream: Any, attr: str, *, name: str = '') -> Any:
     raise ValueError(f'field attr must be a non-empty str, got {attr!r}.')
   if not is_dynamic_leaf(stream):
     return _get_hifield(stream, attr)
-  return emit_jax_comb_node(
+  return emit_comb_node(
       _make_field_step(attr),
       (stream,),
       {},
@@ -179,11 +180,8 @@ def unpack_struct(
     raise ValueError(
         f'unpack_struct fields must be non-empty strings, got {fields!r}.'
     )
-  if not is_dynamic_leaf(stream):
-    return tuple(_get_hifield(stream, f) for f in field_names)
-  target = _memoize_thunk(stream)
   prefix = f'{name}.' if name else ''
-  return tuple(field(target, f, name=f'{prefix}{f}') for f in field_names)
+  return tuple(field(stream, f, name=f'{prefix}{f}') for f in field_names)
 
 
 @functools.lru_cache(maxsize=128)
@@ -203,29 +201,12 @@ def pack_stream(tree: Any, *, name: str = '') -> Any:
   dyn_inputs, node_kwargs = partition_comb_args(
       tuple(leaves), {}, static_literals=True
   )
-  return emit_jax_comb_node(
+  return emit_comb_node(
       _make_unflatten_step(treedef),
       dyn_inputs,
       node_kwargs,
       name=name or 'pack_stream',
   )
-
-
-def _memoize_thunk(stream: Any) -> Any:
-  """Memoizes a Stage-1 thunk while preserving literal-stream metadata."""
-  if not is_thunk(stream):
-    return stream
-  sentinel = object()
-  cached: list[Any] = [sentinel]
-
-  def _once() -> Any:
-    if cached[0] is sentinel:
-      cached[0] = force_thunk(stream)
-    return cached[0]
-
-  if getattr(stream, '_psyre_allow_literal_stream', False):
-    setattr(_once, '_psyre_allow_literal_stream', True)
-  return _once
 
 
 @functools.lru_cache(maxsize=128)
@@ -241,7 +222,9 @@ def _make_flatten_step(treedef: Any) -> Callable[..., Any]:
 def unpack_stream(stream: Any, spec: Any, *, name: str = '') -> Any:
   """Unpacks a `Stream` carrying a tuple or PyTree into projected `Stream`s.
 
-  Emits JAX-tagged projections so `fuse_jit_islands` fuses across them cleanly.
+  Emits static integer `Stream.__getitem__` projections (over a JAX-tagged
+  flatten node for PyTree specs) so `fuse_jit_islands` fuses across them
+  cleanly.
 
   Args:
     stream: Input `Stream` (or eager tuple/PyTree outside Stage 1).
@@ -264,14 +247,8 @@ def unpack_stream(stream: Any, spec: Any, *, name: str = '') -> Any:
             f'unpack_stream expected {spec} elements, got {len(res)}.'
         )
       return res
-    target = _memoize_thunk(stream)
     return tuple(
-        emit_comb_node(
-            make_proj_step_func(i, jax_tagged=True),
-            (target,),
-            {},
-            name=f'{label}[{i}]',
-        )
+        Stream.__getitem__(stream, i, name=f'{label}[{i}]')
         for i in range(spec)
     )
   treedef = (
@@ -284,7 +261,7 @@ def unpack_stream(stream: Any, spec: Any, *, name: str = '') -> Any:
   n_leaves = treedef.num_leaves
   if n_leaves == 0:
     return treedef.unflatten(())
-  emitted = emit_jax_comb_node(
+  emitted = emit_comb_node(
       _make_flatten_step(treedef), (stream,), {}, name=label, nout=n_leaves
   )
   return treedef.unflatten((emitted,) if n_leaves == 1 else emitted)
@@ -335,12 +312,19 @@ def lift_transform(
       if nout is not None
       else (read_wrapper_nout_spec(fn) if inherit_nout else None)
   )
+  raw_argnums = t_kwargs.get('static_argnums')
+  raw_argnames = t_kwargs.get('static_argnames')
+  argnums, argnames = merge_wrapper_static_args(
+      fn,
+      () if raw_argnums is None else raw_argnums,
+      () if raw_argnames is None else raw_argnames,
+  )
   return lift_with_nout_spec(
       transformed,
       pure=is_pure,
       nout_spec=nout_spec,
-      static_argnums=getattr(fn, '_psyre_static_argnums', ()),
-      static_argnames=getattr(fn, '_psyre_static_argnames', ()),
+      static_argnums=argnums,
+      static_argnames=argnames,
       name=node_label,
   )
 
@@ -560,14 +544,16 @@ def _rewrite_graph_nodes(
   prim_names = frozenset(p for p in prim_items if isinstance(p, str))
   prim_objs = frozenset(p for p in prim_items if not isinstance(p, str))
 
+  def _is_stream_op(node: Node) -> bool:
+    return node.is_stream_op() or is_step_of(
+        Stream, '__getitem__', node.step_func
+    )
+
   def _should_rewrite(node: Node) -> bool:
-    if (
-        node.is_stateful
-        or getattr(node.step_func, '_psyre_inst_func', None) is None
-    ):
+    if node.is_stateful or node.comb_func() is None:
       return False
     backend_match = is_jax_step_func(node) or (
-        include_stream_ops and node.is_stream_op()
+        include_stream_ops and _is_stream_op(node)
     )
     if op_filter is None and primitives is None:
       return backend_match
@@ -581,7 +567,8 @@ def _rewrite_graph_nodes(
     )
 
   def _wrap_step(node: Node) -> Callable[..., Any]:
-    raw_fn = getattr(node.step_func, '_psyre_inst_func')
+    raw_fn = node.comb_func()
+    assert raw_fn is not None
     node_kwargs = node.kwargs
     prim = get_primitive(node)
     prim_name = getattr(prim, 'name', '')
@@ -592,7 +579,7 @@ def _rewrite_graph_nodes(
     pref_pos = pref_positions.get(prim_name, pref_positions.get(node.op))
     keep_non_jax = (
         not is_jax_step_func(node)
-        and node.is_stream_op()
+        and _is_stream_op(node)
         and node.op in NON_TRACED_STREAM_OPS
     )
 

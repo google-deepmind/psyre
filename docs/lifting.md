@@ -42,6 +42,7 @@ semantics without duplication.
     `slogdet`, and `svd`.
 - **Arity & axis helpers**:
   - `resolve_nout(spec: NoutSpec | None, args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> int`
+  - `read_wrapper_nout_spec(fn: Any) -> NoutSpec | None`
   - `validate_axis(axis: Any, label: str = 'axis') -> int`
   - `validate_optional_axis(axis: Any, label: str = 'axis') -> int | None`
   - `normalize_arg_axes(axes_spec: Any, num_args: int, label: str = 'in_axes', *, error_cls: type[Exception] = ValueError) -> tuple[Any, ...]`

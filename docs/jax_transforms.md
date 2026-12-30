@@ -64,8 +64,9 @@ Each transformed call emits a single JAX-tagged node whose output stays a single
   `Stream`s into one JAX-tagged `Stream`.
 - `unpack_stream(stream, spec)` projects a `Stream` carrying an `n`-tuple
   (`spec: int`, verifying `len == spec` on eager calls) or a PyTree
-  (`spec: PyTreeDef` or example tree) into JAX-tagged projected `Stream`s that
-  fuse cleanly under [`fuse_jit_islands`](jax_jit.md). Core
+  (`spec: PyTreeDef` or example tree) into static integer `Stream.__getitem__`
+  projections (over a JAX-tagged flatten node for PyTree specs) that fuse
+  cleanly under [`fuse_jit_islands`](jax_jit.md). Core
   [`psyre.pack_stream`](common_primitives.md) and `psyre.unpack_stream` also
   fuse when wired to JAX-tagged nodes.
 

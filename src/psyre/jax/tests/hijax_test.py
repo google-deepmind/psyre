@@ -293,15 +293,20 @@ class PsyreJaxHijaxTest(absltest.TestCase):
     # `block_until_ready` traverses component buffers safely.
     self.assertIs(pjax.block_until_ready({'w': q})['w'], q)
 
-  def test_lift_hiprim_make_hijax_namespace_and_jit_island_fusion(self):
+  def test_lift_hiprim_make_jax_namespace_and_jit_island_fusion(self):
     # Build a synthetic external HiJAX module and lift it via
-    # `make_hijax_namespace`.
+    # `make_jax_namespace`.
     mod = types.ModuleType('fake_hijax_lib')
     mod.QArray = _TestQArray
     mod.quantize = _quantize
     mod.dequantize = _dequantize
     mod.add_q = _add_q
-    lifted_mod = pjax.make_hijax_namespace(mod, 'fake_hijax_lib')
+    lifted_mod = pjax.make_jax_namespace(mod, 'fake_hijax_lib')
+    self.assertIn('fake_hijax_lib', repr(lifted_mod))
+    self.assertIn('fake_hijax_lib', repr(pjax.make_jax_namespace(mod)))
+    self.assertIn(
+        'jax', repr(pjax.make_jax_namespace(types.SimpleNamespace()))
+    )
 
     # Class attributes stay untouched for annotations/isinstance.
     self.assertIs(lifted_mod.QArray, _TestQArray)
@@ -529,7 +534,7 @@ class PsyreJaxHijaxTest(absltest.TestCase):
     self.assertNotAlmostEqual(float(rewr_out[0]), float(orig_out[0]), places=3)
     np.testing.assert_allclose(rewr_out[0], expected_q_sum, atol=1e-5)
 
-  def test_effectful_hiprim_stays_impure_in_make_hijax_namespace(self):
+  def test_effectful_hiprim_stays_impure_in_make_jax_namespace(self):
     q = _quantize(jnp.array([1.0, 2.0, -3.0, 4.0], dtype=jnp.float32))
 
     class _EffectfulScalePrim(_ScaleQPrim):
@@ -538,7 +543,7 @@ class PsyreJaxHijaxTest(absltest.TestCase):
     eff_prim = _EffectfulScalePrim(q, 2.0)
     mod = types.ModuleType('eff_hijax_lib')
     mod.eff_scale = eff_prim
-    lifted = pjax.make_hijax_namespace(mod, 'eff_hijax_lib')
+    lifted = pjax.make_jax_namespace(mod, 'eff_hijax_lib')
 
     def prog():
       qs = Stream([q])

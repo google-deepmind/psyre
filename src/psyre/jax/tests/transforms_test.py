@@ -428,13 +428,16 @@ class JaxTransformsTest(absltest.TestCase):
     )
 
   def test_rewrite_dtype_bfloat16_and_include_stream_ops(self):
+    pair_jit = srjax.jit(lambda x: (x + 1.0, x * 2.0), nout=2)
+
     def prog():
       a = Stream([jnp.array([[1.0, 2.0], [3.0, 4.0]], dtype=jnp.float32)])
       b = Stream([jnp.array([[5.0, 6.0], [7.0, 8.0]], dtype=jnp.float32)])
       dot = srlax.dot_general(
           a, b, dimension_numbers=(((1,), (0,)), ((), ()))
       )
-      return {'dot': dot, 'sin': srjax.jnp.sin(a), 'add': a + b}
+      p0, _ = pair_jit(a)
+      return {'dot': dot, 'sin': srjax.jnp.sin(a), 'add': a + b, 'p0': p0}
 
     orig = build_graph(prog, optimize=False)
     bf16_g = srjax.rewrite_dtype(
@@ -452,10 +455,41 @@ class JaxTransformsTest(absltest.TestCase):
         ops=('__add__',),
         include_stream_ops=True,
     )
+    proj_skip_g = srjax.rewrite_dtype(
+        orig,
+        target_dtype=jnp.bfloat16,
+        ops=('__getitem__',),
+        include_stream_ops=False,
+    )
+    proj_inc_g = srjax.rewrite_dtype(
+        orig,
+        target_dtype=jnp.bfloat16,
+        ops=('__getitem__',),
+        include_stream_ops=True,
+    )
+    def _scale_leaf(v):
+      return v * 10.0 if isinstance(v, jax.Array) else v
+
+    rt_skip_g = srjax.rewrite_types(
+        orig,
+        converter=_scale_leaf,
+        ops=('__getitem__',),
+        include_stream_ops=False,
+    )
+    rt_inc_g = srjax.rewrite_types(
+        orig,
+        converter=_scale_leaf,
+        ops=('__getitem__',),
+        include_stream_ops=True,
+    )
     orig_out = Scheduler.run_graph(orig, horizon=1)
     bf16_out = Scheduler.run_graph(bf16_g, horizon=1)
     f32_out = Scheduler.run_graph(accum_f32_g, horizon=1)
     stream_out = Scheduler.run_graph(stream_g, horizon=1)
+    proj_skip_out = Scheduler.run_graph(proj_skip_g, horizon=1)
+    proj_inc_out = Scheduler.run_graph(proj_inc_g, horizon=1)
+    rt_skip_out = Scheduler.run_graph(rt_skip_g, horizon=1)
+    rt_inc_out = Scheduler.run_graph(rt_inc_g, horizon=1)
 
     self.assertEqual(orig_out['dot'][0].dtype, jnp.float32)
     self.assertEqual(bf16_out['dot'][0].dtype, jnp.bfloat16)
@@ -463,6 +497,14 @@ class JaxTransformsTest(absltest.TestCase):
     self.assertEqual(bf16_out['add'][0].dtype, jnp.float32)
     self.assertEqual(f32_out['dot'][0].dtype, jnp.float32)
     self.assertEqual(stream_out['add'][0].dtype, jnp.bfloat16)
+    self.assertEqual(proj_skip_out['p0'][0].dtype, jnp.float32)
+    self.assertEqual(proj_inc_out['p0'][0].dtype, jnp.bfloat16)
+    np.testing.assert_allclose(rt_skip_out['p0'][0], orig_out['p0'][0])
+    np.testing.assert_allclose(rt_inc_out['p0'][0], orig_out['p0'][0] * 10.0)
+    for rw_g in (proj_inc_g, rt_inc_g):
+      proj_node = rw_g.producer(rw_g.output['p0'])
+      assert proj_node is not None
+      self.assertFalse(srjax.is_jax_step_func(proj_node))
     np.testing.assert_allclose(
         np.asarray(bf16_out['dot'][0], dtype=np.float32),
         np.asarray(orig_out['dot'][0], dtype=np.float32),
@@ -481,6 +523,20 @@ class JaxTransformsTest(absltest.TestCase):
         getattr(relifted, '_psyre_static_argnums', None), frozenset({1})
     )
     self.assertTrue(srjax.is_jax_step_func(srjax.to_jax))
+
+    lt_static = srjax.lift_transform(
+        jax.jit,
+        lambda x, scale, *, bias=0.0: x * scale + bias,
+        static_argnums=(1,),
+        static_argnames=('bias',),
+    )
+    for wrapped in (lt_static, srjax.lift(lt_static)):
+      self.assertEqual(
+          getattr(wrapped, '_psyre_static_argnums', None), frozenset({1})
+      )
+      self.assertEqual(
+          getattr(wrapped, '_psyre_static_argnames', None), frozenset({'bias'})
+      )
 
     # `vmap` error messages say `psyre.jax.vmap` and reject `jax.debug.print`.
     for bad_fn, pat in (

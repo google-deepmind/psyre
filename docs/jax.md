@@ -101,8 +101,9 @@ traces = Scheduler.run(ema_step, horizon=3)
 
 ### Host/Device Boundary Adapters (`to_jax` vs. `to_numpy`)
 
-Both adapters run eagerly on non-streams and LRU-cache per-`dtype` step
-functions (`maxsize=64`) for CSE, with one deliberate tagging difference:
+Both adapters run eagerly on non-streams and reuse a single step function
+passing `dtype` as a static node keyword argument for CSE, with one deliberate
+tagging difference:
 
 - **`to_jax`** uses `make_jax_step_func` (JAX-tagged), so it fuses cleanly into
   downstream [`jax.jit`](jax_jit.md) islands.
@@ -125,7 +126,7 @@ bridge raises `TypeError` instead of recursing infinitely.
 ### `psyre.jax` Package Exports (`__all__`)
 
 - **From `psyre.jax.ops`**: `get_primitive`, `is_jax_step_func`, `lift`,
-  `make_hijax_namespace`, `numpy` (and alias `jnp`), `nn`, `random`, `scipy`,
+  `make_jax_namespace`, `numpy` (and alias `jnp`), `nn`, `random`, `scipy`,
   `register_jax_pytree`, `to_jax`, `to_numpy`.
 - **From [`psyre.lifting`](lifting.md)**: `LiftedNamespace`.
 - **From [`psyre.jax.hijax`](jax_hijax.md)**: `hijax` submodule,
@@ -168,8 +169,7 @@ bridge raises `TypeError` instead of recursing infinitely.
     bridge registering a `jax.tree_util` PyTree class with `psyre.payload`.
   - Shared internal/extension helpers on `psyre.jax.ops`:
     `lift_with_nout_spec`, `make_jax_step_func`, `make_jax_namespace`,
-    `attach_wrapper_meta`, `read_wrapper_nout_spec`, `is_impure_jax_op`,
-    `isolate_stage1`, `unwrap_jax_fn`.
+    `is_impure_jax_op`, `isolate_stage1`, `unwrap_jax_fn`.
 
 ## See Also
 

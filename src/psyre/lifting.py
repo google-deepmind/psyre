@@ -123,6 +123,14 @@ def merge_wrapper_static_args(
   return argnums, argnames
 
 
+def read_wrapper_nout_spec(fn: Any) -> NoutSpec | None:
+  """Returns the attached static `nout` int or resolver on `fn`, if any."""
+  nout = getattr(fn, '_psyre_nout', None)
+  if nout is not None:
+    return nout
+  return getattr(fn, '_psyre_nout_resolver', None)
+
+
 def attach_wrapper_meta(
     wrapper: Any,
     *,

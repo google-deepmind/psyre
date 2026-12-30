@@ -228,11 +228,29 @@ class PsyreJaxTest(absltest.TestCase):
     def prog():
       host = Stream([np.array([1.0, 2.0], dtype=np.float32)])
       dev = pjax.to_jax(host, dtype=jnp.float32)
+      dev_dup = pjax.to_jax(host, dtype=jnp.float32)
+      dev_f16 = pjax.to_jax(host, dtype=jnp.float16, name='custom_jax')
       y = pjax.jnp.square(dev)
       back = pjax.to_numpy(y)
-      return {'dev': dev, 'y': y, 'back': back}
+      return {
+          'dev': dev,
+          'dev_dup': dev_dup,
+          'dev_f16': dev_f16,
+          'y': y,
+          'back': back,
+      }
 
     g = build_graph(prog, optimize=True)
+    self.assertIs(g.output['dev'], g.output['dev_dup'])
+    self.assertIsNot(g.output['dev'], g.output['dev_f16'])
+    for key, expected in (
+        ('dev', 'to_jax'),
+        ('dev_f16', 'custom_jax'),
+        ('back', 'to_numpy'),
+    ):
+      prod = g.producer(g.output[key])
+      assert prod is not None
+      self.assertEqual(prod.name, expected)
     to_np_nodes = [n for n in g.nodes if n.op == 'to_numpy']
     self.assertLen(to_np_nodes, 1)
     # `to_numpy` leaves device islands cleanly (NOT tagged as JAX backend).

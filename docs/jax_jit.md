@@ -32,9 +32,10 @@ traces = Scheduler.run_graph(fused, horizon=2)
 
 ### Lazy `jit`
 
-- Unwraps `raw_fn = unwrap_inst_func(fn)`, inherits static arg specs and
-  `nout_spec`, wraps `jax.jit(raw_fn, **jit_kwargs)`, and delegates to
-  `ops.lift_with_nout_spec`.
+- Merges `static_argnums` / `static_argnames` with any inherited wrapper
+  metadata and delegates to
+  [`transforms.lift_transform`](jax_transforms.md#uniform-pointwise-lifting-lift_transform)
+  with `jax.jit` (preserving `nout_spec` and `require_pure=False`).
 - Dynamic calls emit a single pure JAX-tagged node; calls with zero dynamic
   inputs (or outside Stage 1) execute eagerly.
 - Under `Timing.SYNC`, inactive `Absent` ticks short-circuit in
@@ -42,16 +43,17 @@ traces = Scheduler.run_graph(fused, horizon=2)
 
 ### Convex Same-Clock Island Fusion (`fuse_jit_islands`, `jit_graph`)
 
-- **Eligibility**: Pure, stateless JAX-tagged nodes (`is_jax_step_func`,
-  including JAX-tagged `jax_out_{i}` tuple projections emitted for multi-output
-  JAX ops such as `top_k`, `svd`, `jit(..., nout=...)`, `vmap`, and
-  `value_and_grad`), core [`psyre.pack_stream`](common_primitives.md),
-  `psyre.unpack_stream`, and their static integer projections when connected to
-  JAX-tagged nodes, plus pure kwarg-free `Stream` arithmetic/comparison
-  operators when `include_stream_ops=True` (excluding Python `max`/`min`, which
-  fail tracing on 0-D JAX arrays, and `Stream.__getitem__` outside static
-  `unpack_stream` projections, keeping arbitrary user dict/metadata indexing
-  outside XLA islands). Stateful nodes, reactive and scalar built-in primitives
+- **Eligibility**: Pure, stateless JAX-tagged nodes (`is_jax_step_func`),
+  core [`psyre.pack_stream`](common_primitives.md) and `psyre.unpack_stream`
+  with JAX-compatible inputs, and static integer `Stream.__getitem__`
+  projections (including chained projections) emitted for multi-output JAX ops
+  (such as `top_k`, `svd`, `jit(..., nout=...)`, `vmap`, and `value_and_grad`)
+  or JAX-compatible `pack_stream`/`unpack_stream` nodes, plus pure kwarg-free
+  `Stream` arithmetic/comparison operators when `include_stream_ops=True`
+  (excluding Python `max`/`min`, which fail tracing on 0-D JAX arrays, and
+  other `Stream.__getitem__` calls, keeping arbitrary user dict/metadata
+  indexing outside XLA islands). Stateful nodes, reactive and scalar built-in
+  primitives
   (`fby`, `pre`, `post`, `when`, `whennot`, `merge`, `switch`, `ifthenelse`,
   `is_`, `is_not`, `to_bool`, `to_float`, `to_int`, `buffer`, `current`,
   `morph`, `counter`, `prefix_sum`, `scan`), impure nodes, and host `to_numpy` /
@@ -75,9 +77,9 @@ traces = Scheduler.run_graph(fused, horizon=2)
   `len(cluster) >= min_nodes` containing at least one JAX-tagged node (so pure
   non-JAX `Stream` subgraphs are untouched) and at least one observable exit
   (`graph.output`, `extra_roots`, `ArmScope.cond`, or external consumer).
-  Multi-exit islands emit a `{label}_bundle` super-node followed by
-  non-JAX-tagged `island_out_{i}` projection nodes, keeping `fuse_jit_islands`
-  idempotent.
+  Multi-exit islands emit a `{label}_bundle` super-node followed by standard
+  `Stream.__getitem__` projection nodes; projections directly off an
+  already-fused island are skipped so `fuse_jit_islands` stays idempotent.
 - **Non-destructive reconstruction**: Clones via `graph.clone_streams`, labels
   each super-node with the longest shared hierarchy prefix across its member
   nodes, preserves `check_clocks`, and verifies `check_causality(new_graph)`

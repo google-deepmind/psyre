@@ -34,7 +34,6 @@ from psyre.analysis import causal_node_order, check_causality
 from psyre.clock import Clock, check_clocks
 from psyre.common import (
     Domain,
-    callable_name,
     is_pure_step_func,
     validate_positive_int,
 )
@@ -43,16 +42,13 @@ from psyre.jax.hijax import is_hival
 from psyre.jax.ops import (
     NON_TRACED_STREAM_OPS,
     is_jax_step_func,
-    isolate_stage1,
-    lift_with_nout_spec,
     make_jax_step_func,
-    make_proj_step_func,
-    read_wrapper_nout_spec,
-    unwrap_jax_fn,
 )
+from psyre.jax.transforms import lift_transform
 from psyre.lifting import merge_wrapper_static_args
 from psyre.payload import (
     CALL_PLAN_KWARG,
+    CombCallPlan,
     DynamicSlot,
     is_array_object,
     is_int_axis,
@@ -103,30 +99,22 @@ def jit(
   Returns:
     A lifted callable producing `Stream`s (or a tuple of `nout` `Stream`s).
   """
-  if nout is not None:
-    validate_positive_int(nout, 'psyre.jax.jit nout')
-
-  raw_fn, is_pure = unwrap_jax_fn(fn, label='jit', require_pure=False)
   argnums, argnames = merge_wrapper_static_args(
       fn, static_argnums, static_argnames
   )
-  nout_spec = nout if nout is not None else read_wrapper_nout_spec(fn)
-  scope_name = name or callable_name(raw_fn, 'jit_fn')
-
   jit_fn_kwargs = dict(jit_kwargs)
   if argnums:
     jit_fn_kwargs['static_argnums'] = tuple(sorted(argnums))
   if argnames:
     jit_fn_kwargs['static_argnames'] = tuple(sorted(argnames))
-  jitted_fn = jax.jit(isolate_stage1(raw_fn), **jit_fn_kwargs)
-
-  return lift_with_nout_spec(
-      jitted_fn,
-      pure=is_pure,
-      nout_spec=nout_spec,
-      static_argnums=argnums,
-      static_argnames=argnames,
-      name=f'jit({scope_name})',
+  return lift_transform(
+      jax.jit,
+      fn,
+      label='jit',
+      name=f'jit({name})' if name else '',
+      nout=nout,
+      require_pure=False,
+      **jit_fn_kwargs,
   )
 
 
@@ -253,20 +241,23 @@ def _is_core_pack_or_unpack(
   """Returns True for JAX-safe core `pack_stream`/`unpack_stream` & projs."""
   if node.is_primitive('pack_stream') or _is_core_unpack(node):
     return _is_jax_compatible_stream(graph, node.output, jax_memo)
-  if _is_static_int_getitem(node):
+  seen: set[int] = set()
+  while _is_static_int_getitem(node):
+    if node.id in seen:
+      return False
+    seen.add(node.id)
     src = graph.resolve_stream(node.inputs[0])
+    prod = graph.producer(src)
+    # Skip projections off already-fused islands to keep fusion idempotent.
+    if prod is None or getattr(prod.step_func, '_psyre_jit_island', False):
+      return False
+    if is_jax_step_func(prod):
+      return True
     if src.id in host_scalar_ids:
       return False
-    prod = graph.producer(src)
-    return (
-        prod is not None
-        and (
-            is_jax_step_func(prod)
-            or prod.is_primitive('pack_stream')
-            or _is_core_unpack(prod)
-        )
-        and _is_jax_compatible_stream(graph, src, jax_memo)
-    )
+    if prod.is_primitive('pack_stream') or _is_core_unpack(prod):
+      return _is_jax_compatible_stream(graph, prod.output, jax_memo)
+    node = prod
   return False
 
 
@@ -280,8 +271,8 @@ def _is_island_eligible(
   """Returns True when `node` may be contracted into a `jax.jit` island."""
   if (
       node.is_stateful
+      or node.comb_func() is None
       or not is_pure_step_func(node.step_func)
-      or getattr(node.step_func, '_psyre_inst_func', None) is None
   ):
     return False
   if is_jax_step_func(node):
@@ -464,7 +455,7 @@ def _build_island_evaluator(
   steps = tuple(
       (
           nd.output.id,
-          getattr(nd.step_func, '_psyre_inst_func'),
+          nd.comb_func(),
           tuple(inp.id for inp in nd.inputs),
           dict(nd.kwargs),
       )
@@ -510,6 +501,7 @@ def _add_wired_node(
     arms: Any,
     prefixes: tuple[tuple[str, int], ...],
     node_scopes: tuple[tuple[int, int], ...] = (),
+    kwargs: Mapping[str, Any] | None = None,
 ) -> None:
   """Adds a stateless node to `graph` and wires its input streams."""
   nd = graph.add_node(
@@ -517,7 +509,7 @@ def _add_wired_node(
       name=name,
       output=output,
       step_func=step_func,
-      kwargs={},
+      kwargs=dict(kwargs) if kwargs else {},
       is_stateful=False,
       arms=arms,
       prefixes=prefixes,
@@ -644,14 +636,18 @@ def fuse_jit_islands(
         node_scopes=node_scopes,
     )
     if len(exits) > 1:
+      getitem_step = getattr(Stream.__getitem__, '_psyre_step_func')
       for out_idx, exit_s in enumerate(exits):
         _add_wired_node(
             new_graph,
-            op=f'island_out_{out_idx}',
+            op='__getitem__',
             name=f'{scoped_name}[{out_idx}]',
             output=stream_map[exit_s.id],
-            step_func=make_proj_step_func(out_idx, jax_tagged=False),
+            step_func=getitem_step,
             inputs=(super_out,),
+            kwargs={
+                CALL_PLAN_KWARG: CombCallPlan((DynamicSlot(0), out_idx), ())
+            },
             arms=arms,
             prefixes=prefixes,
             node_scopes=node_scopes,
