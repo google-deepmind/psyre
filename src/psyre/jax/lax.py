@@ -28,14 +28,7 @@ import functools
 import types
 from typing import Any
 
-# pylint: disable=g-import-not-at-top
-try:
-  from jax import lax as _jax_lax
-except ImportError as err:  # pragma: no cover
-  raise ImportError(
-      'psyre.jax.lax requires JAX. Install it with: pip install "psyre[jax]"'
-  ) from err
-
+from jax import lax as _jax_lax
 # pylint: disable=g-importing-member,g-multiple-import
 from psyre.jax.ops import (
     PRIMITIVE_TYPE,
@@ -45,7 +38,7 @@ from psyre.jax.ops import (
 )
 from psyre.lifting import NoutSpec
 
-# pylint: enable=g-import-not-at-top,g-importing-member,g-multiple-import
+# pylint: enable=g-importing-member,g-multiple-import
 
 # Static callable parameter specs for higher-order intra-tick `jax.lax` ops.
 # Because Psyre streams are strictly first-order, these callable arguments are

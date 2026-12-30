@@ -27,11 +27,19 @@ Core `psyre` remains pure stdlib with no JAX or NumPy dependency.
 
 from __future__ import annotations
 
+# pylint: disable=g-import-not-at-top,g-statement-before-imports
 # pylint: disable=g-importing-member,g-multiple-import
+try:
+  import jax as _jax
+  import numpy as _np
+except ImportError as err:  # pragma: no cover
+  raise ImportError(
+      'psyre.jax requires JAX. Install it with: pip install "psyre[jax]"'
+  ) from err
+
 from psyre.jax import hijax
 from psyre.jax import lax
 from psyre.jax.hijax import (
-    HAS_HIJAX,
     HiTypeAdapter,
     block_until_ready,
     get_hitype_adapter,
@@ -79,14 +87,16 @@ from psyre.jax.transforms import (
 )
 from psyre.lifting import LiftedNamespace
 
+# pylint: enable=g-import-not-at-top,g-statement-before-imports
 # pylint: enable=g-importing-member,g-multiple-import
+
+del _jax, _np
 
 # Alias matching canonical `import jax.numpy as jnp` convention.
 jnp = numpy
 
 __all__ = (
     'BatchError',
-    'HAS_HIJAX',
     'HiTypeAdapter',
     'JitIslandInfo',
     'LiftedNamespace',

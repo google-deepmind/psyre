@@ -28,14 +28,7 @@ import dataclasses
 import itertools
 from typing import Any
 
-# pylint: disable=g-import-not-at-top
-try:
-  import jax
-except ImportError as err:  # pragma: no cover
-  raise ImportError(
-      'psyre.jax requires JAX. Install it with: pip install "psyre[jax]"'
-  ) from err
-
+import jax
 # pylint: disable=g-importing-member,g-multiple-import
 from psyre.analysis import causal_node_order, check_causality
 from psyre.clock import Clock, check_clocks
@@ -69,7 +62,7 @@ from psyre.payload import (
 )
 from psyre.stream import Stream
 
-# pylint: enable=g-import-not-at-top,g-importing-member,g-multiple-import
+# pylint: enable=g-importing-member,g-multiple-import
 
 
 @dataclasses.dataclass(frozen=True, slots=True)

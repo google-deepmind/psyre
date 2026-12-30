@@ -29,15 +29,8 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 import functools
 from typing import Any
 
-# pylint: disable=g-import-not-at-top
-try:
-  import jax
-  import jax.numpy as jnp
-except ImportError as err:  # pragma: no cover
-  raise ImportError(
-      'psyre.jax requires JAX. Install it with: pip install "psyre[jax]"'
-  ) from err
-
+import jax
+import jax.numpy as jnp
 # pylint: disable=g-importing-member,g-multiple-import
 from psyre.common import (
     callable_name,
@@ -77,7 +70,7 @@ from psyre.payload import (
     partition_comb_args,
 )
 
-# pylint: enable=g-import-not-at-top,g-importing-member,g-multiple-import
+# pylint: enable=g-importing-member,g-multiple-import
 
 _PREFERRED_DTYPE_OPS = frozenset({
     'dot_general',

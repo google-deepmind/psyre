@@ -40,7 +40,14 @@ else:  # pragma: no cover
 from psyre.automaton import automaton, state, until
 from psyre.builder import build_graph
 from psyre.clock import check_clocks
-from psyre.common import Absent, Timing, fby, ifthenelse, when
+from psyre.common import (
+    Absent,
+    Timing,
+    fby,
+    ifthenelse,
+    make_sequ_step_func,
+    when,
+)
 from psyre.equations import psyre_equations
 from psyre.match import case, match
 from psyre.scheduler import Scheduler
@@ -62,14 +69,11 @@ class PsyreJaxTest(absltest.TestCase):
     self.assertIn('LiftedNamespace', repr(pjax.jnp))
     self.assertIsInstance(pjax.jnp, pjax.LiftedNamespace)
     self.assertIs(plax.get_primitive(plax.add), jax_lax.add_p)
-    if pjax.scipy is not None:
-      res = Scheduler.run(
-          lambda: pjax.scipy.special.logsumexp(
-              Stream([jnp.array([0.0, 0.0])])
-          ),
-          horizon=1,
-      )
-      self.assertAlmostEqual(float(res[0]), float(jnp.log(2.0)), places=5)
+    res = Scheduler.run(
+        lambda: pjax.scipy.special.logsumexp(Stream([jnp.array([0.0, 0.0])])),
+        horizon=1,
+    )
+    self.assertAlmostEqual(float(res[0]), float(jnp.log(2.0)), places=5)
 
   def test_jnp_nn_fft_random_and_multi_output_unpacking(self):
     mat = jnp.array([[4.0, 1.0], [1.0, 3.0]], dtype=jnp.float32)
@@ -168,6 +172,54 @@ class PsyreJaxTest(absltest.TestCase):
     self.assertTrue(pjax.is_jax_step_func(g.nodes[0]))
     self.assertTrue(pjax.is_jax_step_func(pjax.jnp.sin))
 
+    # Uninitialized `empty` / `empty_like` default to `pure=False` (no CSE).
+    for uninit_op in (
+        pjax.jnp.empty,
+        pjax.jnp.empty_like,
+        plax.empty,
+        pjax.lift(jnp.empty_like),
+        pjax.vmap(jnp.empty_like),
+    ):
+      self.assertFalse(getattr(uninit_op, '_psyre_pure', True))
+    g_empty = build_graph(
+        lambda: (
+            (x := Stream([jnp.array([1.0, 2.0])])),
+            pjax.jnp.empty_like(x),
+            pjax.jnp.empty_like(x),
+        )[1:],
+        optimize=True,
+    )
+    self.assertIsNot(g_empty.output[0], g_empty.output[1])
+    self.assertTrue(all(n.is_stateful for n in g_empty.nodes))
+    for fn in (jnp.empty_like, pjax.jnp.empty_like):
+      with self.assertRaisesRegex(TypeError, 'pure instantaneous'):
+        pjax.grad(fn)
+
+    # Explicit `pure=True` overrides default impurity for CSE and `grad`;
+    # wrappers carrying `_psyre_step_func` without `_psyre_pure` stay impure.
+    pure_empty = pjax.lift(jnp.empty_like, pure=True)
+    g_pure_empty = build_graph(
+        lambda: (
+            (x := Stream([jnp.array([1.0, 2.0])])),
+            pure_empty(x),
+            pure_empty(x),
+        )[1:],
+        optimize=True,
+    )
+    self.assertIs(g_pure_empty.output[0], g_pure_empty.output[1])
+    self.assertTrue(callable(pjax.grad(pure_empty)))
+
+    def _step_only_impure(v):
+      return v
+
+    setattr(
+        _step_only_impure,
+        '_psyre_step_func',
+        make_sequ_step_func(lambda v: v),
+    )
+    with self.assertRaisesRegex(TypeError, 'pure instantaneous'):
+      pjax.grad(_step_only_impure)
+
   def test_to_jax_and_to_numpy_boundaries(self):
     # Eager conversions outside Stage 1.
     self.assertIsInstance(pjax.to_jax([1.0, 2.0], dtype=jnp.float32), jax.Array)
@@ -238,12 +290,23 @@ class PsyreJaxTest(absltest.TestCase):
       pjax.lift(jnp.sin, nout=0)
     with self.assertRaises(TypeError):
       pjax.lift(jnp.sin, primitive='not_a_prim')
-    if hasattr(jax.lax, 'infeed'):
-      with self.assertRaises(TypeError):
-        plax.infeed(Stream([1.0]))
 
     with self.assertRaises(TypeError):
       pjax.lift(jax.debug.print)('x={}', Stream([1.0]))
+    with self.assertRaises(TypeError):
+      pjax.lift(jax.debug.log)('x={}', Stream([1.0]))
+    with self.assertRaises(TypeError):
+      pjax.jnp.load(Stream(['unused.npy']))
+    with self.assertRaises(TypeError):
+      pjax.jnp.save('unused.npy', Stream([jnp.array([1.0])]))
+    # `jax.debug.log` is rejected by identity; `jnp.log` stays pure/available.
+    np.testing.assert_allclose(
+        Scheduler.run(
+            lambda: pjax.jnp.log(Stream([jnp.array([1.0, np.e])])), horizon=1
+        )[0],
+        [0.0, 1.0],
+        atol=1e-5,
+    )
 
     # User helper named `io_callback` / taking `out=` is NOT rejected.
     def io_callback(x, out=1.0):

@@ -1,6 +1,7 @@
 # `psyre.jax` & `psyre.jax.ops` *(Optional)*
 
-Optional JAX stream-lifting package (`pip install "psyre[jax]"`) providing
+Optional JAX stream-lifting package (`pip install "psyre[jax]"`, requiring
+`jax>=0.12.2` and `numpy>=2.2.0`) providing
 lifted JAX namespaces (`jnp`, `lax`, `nn`, `random`, `scipy`), JAX backend and
 `Primitive` metadata tagging, explicit host/device converters, PyTree bridging,
 and unified exports for transformations and XLA JIT compilation.
@@ -74,8 +75,9 @@ traces = Scheduler.run(ema_step, horizon=3)
 - `lift` defaults to `pure=None` (matching [`psyre.numpy.lift`](numpy.md#lift)):
   re-lifting an already-lifted wrapper inherits its purity; deterministic
   non-I/O `jax.*` functions (including explicit-key `jax.random`) default to
-  `pure=True`; arbitrary non-JAX user callables default to `pure=False` unless
-  the caller passes `pure=True`.
+  `pure=True`; uninitialized allocation ops (`jnp.empty`, `jnp.empty_like`,
+  `lax.empty`) and arbitrary non-JAX user callables default to `pure=False`
+  unless the caller passes `pure=True`.
 - Zero dynamic inputs execute eagerly and return plain JAX arrays/scalars,
   preserving clock polymorphism for constants (`srjax.jnp.zeros`, `srlax.iota`)
   inside `match` and `automaton` arms.
@@ -86,10 +88,10 @@ traces = Scheduler.run(ema_step, horizon=3)
 
 ### Impure Op, `out=`, and Coercion Guards
 
-- Impure/IO APIs (`breakpoint`, `callback`, `infeed`, `infeed_p`, `io_callback`,
-  `outfeed`, `outfeed_p`, `print`, plus `jax.debug`/`jax.experimental` impure
-  targets matched by object identity) are rejected unconditionally with
-  `TypeError`.
+- Impure/IO APIs (`breakpoint`, `callback`, `io_callback`, `print`, plus
+  `jax.debug.*` callbacks, `jax.experimental.io_callback`, and host I/O
+  functions `jnp.fromfile`/`load`/`save`/`savez` matched by object identity)
+  are rejected unconditionally with `TypeError`.
 - Non-null `out=` kwargs on JAX functions are rejected (`TypeError`), while
   null `out=None` is stripped.
 - `jnp.array`, `jnp.asarray`, and `jnp.asanyarray` run eagerly on non-streams
@@ -125,7 +127,7 @@ bridge raises `TypeError` instead of recursing infinitely.
   `make_hijax_namespace`, `numpy` (and alias `jnp`), `nn`, `random`, `scipy`,
   `register_jax_pytree`, `to_jax`, `to_numpy`.
 - **From [`psyre.lifting`](lifting.md)**: `LiftedNamespace`.
-- **From [`psyre.jax.hijax`](jax_hijax.md)**: `hijax` submodule, `HAS_HIJAX`,
+- **From [`psyre.jax.hijax`](jax_hijax.md)**: `hijax` submodule,
   `HiTypeAdapter`, `is_hitype`, `is_hiprim`, `is_hival`,
   `register_hitype_adapter`, `unregister_hitype_adapter`, `get_hitype_adapter`,
   `to_host`, `block_until_ready`.
@@ -147,7 +149,7 @@ bridge raises `TypeError` instead of recursing infinitely.
     (`ARRAY_LINALG_NOUT`) and `fft`.
   - `nn`: `LiftedNamespace` over `jax.nn`.
   - `random`: `LiftedNamespace` over `jax.random`.
-  - `scipy`: `LiftedNamespace` over `jax.scipy` (or `None` if unavailable).
+  - `scipy`: `LiftedNamespace` over `jax.scipy`.
 - **Functions**:
   - `get_primitive(obj: Any) -> Any`: Returns attached JAX `Primitive` or `None`.
   - `is_jax_step_func(obj: Any) -> bool`: True if `obj` (a `Node`, wrapper, or

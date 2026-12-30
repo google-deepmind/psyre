@@ -13,11 +13,11 @@
 # limitations under the License.
 """Generic HiJAX interoperability for optional `psyre.jax`.
 
-Soft-imports `jax.experimental.hijax` without touching private `jax._src`
-internals so older JAX releases continue working unchanged while newer JAX
-releases with HiJAX (`HiType` / `HiPrim`) work first-class across Psyre
-streams, `psyre.jax.lift`, `stack_streams`, `unstack_stream`, `batch_streams`,
-`vmap`, `grad`, and `fuse_jit_islands` / `jit_graph`.
+Uses `jax.experimental.hijax` (`HiType` / `HiPrim`) and `jax.typeof` without
+touching private `jax._src` internals so custom high-level types work
+first-class across Psyre streams, `psyre.jax.lift`, `stack_streams`,
+`unstack_stream`, `batch_streams`, `vmap`, `grad`, and `fuse_jit_islands` /
+`jit_graph`.
 """
 
 from __future__ import annotations
@@ -27,21 +27,10 @@ import dataclasses
 import types
 from typing import Any
 
-# pylint: disable=g-import-not-at-top
-try:
-  import jax
-  import jax.numpy as jnp
-  import numpy as np
-except ImportError as err:  # pragma: no cover
-  raise ImportError(
-      'psyre.jax requires JAX. Install it with: pip install "psyre[jax]"'
-  ) from err
-
-try:
-  from jax.experimental import hijax as _jax_hijax
-except ImportError:  # pragma: no cover
-  _jax_hijax = None
-
+import jax
+from jax.experimental import hijax as _jax_hijax
+import jax.numpy as jnp
+import numpy as np
 # pylint: disable=g-importing-member,g-multiple-import
 from psyre.payload import (
     BUILTIN_SCALAR_TYPES,
@@ -52,17 +41,7 @@ from psyre.payload import (
     is_thunk_obj,
     register_array_like_predicate,
 )
-# pylint: enable=g-import-not-at-top,g-importing-member,g-multiple-import
-
-_JAX_TYPEOF: Callable[[Any], Any] | None = getattr(jax, 'typeof', None)
-HI_TYPE: type[Any] | None = getattr(_jax_hijax, 'HiType', None)
-HI_PRIM_TYPE: type[Any] | None = getattr(_jax_hijax, 'HiPrim', None)
-HAS_HIJAX: bool = (
-    _jax_hijax is not None
-    and _JAX_TYPEOF is not None
-    and HI_TYPE is not None
-    and HI_PRIM_TYPE is not None
-)
+# pylint: enable=g-importing-member,g-multiple-import
 
 _NON_HIVAL_FAST_TYPES = (
     tuple,
@@ -82,18 +61,16 @@ _NON_HIVAL_FAST_TYPES = (
 
 def is_hitype(obj: Any) -> bool:
   """Returns True when `obj` is an abstract `hijax.HiType` instance."""
-  return bool(HI_TYPE is not None and isinstance(obj, HI_TYPE))
+  return isinstance(obj, _jax_hijax.HiType)
 
 
 def is_hiprim(obj: Any) -> bool:
   """Returns True when `obj` is a `hijax.HiPrim` instance."""
-  return bool(HI_PRIM_TYPE is not None and isinstance(obj, HI_PRIM_TYPE))
+  return isinstance(obj, _jax_hijax.HiPrim)
 
 
 def typeof_hival(val: Any) -> Any | None:
   """Returns `jax.typeof(val)` if `val` is a high-level HiJAX value/tracer."""
-  if not HAS_HIJAX or _JAX_TYPEOF is None:
-    return None
   cls = type(val)
   if (
       cls in BUILTIN_SCALAR_TYPES
@@ -107,7 +84,7 @@ def typeof_hival(val: Any) -> Any | None:
   ):
     return None
   try:
-    aval = _JAX_TYPEOF(val)
+    aval = jax.typeof(val)
   except Exception:  # pylint: disable=broad-exception-caught
     return None
   if getattr(aval, 'is_high', False) and is_hitype(aval):
@@ -196,8 +173,8 @@ def get_hitype_adapter(aval_or_cls: Any) -> HiTypeAdapter | None:
 
 def _resolve_rank_change(
     aval: Any, size: int, axis: int, *, increase: bool
-) -> tuple[Any, Any]:
-  """Resolves `(new_aval, spec)` via `inc_rank`/`dec_rank`."""
+) -> Any:
+  """Resolves the updated abstract value via `inc_rank`/`dec_rank`."""
   method_name = 'inc_rank' if increase else 'dec_rank'
   rank_fn = getattr(aval, method_name, None)
   if rank_fn is None:
@@ -218,7 +195,7 @@ def _resolve_rank_change(
   last_err: Exception | None = None
   for spec in spec_candidates:
     try:
-      return rank_fn(size, spec), spec
+      return rank_fn(size, spec)
     except (
         TypeError,
         ValueError,
@@ -234,69 +211,62 @@ def _resolve_rank_change(
   ) from last_err
 
 
-if HAS_HIJAX:
+class _GenericStackHiPrim(_jax_hijax.HiPrim):
+  """Tracing-safe generic `stack` over lowered `HiType` buffers."""
 
-  class _GenericStackHiPrim(_jax_hijax.HiPrim):  # type: ignore[misc]
-    """Tracing-safe generic `stack` over lowered `HiType` buffers."""
+  def __init__(self, in_avals: tuple[Any, ...], out_aval: Any, axis: int):
+    self.in_avals = in_avals
+    self.out_aval = out_aval
+    self.params = {'axis': axis}
+    super().__init__()
 
-    def __init__(self, in_avals: tuple[Any, ...], out_aval: Any, axis: int):
-      self.in_avals = in_avals
-      self.out_aval = out_aval
-      self.params = {'axis': axis}
-      super().__init__()
+  def expand(self, *hi_vals: Any) -> Any:
+    axis = self.params['axis']
+    lo_lists = [aval.lower_val(v) for aval, v in zip(self.in_avals, hi_vals)]
+    stacked_lo = [
+        stack_hivals(items, axis=axis)
+        if is_hival(items[0])
+        else jnp.stack(items, axis=axis)
+        for items in zip(*lo_lists)
+    ]
+    return self.out_aval.raise_val(*stacked_lo)
 
-    def expand(self, *hi_vals: Any) -> Any:
-      axis = self.params['axis']
-      lo_lists = [
-          aval.lower_val(v) for aval, v in zip(self.in_avals, hi_vals)
-      ]
-      stacked_lo = [
-          stack_hivals(items, axis=axis)
-          if is_hival(items[0])
-          else jnp.stack(items, axis=axis)
-          for items in zip(*lo_lists, strict=True)
-      ]
-      return self.out_aval.raise_val(*stacked_lo)
 
-  class _GenericSliceAxisHiPrim(_jax_hijax.HiPrim):  # type: ignore[misc]
-    """Tracing-safe generic lane extraction along `axis` for `HiType`."""
+class _GenericSliceAxisHiPrim(_jax_hijax.HiPrim):
+  """Tracing-safe generic lane extraction along `axis` for `HiType`."""
 
-    def __init__(
-        self,
-        in_aval: Any,
-        out_aval: Any,
-        *,
-        size: int,
-        axis: int,
-        idx: int,
-    ):
-      self.in_avals = (in_aval,)
-      self.out_aval = out_aval
-      self.params = {'size': size, 'axis': axis, 'idx': idx}
-      super().__init__()
+  def __init__(
+      self,
+      in_aval: Any,
+      out_aval: Any,
+      *,
+      size: int,
+      axis: int,
+      idx: int,
+  ):
+    self.in_avals = (in_aval,)
+    self.out_aval = out_aval
+    self.params = {'size': size, 'axis': axis, 'idx': idx}
+    super().__init__()
 
-    def expand(self, hi_val: Any) -> Any:
-      axis = self.params['axis']
-      size = self.params['size']
-      idx = self.params['idx']
-      lo_vals = self.in_avals[0].lower_val(hi_val)
-      sliced_lo: list[Any] = []
-      for arr in lo_vals:
-        if is_hival(arr):
-          sliced_lo.append(slice_hival_axis(arr, size=size, axis=axis, idx=idx))
-          continue
-        moved = jnp.moveaxis(arr, axis, 0)
-        if moved.shape[0] != size:
-          raise ValueError(
-              f'unstack_stream expected axis {axis} size {size}, got '
-              f'lowered buffer shape {arr.shape}.'
-          )
-        sliced_lo.append(moved[idx])
-      return self.out_aval.raise_val(*sliced_lo)
-
-else:  # pragma: no cover
-  _GenericStackHiPrim = None  # pylint: disable=invalid-name
-  _GenericSliceAxisHiPrim = None  # pylint: disable=invalid-name
+  def expand(self, hi_val: Any) -> Any:
+    axis = self.params['axis']
+    size = self.params['size']
+    idx = self.params['idx']
+    lo_vals = self.in_avals[0].lower_val(hi_val)
+    sliced_lo: list[Any] = []
+    for arr in lo_vals:
+      if is_hival(arr):
+        sliced_lo.append(slice_hival_axis(arr, size=size, axis=axis, idx=idx))
+        continue
+      moved = jnp.moveaxis(arr, axis, 0)
+      if moved.shape[0] != size:
+        raise ValueError(
+            f'unstack_stream expected axis {axis} size {size}, got '
+            f'lowered buffer shape {arr.shape}.'
+        )
+      sliced_lo.append(moved[idx])
+    return self.out_aval.raise_val(*sliced_lo)
 
 
 def _normalize_logical_axis(
@@ -368,18 +338,6 @@ def _check_lo_rank_compat(
       )
 
 
-def _adapter_unstack(
-    adapter: HiTypeAdapter, val: Any, size: int, axis: int
-) -> tuple[Any, ...]:
-  assert adapter.unstack is not None
-  lanes = tuple(adapter.unstack(val, size, axis))
-  if len(lanes) != size:
-    raise ValueError(
-        f'HiType adapter unstack returned {len(lanes)} lanes, expected {size}.'
-    )
-  return lanes
-
-
 def stack_hivals(vals: Sequence[Any], axis: int = 0) -> Any:
   """Stacks a non-empty sequence of `HiType` values/tracers along `axis`."""
   if not vals:
@@ -400,13 +358,12 @@ def stack_hivals(vals: Sequence[Any], axis: int = 0) -> Any:
   if adapter is not None and adapter.stack is not None:
     return adapter.stack(vals, axis)
   norm_axis = _normalize_logical_axis(first_aval, axis, rank_delta=1)
-  out_aval, _ = _resolve_rank_change(
+  out_aval = _resolve_rank_change(
       first_aval, len(vals), norm_axis, increase=True
   )
   _check_lo_rank_compat(
       first_aval, out_aval, len(vals), norm_axis, increase=True
   )
-  assert _GenericStackHiPrim is not None
   return _GenericStackHiPrim(avals, out_aval, norm_axis)(*vals)
 
 
@@ -428,27 +385,19 @@ def slice_hival_axis(val: Any, size: int, axis: int, idx: int) -> Any:
     if adapter.slice_axis is not None:
       return adapter.slice_axis(val, size, axis, idx)
     if adapter.unstack is not None:
-      return _adapter_unstack(adapter, val, size, axis)[idx]
+      lanes = tuple(adapter.unstack(val, size, axis))
+      if len(lanes) != size:
+        raise ValueError(
+            f'HiType adapter unstack returned {len(lanes)} lanes, '
+            f'expected {size}.'
+        )
+      return lanes[idx]
   norm_axis = _normalize_logical_axis(aval, axis, rank_delta=0)
-  out_aval, _ = _resolve_rank_change(aval, size, norm_axis, increase=False)
+  out_aval = _resolve_rank_change(aval, size, norm_axis, increase=False)
   _check_lo_rank_compat(aval, out_aval, size, norm_axis, increase=False)
-  assert _GenericSliceAxisHiPrim is not None
   return _GenericSliceAxisHiPrim(
       aval, out_aval, size=size, axis=norm_axis, idx=idx
   )(val)
-
-
-def unstack_hival(val: Any, size: int, axis: int = 0) -> tuple[Any, ...]:
-  """Unstacks a `HiType` value/tracer into `size` lanes along `axis`."""
-  if size < 1:
-    raise ValueError(f'unstack_hival size must be >= 1, got {size!r}.')
-  aval = typeof_hival(val)
-  if aval is None:
-    raise TypeError(f'Expected a HiType value, got {type(val).__name__}.')
-  adapter = get_hitype_adapter(aval)
-  if adapter is not None and adapter.unstack is not None:
-    return _adapter_unstack(adapter, val, size, axis)
-  return tuple(slice_hival_axis(val, size, axis, i) for i in range(size))
 
 
 def get_field(val: Any, attr: str) -> Any:
@@ -508,5 +457,4 @@ def block_until_ready(tree: Any) -> Any:
   return jax.tree_util.tree_map(_sync_leaf, tree)
 
 
-if HAS_HIJAX:
-  register_array_like_predicate(is_hival)
+register_array_like_predicate(is_hival)

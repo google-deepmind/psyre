@@ -86,8 +86,8 @@ DCE):
 
 ### Impure Op Rejection
 
-Inherits `make_jax_namespace`'s impure blocklist, rejecting `infeed`,
-`infeed_p`, `outfeed`, and `outfeed_p` with `TypeError`.
+Inherits `make_jax_namespace`'s impure blocklist, rejecting impure/IO JAX
+operations with `TypeError`.
 
 ## Public API Reference
 

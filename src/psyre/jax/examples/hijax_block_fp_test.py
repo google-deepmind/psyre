@@ -29,12 +29,9 @@ except ImportError:  # pragma: no cover
 
 if jax is not None:
   from psyre import jax as srjax
-else:  # pragma: no cover
-  srjax = None
-
-if srjax is not None and srjax.HAS_HIJAX:
   from psyre.jax.examples import hijax_block_fp as bfp_ex
 else:  # pragma: no cover
+  srjax = None
   bfp_ex = None
 
 from psyre.clock import check_clocks
@@ -44,7 +41,7 @@ from psyre.trace import present_values
 # pylint: enable=g-import-not-at-top,g-importing-member,g-multiple-import
 
 
-@absltest.skipIf(bfp_ex is None, 'jax.experimental.hijax is not available')
+@absltest.skipIf(bfp_ex is None, 'jax is not installed')
 class HijaxBlockFpExampleTest(absltest.TestCase):
   """Verifies SYNC, ASYNC, eager, and fused XLA parity on HiJAX examples."""
 

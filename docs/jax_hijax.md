@@ -8,12 +8,10 @@ composite array data types on Psyre `Stream`s.
 `psyre.jax.hijax` (all public symbols re-exported from [`psyre.jax`](jax.md))
 enables Psyre `Stream`s, lifting-time transforms, and XLA JIT island fusion to
 carry arbitrary `HiType` values (such as block-floating-point tensors,
-quantized arrays, and bit-packed composite records) without hard-requiring
-`jax.experimental.hijax` or touching private `jax._src` internals:
+quantized arrays, and bit-packed composite records) using the public
+`jax.experimental.hijax` and `jax.typeof` APIs (included in `jax>=0.12.2`)
+without touching private `jax._src` internals:
 
-- **Soft-imported feature gate (`HAS_HIJAX`)**: Older JAX installations without
-  `jax.experimental.hijax` or `jax.typeof` continue to work unchanged with
-  `HAS_HIJAX = False`.
 - **Core payload safety**: Registers `is_hival` with
   [`psyre.payload.register_array_like_predicate`](payload.md) so `HiType` values
   that omit NumPy `.dtype` are still recognized as arrays by `is_array_object`,
@@ -37,8 +35,6 @@ quantized arrays, and bit-packed composite records) without hard-requiring
 
 All symbols below are re-exported from `psyre.jax`:
 
-- `HAS_HIJAX: bool` — True when `jax.experimental.hijax` (`HiType`, `HiPrim`)
-  and `jax.typeof` are available.
 - `is_hitype(obj) -> bool` — True for abstract `HiType` instances.
 - `is_hiprim(obj) -> bool` — True for `HiPrim` instances.
 - `is_hival(val) -> bool` — True for concrete values or tracers of a `HiType`.

@@ -21,17 +21,10 @@ import operator
 import types
 from typing import Any
 
-# pylint: disable=g-import-not-at-top
-try:
-  import jax
-  from jax import lax as _jax_lax
-  import jax.numpy as jnp
-  import numpy as np
-except ImportError as err:  # pragma: no cover
-  raise ImportError(
-      'psyre.jax requires JAX. Install it with: pip install "psyre[jax]"'
-  ) from err
-
+import jax
+from jax import lax as _jax_lax
+import jax.numpy as jnp
+import numpy as np
 # pylint: disable=g-importing-member,g-multiple-import
 from psyre.common import (
     active_builder,
@@ -69,7 +62,7 @@ from psyre.payload import (
     strip_null_out,
 )
 
-# pylint: enable=g-import-not-at-top,g-importing-member,g-multiple-import
+# pylint: enable=g-importing-member,g-multiple-import
 
 BACKEND_ATTR = '_psyre_jax_backend'
 PRIMITIVE_ATTR = '_psyre_jax_primitive'
@@ -82,20 +75,33 @@ NON_TRACED_STREAM_OPS = frozenset({'__getitem__', 'max', 'min'})
 _REJECTED_IMPURE_NAMES = frozenset({
     'breakpoint',
     'callback',
-    'infeed',
-    'infeed_p',
     'io_callback',
-    'outfeed',
-    'outfeed_p',
     'print',
 })
 
 
 _JNP_COERCION_IDS = collect_attr_ids(((jnp, _COERCION_NAMES),))
 _JAX_IMPURE_IDS = collect_attr_ids((
-    (getattr(jax, 'debug', None), ('breakpoint', 'callback', 'print')),
+    (
+        jax.debug,
+        (
+            'breakpoint',
+            'callback',
+            'inspect_array_sharding',
+            'log',
+            'print',
+            'visualize_array_sharding',
+            'visualize_sharding',
+        ),
+    ),
     (getattr(jax, 'experimental', None), ('io_callback',)),
-    (_jax_lax, ('infeed', 'infeed_p', 'outfeed', 'outfeed_p')),
+    (jnp, ('fromfile', 'load', 'save', 'savez')),
+))
+# Uninitialized allocation ops (`jax>=0.11.0`) return nondeterministic buffer
+# contents and therefore default to `pure=False` (no CSE), matching NumPy.
+_UNINITIALIZED_JAX_IDS = collect_attr_ids((
+    (jnp, ('empty', 'empty_like')),
+    (_jax_lax, ('empty', 'empty_like')),
 ))
 
 
@@ -139,11 +145,14 @@ def unwrap_jax_fn(
         f'psyre.jax.{label} only transforms instantaneous pure JAX functions, '
         'not stateful Psyre nodes.'
     )
-  is_pure = not (
-      (step_fn is not None and not is_pure_step_func(step_fn))
-      or (hasattr(fn, '_psyre_pure') and not is_pure_step_func(fn))
-  )
   raw_fn = unwrap_inst_func(fn)
+  if step_fn is not None or hasattr(fn, '_psyre_pure'):
+    is_pure = not (
+        (step_fn is not None and not is_pure_step_func(step_fn))
+        or (hasattr(fn, '_psyre_pure') and not is_pure_step_func(fn))
+    )
+  else:
+    is_pure = id(raw_fn) not in _UNINITIALIZED_JAX_IDS
   if (
       getattr(fn, '_psyre_host_numpy', False)
       or is_from_package(raw_fn, 'numpy')
@@ -382,11 +391,14 @@ def lift_with_nout_spec(
   is_coercion = id(raw_fn) in _JNP_COERCION_IDS
   is_jax_fn = is_from_package(raw_fn, 'jax')
   is_impure_op = is_impure_jax_op(raw_fn)
-  default_pure = (
-      not bool(getattr(raw_fn, 'effects', ()))
-      if raw_is_hiprim
-      else (is_jax_fn and not is_impure_op)
-  )
+  if raw_is_hiprim:
+    default_pure = not bool(getattr(raw_fn, 'effects', ()))
+  else:
+    default_pure = (
+        is_jax_fn
+        and not is_impure_op
+        and id(raw_fn) not in _UNINITIALIZED_JAX_IDS
+    )
   is_pure = resolve_wrapper_purity(fn, pure, default=default_pure)
   step_func = make_jax_step_func(
       raw_fn, name=op_name, pure=is_pure, primitive=primitive
@@ -461,9 +473,13 @@ def make_jax_namespace(
   def _wrap(name: str, attr: Any) -> Any:
     if callable(attr) and not isinstance(attr, type):
       argnums, argnames = ho_map.get(name, ((), ()))
-      attr_pure = (
-          False if is_hiprim(attr) and getattr(attr, 'effects', ()) else pure
-      )
+      if (
+          (is_hiprim(attr) and getattr(attr, 'effects', ()))
+          or id(attr) in _UNINITIALIZED_JAX_IDS
+      ):
+        attr_pure = False
+      else:
+        attr_pure = pure
       return lift_with_nout_spec(
           attr,
           pure=attr_pure,
@@ -663,8 +679,4 @@ numpy = make_jax_namespace(
 )
 nn = make_jax_namespace(jax.nn, 'psyre.jax.nn')
 random = make_jax_namespace(jax.random, 'psyre.jax.random')
-scipy = (
-    make_jax_namespace(jax.scipy, 'psyre.jax.scipy')
-    if hasattr(jax, 'scipy')
-    else None
-)
+scipy = make_jax_namespace(jax.scipy, 'psyre.jax.scipy')

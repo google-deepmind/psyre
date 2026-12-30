@@ -18,7 +18,6 @@ from __future__ import annotations
 import dataclasses
 import types
 from typing import Any
-from unittest import mock
 
 from absl.testing import absltest
 
@@ -60,7 +59,7 @@ from psyre.trace import present_values
 # pylint: enable=g-import-not-at-top,g-importing-member,g-multiple-import
 
 
-if pjax is not None and pjax.HAS_HIJAX:
+if pjax is not None:
 
   @dataclasses.dataclass(frozen=True)
   class _TestQSpec(jhijax.MappingSpec):
@@ -246,10 +245,7 @@ if pjax is not None and pjax.HAS_HIJAX:
     return _AddQPrim(a, b)(a, b)
 
 
-@absltest.skipIf(
-    pjax is None or not pjax.HAS_HIJAX,
-    'jax with jax.experimental.hijax is not available',
-)
+@absltest.skipIf(pjax is None, 'jax is not installed')
 class PsyreJaxHijaxTest(absltest.TestCase):
   """Tests generic HiJAX interop across payload, ops, transforms, and jit."""
 
@@ -257,7 +253,6 @@ class PsyreJaxHijaxTest(absltest.TestCase):
     q = _quantize(jnp.array([1.0, -2.0, 0.5, 4.0], dtype=jnp.float32))
     q_ty = jax.typeof(q)
 
-    self.assertTrue(pjax.HAS_HIJAX)
     self.assertTrue(pjax.is_hitype(q_ty))
     self.assertFalse(pjax.is_hitype(q))
     self.assertTrue(pjax.is_hival(q))
@@ -412,20 +407,39 @@ class PsyreJaxHijaxTest(absltest.TestCase):
     np.testing.assert_allclose(f0[1], [1.0, 2.0, 3.0, 4.0], atol=0.05)
     np.testing.assert_allclose(f1[1], [-1.0, 0.0, 1.0, 2.0], atol=0.05)
 
-    # Custom adapter hooks override generic stack/to_host cleanly.
+    # Custom adapter hooks override generic stack/unstack/to_host cleanly.
     hook_calls = [0]
 
     def _custom_to_host(q_val: _TestQArray) -> np.ndarray:
       hook_calls[0] += 1
       return np.asarray(_dequantize(q_val))
 
-    pjax.register_hitype_adapter(_TestQArrayTy, to_host=_custom_to_host)
+    def _custom_unstack(
+        q_val: _TestQArray, size: int, axis: int
+    ) -> tuple[_TestQArray, ...]:
+      del size, axis
+      return tuple(
+          _TestQArray(q_val.qvalue[i], q_val.scale[i])
+          for i in range(q_val.qvalue.shape[0])
+      )
+
+    pjax.register_hitype_adapter(
+        _TestQArrayTy, to_host=_custom_to_host, unstack=_custom_unstack
+    )
     try:
       q0 = _quantize(jnp.array([1.0, -1.0, 2.0, -2.0], dtype=jnp.float32))
+      q1 = _quantize(jnp.array([3.0, 0.0, -3.0, 1.0], dtype=jnp.float32))
       arr = pjax.to_host(q0)
       self.assertEqual(hook_calls[0], 1)
       self.assertIsInstance(arr, np.ndarray)
       np.testing.assert_allclose(arr, [1.0, -1.0, 2.0, -2.0], atol=0.05)
+      q_pair = pjax.hijax.stack_hivals([q0, q1], axis=0)
+      lane1 = pjax.hijax.slice_hival_axis(q_pair, size=2, axis=0, idx=1)
+      np.testing.assert_allclose(
+          _dequantize(lane1), _dequantize(q1), atol=1e-5
+      )
+      with self.assertRaisesRegex(ValueError, 'expected 3'):
+        pjax.hijax.slice_hival_axis(q_pair, size=3, axis=0, idx=0)
     finally:
       pjax.unregister_hitype_adapter(_TestQArrayTy)
     self.assertIsNone(pjax.get_hitype_adapter(_TestQArrayTy))
@@ -615,17 +629,13 @@ class PsyreJaxHijaxTest(absltest.TestCase):
         np.asarray(out1[0].inner.qvalue), np.asarray(q1.qvalue)
     )
 
-  def test_has_hijax_false_fallback_and_negative_paths(self):
+  def test_plain_array_helpers_and_negative_paths(self):
     q = _quantize(jnp.array([1.0, 2.0, -3.0, 4.0], dtype=jnp.float32))
     q_batch = pjax.hijax.stack_hivals([q, q], axis=0)
 
-    # Fallback when `HAS_HIJAX` is disabled.
-    with mock.patch.object(pjax.hijax, 'HAS_HIJAX', False):
-      self.assertFalse(pjax.hijax.is_hival(q))
-      self.assertIsNone(pjax.hijax.typeof_hival(q))
-      arr = jnp.array([1.0, 2.0], dtype=jnp.float32)
-      np.testing.assert_array_equal(pjax.hijax.to_host(arr), np.asarray(arr))
-      self.assertIs(pjax.hijax.block_until_ready(arr), arr)
+    arr = jnp.array([1.0, 2.0], dtype=jnp.float32)
+    np.testing.assert_array_equal(pjax.hijax.to_host(arr), np.asarray(arr))
+    self.assertIs(pjax.hijax.block_until_ready(arr), arr)
 
     # Negative validation guards across payload, hijax, and transforms.
     with self.assertRaises(TypeError):
@@ -638,8 +648,6 @@ class PsyreJaxHijaxTest(absltest.TestCase):
       pjax.hijax.stack_hivals([q, jnp.zeros((4,), dtype=jnp.float32)])
     with self.assertRaises(TypeError):
       pjax.hijax.stack_hivals([q, q_batch])
-    with self.assertRaises(ValueError):
-      pjax.hijax.unstack_hival(q_batch, size=0)
     with self.assertRaises(ValueError):
       pjax.hijax.slice_hival_axis(q_batch, size=0, axis=0, idx=0)
     with self.assertRaises(IndexError):
