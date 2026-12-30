@@ -55,13 +55,14 @@ from psyre.lifting import (
     ARRAY_LINALG_NOUT,
     LiftedNamespace,
     NoutSpec,
+    attach_wrapper_meta as _attach_wrapper_meta,
+    collect_attr_ids,
+    merge_wrapper_static_args,
     resolve_nout,
 )
 from psyre.payload import (
     is_callable_target,
     is_from_package,
-    normalize_static_argnames,
-    normalize_static_argnums,
     partition_comb_args,
     register_pytree_node,
     reject_out_kwarg,
@@ -90,22 +91,8 @@ _REJECTED_IMPURE_NAMES = frozenset({
 })
 
 
-def _collect_ids(
-    sources: Iterable[tuple[Any, tuple[str, ...]]],
-) -> frozenset[int]:
-  ids: list[int] = []
-  for mod, names in sources:
-    if mod is None:
-      continue
-    for attr_name in names:
-      val = getattr(mod, attr_name, None)
-      if val is not None:
-        ids.append(id(val))
-  return frozenset(ids)
-
-
-_JNP_COERCION_IDS = _collect_ids(((jnp, _COERCION_NAMES),))
-_JAX_IMPURE_IDS = _collect_ids((
+_JNP_COERCION_IDS = collect_attr_ids(((jnp, _COERCION_NAMES),))
+_JAX_IMPURE_IDS = collect_attr_ids((
     (getattr(jax, 'debug', None), ('breakpoint', 'callback', 'print')),
     (getattr(jax, 'experimental', None), ('io_callback',)),
     (_jax_lax, ('infeed', 'infeed_p', 'outfeed', 'outfeed_p')),
@@ -199,22 +186,16 @@ def attach_wrapper_meta(
     nout_spec: NoutSpec | None = None,
 ) -> Any:
   """Attaches canonical Psyre lifting metadata onto a JAX wrapper callable."""
-  if step_func is not None:
-    setattr(wrapper, '_psyre_step_func', step_func)
-  setattr(wrapper, '_psyre_inst_func', inst_func)
-  setattr(wrapper, BACKEND_ATTR, True)
-  setattr(wrapper, '_psyre_pure', bool(pure))
-  if primitive is not None:
-    setattr(wrapper, PRIMITIVE_ATTR, primitive)
-  if static_argnums:
-    setattr(wrapper, '_psyre_static_argnums', static_argnums)
-  if static_argnames:
-    setattr(wrapper, '_psyre_static_argnames', static_argnames)
-  if isinstance(nout_spec, int):
-    setattr(wrapper, '_psyre_nout', nout_spec)
-  elif nout_spec is not None:
-    setattr(wrapper, '_psyre_nout_resolver', nout_spec)
-  return wrapper
+  return _attach_wrapper_meta(
+      wrapper,
+      inst_func=inst_func,
+      step_func=step_func,
+      pure=pure,
+      static_argnums=static_argnums,
+      static_argnames=static_argnames,
+      nout_spec=nout_spec,
+      extra_attrs={BACKEND_ATTR: True, PRIMITIVE_ATTR: primitive},
+  )
 
 
 def get_primitive(obj: Any) -> Any:
@@ -251,7 +232,7 @@ def make_jax_step_func(
     primitive: Any = None,
 ) -> Callable[..., Any]:
   """Builds a JAX-tagged `step_func` (`comb` if pure, `sequ` if impure)."""
-  label = name or getattr(fn, '__name__', 'jax_op')
+  label = name or callable_name(fn) or 'jax_op'
   step_func = (
       make_comb_step_func(fn, name=label)
       if pure
@@ -390,14 +371,12 @@ def lift_with_nout_spec(
   raw_is_hiprim = is_hiprim(raw_fn)
   if raw_is_hiprim and primitive is None:
     primitive = raw_fn
-  argnums = normalize_static_argnums(static_argnums)
-  argnames = normalize_static_argnames(static_argnames)
-  if raw_fn is not fn:
-    argnums = argnums | getattr(fn, '_psyre_static_argnums', frozenset())
-    argnames = argnames | getattr(fn, '_psyre_static_argnames', frozenset())
+  argnums, argnames = merge_wrapper_static_args(
+      fn, static_argnums, static_argnames, inherit=raw_fn is not fn
+  )
   op_name = (
       name
-      or getattr(raw_fn, '__name__', '')
+      or callable_name(raw_fn)
       or (type(raw_fn).__name__ if raw_is_hiprim else 'jax_op')
   )
   is_coercion = id(raw_fn) in _JNP_COERCION_IDS

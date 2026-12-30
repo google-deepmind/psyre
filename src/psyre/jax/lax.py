@@ -24,6 +24,7 @@ under Psyre's strict first-order stream discipline.
 from __future__ import annotations
 
 from collections.abc import Mapping
+import functools
 import types
 from typing import Any
 
@@ -63,14 +64,18 @@ _HIGHER_ORDER_SPECS: dict[str, tuple[tuple[int, ...], tuple[str, ...]]] = {
 }
 
 
-def _lax_qr_nout(args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> int:
+def _bool_kw_nout(
+    args: tuple[Any, ...],
+    kwargs: Mapping[str, Any],
+    *,
+    key: str,
+    default: bool,
+    when_true: int,
+    when_false: int,
+) -> int:
+  """Selects output arity from a boolean kwarg."""
   del args
-  return 3 if bool(kwargs.get('pivoting', False)) else 2
-
-
-def _lax_svd_nout(args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> int:
-  del args
-  return 3 if bool(kwargs.get('compute_uv', True)) else 1
+  return when_true if bool(kwargs.get(key, default)) else when_false
 
 
 def _lax_eig_nout(args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> int:
@@ -78,11 +83,6 @@ def _lax_eig_nout(args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> int:
   left = bool(kwargs.get('compute_left_eigenvectors', True))
   right = bool(kwargs.get('compute_right_eigenvectors', True))
   return 1 + int(left) + int(right)
-
-
-def _lax_schur_nout(args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> int:
-  del args
-  return 2 if bool(kwargs.get('compute_schur_vectors', True)) else 1
 
 
 _LAX_MULTI_OUTPUT: dict[str, NoutSpec] = {
@@ -99,9 +99,23 @@ _LAX_LINALG_MULTI_OUTPUT: dict[str, NoutSpec] = {
     'eigh': 2,
     'hessenberg': 2,
     'lu': 3,
-    'qr': _lax_qr_nout,
-    'schur': _lax_schur_nout,
-    'svd': _lax_svd_nout,
+    'qr': functools.partial(
+        _bool_kw_nout, key='pivoting', default=False, when_true=3, when_false=2
+    ),
+    'schur': functools.partial(
+        _bool_kw_nout,
+        key='compute_schur_vectors',
+        default=True,
+        when_true=2,
+        when_false=1,
+    ),
+    'svd': functools.partial(
+        _bool_kw_nout,
+        key='compute_uv',
+        default=True,
+        when_true=3,
+        when_false=1,
+    ),
     'tridiagonal': 4,
 }
 

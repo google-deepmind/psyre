@@ -688,6 +688,17 @@ class PsyreNumpyTest(absltest.TestCase):
       srnp.vmap(lambda x: x)(np.zeros((0, 2)))
     with self.assertRaises(ValueError):
       srnp.vmap(lambda x, y: x + y, in_axes=(0,))(np.ones(2), np.ones(2))
+    # Stage-1 Stream path also rejects invalid `in_axes` during graph building.
+    with self.assertRaisesRegex(ValueError, 'at least one mapped'):
+      build_graph(
+          lambda: srnp.vmap(lambda x: x, in_axes=None)(Stream([np.ones(3)]))
+      )
+    with self.assertRaisesRegex(ValueError, 'length'):
+      build_graph(
+          lambda: srnp.vmap(lambda x, y: x + y, in_axes=(0,))(
+              Stream([np.ones(2)]), Stream([np.ones(2)])
+          )
+      )
     lane_idx = iter((0, 1))
     with self.assertRaisesRegex(ValueError, 'mismatched'):
       build_graph(
@@ -728,6 +739,25 @@ class PsyreNumpyTest(absltest.TestCase):
     self.assertEqual([float(x) for x in v01], [5.0, 5.0, 5.0])
     self.assertEqual([float(x) for x in v10], [0.0, 7.0, 7.0])
     self.assertEqual([float(x) for x in v11], [0.0, 0.0, 9.0])
+
+  def test_lifted_ufunc_bound_method_identity_and_cse(self):
+    self.assertEqual(srnp.add.reduce.__name__, 'reduce')
+    self.assertEqual(srnp.add.reduce, srnp.add.reduce)
+    self.assertNotEqual(srnp.add.reduce, srnp.add.accumulate)
+    lifted_a = srnp.lift(srnp.add.reduce, pure=True)
+    lifted_b = srnp.lift(srnp.add.reduce, pure=True)
+    self.assertEqual(lifted_a.__name__, 'reduce')
+    g = build_graph(
+        lambda: (
+            (x := Stream([np.array([1, 2, 3])])),
+            lifted_a(x),
+            lifted_b(x),
+        )[1:],
+        optimize=True,
+    )
+    self.assertIs(g.output[0], g.output[1])
+    with self.assertRaisesRegex(TypeError, r'invalid keyword|unexpected'):
+      srnp.add.reduce(np.array([1, 2]), method='bad')
 
 
 if __name__ == '__main__':

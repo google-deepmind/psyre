@@ -21,13 +21,14 @@ normalization, `PyTreeSpec`-backed output stacking, and `make_batch_ops` for
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 import functools
 import types
 from typing import Any
 
 # pylint: disable=g-importing-member,g-multiple-import
 from psyre.common import (
+    callable_name,
     emit_comb_node,
     make_comb_step_func,
     push_prefix,
@@ -40,6 +41,8 @@ from psyre.payload import (
     is_callable_target,
     is_dynamic_leaf,
     is_int_axis,
+    normalize_static_argnames,
+    normalize_static_argnums,
     partition_comb_args,
     validate_positive_int,
 )
@@ -87,6 +90,68 @@ def resolve_nout(
   if spec is None:
     return 1
   return spec if isinstance(spec, int) else spec(args, kwargs)
+
+
+def collect_attr_ids(
+    sources: Iterable[tuple[Any, Iterable[str]]],
+) -> frozenset[int]:
+  """Collects `id()` values of present attributes across `(module, names)`."""
+  ids: list[int] = []
+  for mod, names in sources:
+    if mod is None:
+      continue
+    for attr_name in names:
+      val = getattr(mod, attr_name, None)
+      if val is not None:
+        ids.append(id(val))
+  return frozenset(ids)
+
+
+def merge_wrapper_static_args(
+    fn: Any,
+    static_argnums: int | Iterable[int] = (),
+    static_argnames: str | Iterable[str] = (),
+    *,
+    inherit: bool = True,
+) -> tuple[frozenset[int], frozenset[str]]:
+  """Normalizes static argnums/argnames and optionally merges inherited ones."""
+  argnums = normalize_static_argnums(static_argnums)
+  argnames = normalize_static_argnames(static_argnames)
+  if inherit:
+    argnums = argnums | getattr(fn, '_psyre_static_argnums', frozenset())
+    argnames = argnames | getattr(fn, '_psyre_static_argnames', frozenset())
+  return argnums, argnames
+
+
+def attach_wrapper_meta(
+    wrapper: Any,
+    *,
+    inst_func: Callable[..., Any],
+    step_func: Callable[..., Any] | None = None,
+    pure: bool = True,
+    static_argnums: frozenset[int] = frozenset(),
+    static_argnames: frozenset[str] = frozenset(),
+    nout_spec: NoutSpec | None = None,
+    extra_attrs: Mapping[str, Any] | None = None,
+) -> Any:
+  """Attaches canonical Psyre lifting metadata onto a wrapper callable."""
+  if step_func is not None:
+    setattr(wrapper, '_psyre_step_func', step_func)
+  setattr(wrapper, '_psyre_inst_func', inst_func)
+  setattr(wrapper, '_psyre_pure', bool(pure))
+  if static_argnums:
+    setattr(wrapper, '_psyre_static_argnums', static_argnums)
+  if static_argnames:
+    setattr(wrapper, '_psyre_static_argnames', static_argnames)
+  if is_int_axis(nout_spec):
+    setattr(wrapper, '_psyre_nout', nout_spec)
+  elif nout_spec is not None:
+    setattr(wrapper, '_psyre_nout_resolver', nout_spec)
+  if extra_attrs:
+    for attr_name, val in extra_attrs.items():
+      if val is not None:
+        setattr(wrapper, attr_name, val)
+  return wrapper
 
 
 def validate_axis(axis: Any, label: str = 'axis') -> int:
@@ -323,7 +388,7 @@ def make_batch_ops(
     )
     for ax in axes:
       validate_optional_axis(ax, 'batch_streams in_axes')
-    base = name or getattr(fn, '__name__', 'batch')
+    base = name or callable_name(fn) or 'batch'
     per_arg_lanes = [
         (arg,) * size
         if ax is None

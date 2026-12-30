@@ -45,7 +45,6 @@ from psyre.common import (
     force_thunk,
     is_thunk,
     make_comb_step_func,
-    unwrap_inst_func,
     validate_positive_int,
 )
 from psyre.graph import Graph, Node, map_output_leaves
@@ -363,22 +362,20 @@ def _jax_vmap_unmapped_kwargs(
   def _call_with_kw(kw: Mapping[str, Any], *args: Any) -> Any:
     return fn(*args, **kw)
 
-  kw_cache: dict[int, Callable[..., Any]] = {}
+  @functools.cache
+  def _vm_for_arity(arity: int) -> Callable[..., Any]:
+    full_axes = (
+        (None, *in_axes)
+        if isinstance(in_axes, (tuple, list))
+        else (None,) + (in_axes,) * arity
+    )
+    return jax.vmap(_call_with_kw, **{**vm_kwargs, 'in_axes': full_axes})
 
   @functools.wraps(fn)
   def _run(*args: Any, **kwargs: Any) -> Any:
     if not kwargs:
       return vm_pos(*args)
-    arity = len(args)
-    vm_kw = kw_cache.get(arity)
-    if vm_kw is None:
-      if isinstance(in_axes, (tuple, list)):
-        full_axes = (None, *in_axes)
-      else:
-        full_axes = (None,) + (in_axes,) * arity
-      vm_kw = jax.vmap(_call_with_kw, **{**vm_kwargs, 'in_axes': full_axes})
-      kw_cache[arity] = vm_kw
-    return vm_kw(kwargs, *args)
+    return _vm_for_arity(len(args))(kwargs, *args)
 
   return _run
 
@@ -432,7 +429,7 @@ def vmap(
       label='vmap',
       nout=nout,
       require_pure=False,
-      name=name or f'vmap({callable_name(unwrap_inst_func(fn), "fn")})',
+      name=name,
       **extra,
   )
 

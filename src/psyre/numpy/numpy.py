@@ -31,6 +31,7 @@ except ImportError as err:  # pragma: no cover
 # pylint: disable=g-importing-member,g-multiple-import
 from psyre.common import (
     Thunk,
+    callable_name,
     emit_comb_node,
     is_building,
     make_comb_step_func,
@@ -42,7 +43,10 @@ from psyre.common import (
 from psyre.lifting import (
     ARRAY_LINALG_NOUT,
     LiftedNamespace,
+    attach_wrapper_meta,
+    collect_attr_ids,
     make_batch_ops,
+    merge_wrapper_static_args,
     normalize_arg_axes,
     resolve_nout,
     stack_output_trees,
@@ -55,8 +59,6 @@ from psyre.payload import (
     is_pure_numpy_func,
     is_stream_obj,
     is_zero_arg_function,
-    normalize_static_argnames,
-    normalize_static_argnums,
     partition_comb_args,
     reject_numpy_inplace_ufunc,
     reject_numpy_mutating_func,
@@ -80,16 +82,7 @@ _ARRAY_COERCION_NAMES = (
 )
 
 
-def _collect_coercion_ids() -> frozenset[int]:
-  ids: list[int] = []
-  for attr_name in _ARRAY_COERCION_NAMES:
-    val = getattr(np, attr_name, None)
-    if val is not None:
-      ids.append(id(val))
-  return frozenset(ids)
-
-
-_ARRAY_COERCION_IDS = _collect_coercion_ids()
+_ARRAY_COERCION_IDS = collect_attr_ids(((np, _ARRAY_COERCION_NAMES),))
 
 # Legacy `numpy.random` helpers managing RNG state or returning generators
 # rather than per-tick random samples.
@@ -161,7 +154,7 @@ class LiftedUfunc:
     self.__doc__ = getattr(ufunc, '__doc__', None)
 
   def _invoke(
-      self, method: str, args: tuple[Any, ...], kwargs: dict[str, Any]
+      self, method: str, /, *args: Any, **kwargs: Any
   ) -> Any:
     """Dispatches a ufunc method on plain values, `Stream`s, or thunks."""
     reject_numpy_inplace_ufunc(self._ufunc, method, kwargs)
@@ -206,19 +199,19 @@ class LiftedUfunc:
     )
 
   def __call__(self, *args: Any, **kwargs: Any) -> Any:
-    return self._invoke('__call__', args, kwargs)
+    return self._invoke('__call__', *args, **kwargs)
 
   def reduce(self, *args: Any, **kwargs: Any) -> Any:
-    return self._invoke('reduce', args, kwargs)
+    return self._invoke('reduce', *args, **kwargs)
 
   def accumulate(self, *args: Any, **kwargs: Any) -> Any:
-    return self._invoke('accumulate', args, kwargs)
+    return self._invoke('accumulate', *args, **kwargs)
 
   def reduceat(self, *args: Any, **kwargs: Any) -> Any:
-    return self._invoke('reduceat', args, kwargs)
+    return self._invoke('reduceat', *args, **kwargs)
 
   def outer(self, *args: Any, **kwargs: Any) -> Any:
-    return self._invoke('outer', args, kwargs)
+    return self._invoke('outer', *args, **kwargs)
 
   def at(self, *args: Any, **kwargs: Any) -> Any:
     del args, kwargs
@@ -330,11 +323,8 @@ def lift(
       or hasattr(fn, '_psyre_step_func')
   )
   eff_nout = nout if nout is not None else getattr(fn, '_psyre_nout', None)
-  argnums = normalize_static_argnums(static_argnums) | getattr(
-      fn, '_psyre_static_argnums', frozenset()
-  )
-  argnames = normalize_static_argnames(static_argnames) | getattr(
-      fn, '_psyre_static_argnames', frozenset()
+  argnums, argnames = merge_wrapper_static_args(
+      fn, static_argnums, static_argnames
   )
   is_pure = resolve_wrapper_purity(
       fn,
@@ -355,7 +345,7 @@ def lift(
     return LiftedUfunc(raw_fn)
 
   nout = eff_nout
-  op_name = name or getattr(raw_fn, '__name__', 'numpy_op')
+  op_name = name or callable_name(raw_fn, 'numpy_op')
   is_coercion = id(raw_fn) in _ARRAY_COERCION_IDS
   is_numpy_fn = (
       is_from_package(raw_fn, 'numpy')
@@ -427,16 +417,15 @@ def lift(
         step_func, dyn_inputs, node_kwargs, name=op_name, nout=out_arity
     )
 
-  setattr(wrapper, '_psyre_step_func', step_func)
-  setattr(wrapper, '_psyre_inst_func', raw_fn)
-  setattr(wrapper, '_psyre_pure', is_pure)
-  if argnums:
-    setattr(wrapper, '_psyre_static_argnums', argnums)
-  if argnames:
-    setattr(wrapper, '_psyre_static_argnames', argnames)
-  if nout is not None:
-    setattr(wrapper, '_psyre_nout', nout)
-  return wrapper
+  return attach_wrapper_meta(
+      wrapper,
+      inst_func=raw_fn,
+      step_func=step_func,
+      pure=is_pure,
+      static_argnums=argnums,
+      static_argnames=argnames,
+      nout_spec=nout,
+  )
 
 
 def _wrap_numpy_attr(name: str, attr: Any) -> Any:
@@ -528,13 +517,19 @@ def vmap(
   raw_fn = unwrap_inst_func(fn)
   eff_nout = nout if nout is not None else getattr(fn, '_psyre_nout', None)
   is_pure = resolve_wrapper_purity(fn, pure, default=True)
-  fn_name = name or f'vmap({getattr(raw_fn, "__name__", "fn")})'
+  fn_name = name or f'vmap({callable_name(raw_fn, "fn")})'
 
-  def _vmapped(*vals: Any, **kwargs: Any) -> Any:
+  def _resolve_axes(num_args: int) -> tuple[int | None, ...]:
     axes = tuple(
         validate_optional_axis(ax, 'in_axes')
-        for ax in normalize_arg_axes(in_axes, len(vals), 'vmap in_axes')
+        for ax in normalize_arg_axes(in_axes, num_args, 'vmap in_axes')
     )
+    if all(ax is None for ax in axes):
+      raise ValueError('vmap requires at least one mapped input axis.')
+    return axes
+
+  def _vmapped(*vals: Any, **kwargs: Any) -> Any:
+    axes = _resolve_axes(len(vals))
     batch_size: int | None = None
     moved_vals: list[Any] = []
     for pos, (val, ax) in enumerate(zip(vals, axes)):
@@ -557,8 +552,7 @@ def vmap(
             f'at argument {pos}.'
         )
       moved_vals.append(moved)
-    if batch_size is None:
-      raise ValueError('vmap requires at least one mapped input axis.')
+    assert batch_size is not None, 'vmap requires at least one mapped axis.'
     if batch_size == 0:
       raise ValueError('vmap does not support empty batch size 0.')
     results = [
@@ -584,24 +578,20 @@ def vmap(
 
   @functools.wraps(raw_fn)
   def wrapper(*args: Any, **kwargs: Any) -> Any:
-    axes = tuple(
-        validate_optional_axis(ax, 'in_axes')
-        for ax in normalize_arg_axes(in_axes, len(args), 'vmap in_axes')
-    )
-    if all(ax is None for ax in axes):
-      raise ValueError('vmap requires at least one mapped input axis.')
     dyn_inputs, node_kwargs = partition_comb_args(
         args, kwargs, static_literals=True
     )
     if not dyn_inputs:
       return _vmapped(*args, **kwargs)
+    _resolve_axes(len(args))
     return emit_comb_node(
         step_func, dyn_inputs, node_kwargs, name=fn_name, nout=eff_nout or 1
     )
 
-  setattr(wrapper, '_psyre_step_func', step_func)
-  setattr(wrapper, '_psyre_inst_func', _vmapped)
-  setattr(wrapper, '_psyre_pure', is_pure)
-  if eff_nout is not None:
-    setattr(wrapper, '_psyre_nout', eff_nout)
-  return wrapper
+  return attach_wrapper_meta(
+      wrapper,
+      inst_func=_vmapped,
+      step_func=step_func,
+      pure=is_pure,
+      nout_spec=eff_nout,
+  )

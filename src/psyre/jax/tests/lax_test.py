@@ -140,9 +140,20 @@ class PsyreLaxTest(absltest.TestCase):
       m = Stream([mat])
       e_vecs, e_vals = plax.linalg.eigh(m)
       qp, rp, perm = plax.linalg.qr(m, pivoting=True)
+      q, r = plax.linalg.qr(m)
       lu_mat, piv, lu_perm = plax.linalg.lu(m)
       eig_w, eig_vr = plax.linalg.eig(m, compute_left_eigenvectors=False)
       schur_t, schur_s = plax.linalg.schur(m)
+      schur_only = plax.linalg.schur(m, compute_schur_vectors=False)
+      svd_u, svd_s, svd_vt = plax.linalg.svd(m)
+      svd_s_only = plax.linalg.svd(m, compute_uv=False)
+      self.assertIsInstance(schur_only, Stream)
+      self.assertIsInstance(svd_s_only, Stream)
+      self.assertIsInstance(q, Stream)
+      self.assertIsInstance(r, Stream)
+      self.assertIsInstance(svd_u, Stream)
+      self.assertIsInstance(svd_s, Stream)
+      self.assertIsInstance(svd_vt, Stream)
       return {
           'vals': vals,
           'idx': idx,

@@ -23,7 +23,7 @@ combinational DAGs of pure JAX (and eligible `Stream`) nodes into single
 from __future__ import annotations
 
 import collections
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 import dataclasses
 import itertools
 from typing import Any
@@ -57,6 +57,7 @@ from psyre.jax.ops import (
     read_wrapper_nout_spec,
     unwrap_jax_fn,
 )
+from psyre.lifting import merge_wrapper_static_args
 from psyre.payload import (
     CALL_PLAN_KWARG,
     DynamicSlot,
@@ -65,15 +66,13 @@ from psyre.payload import (
     is_numpy_scalar,
     iter_plan_slots,
     materialize_comb_call,
-    normalize_static_argnames,
-    normalize_static_argnums,
 )
 from psyre.stream import Stream
 
 # pylint: enable=g-import-not-at-top,g-importing-member,g-multiple-import
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, slots=True)
 class JitIslandInfo:
   """Metadata summarizing one fused same-clock `jax.jit` combinational island."""
 
@@ -115,11 +114,8 @@ def jit(
     validate_positive_int(nout, 'psyre.jax.jit nout')
 
   raw_fn, is_pure = unwrap_jax_fn(fn, label='jit', require_pure=False)
-  argnums = normalize_static_argnums(static_argnums) | getattr(
-      fn, '_psyre_static_argnums', frozenset()
-  )
-  argnames = normalize_static_argnames(static_argnames) | getattr(
-      fn, '_psyre_static_argnames', frozenset()
+  argnums, argnames = merge_wrapper_static_args(
+      fn, static_argnums, static_argnames
   )
   nout_spec = nout if nout is not None else read_wrapper_nout_spec(fn)
   scope_name = name or callable_name(raw_fn, 'jit_fn')
@@ -503,21 +499,10 @@ def _build_island_evaluator(
   return step_fn
 
 
-def _common_prefixes(cluster: list[Node]) -> tuple[tuple[str, int], ...]:
+def _common_prefix(seqs: Iterable[Sequence[Any]]) -> tuple[Any, ...]:
   return tuple(
       col[0]
-      for col in itertools.takewhile(
-          lambda c: len(set(c)) == 1, zip(*(nd.prefixes for nd in cluster))
-      )
-  )
-
-
-def _common_node_scopes(cluster: list[Node]) -> tuple[tuple[int, int], ...]:
-  return tuple(
-      col[0]
-      for col in itertools.takewhile(
-          lambda c: len(set(c)) == 1, zip(*(nd.node_scopes for nd in cluster))
-      )
+      for col in itertools.takewhile(lambda c: len(set(c)) == 1, zip(*seqs))
   )
 
 
@@ -643,8 +628,8 @@ def fuse_jit_islands(
       continue
     cluster, ext_inputs, exits, label, clk = island_specs[slot]
     arms = new_graph.remap_arms(cluster[0].arms, stream_map)
-    prefixes = _common_prefixes(cluster)
-    node_scopes = _common_node_scopes(cluster)
+    prefixes = _common_prefix(nd.prefixes for nd in cluster)
+    node_scopes = _common_prefix(nd.node_scopes for nd in cluster)
     prefix_str = '/'.join(seg for seg, _ in prefixes)
     scoped_name = f'{prefix_str}/{label}' if prefix_str else label
     super_out = (

@@ -38,7 +38,7 @@ import functools
 import logging
 import operator
 import types
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 # pylint: disable=g-importing-member,g-multiple-import
 from psyre.clock_expr import (
@@ -169,6 +169,36 @@ def _make_stream_unaryop(
   method.__name__ = name
   method.__qualname__ = f'Stream.{name}'
   return psyre_comb(method)
+
+
+STREAM_BINARY_OPS: tuple[tuple[str, Callable[[Any, Any], Any]], ...] = (
+    ('add', operator.add),
+    ('sub', operator.sub),
+    ('mul', operator.mul),
+    ('matmul', operator.matmul),
+    ('truediv', operator.truediv),
+    ('floordiv', operator.floordiv),
+    ('mod', operator.mod),
+    ('pow', operator.pow),
+    ('lshift', operator.lshift),
+    ('rshift', operator.rshift),
+    ('and', operator.and_),
+    ('or', operator.or_),
+    ('xor', operator.xor),
+)
+STREAM_COMPARISON_OPS: tuple[tuple[str, Callable[[Any, Any], Any]], ...] = (
+    ('lt', operator.lt),
+    ('le', operator.le),
+    ('eq', operator.eq),
+    ('ne', operator.ne),
+    ('gt', operator.gt),
+    ('ge', operator.ge),
+)
+STREAM_UNARY_OPS: tuple[tuple[str, Callable[[Any], Any]], ...] = (
+    ('pos', operator.pos),
+    ('neg', operator.neg),
+    ('abs', operator.abs),
+)
 
 
 @psyre_sequ(static_literals=True)
@@ -572,51 +602,46 @@ class Stream:
     )
     return _lift_numpy_op(step_func, args, kwargs)
 
-  __add__ = _make_stream_binop('__add__', operator.add)
-  __radd__ = _make_stream_binop('__radd__', operator.add, reflected=True)
-  __sub__ = _make_stream_binop('__sub__', operator.sub)
-  __rsub__ = _make_stream_binop('__rsub__', operator.sub, reflected=True)
-  __mul__ = _make_stream_binop('__mul__', operator.mul)
-  __rmul__ = _make_stream_binop('__rmul__', operator.mul, reflected=True)
-  __matmul__ = _make_stream_binop('__matmul__', operator.matmul)
-  __rmatmul__ = _make_stream_binop(
-      '__rmatmul__', operator.matmul, reflected=True
-  )
-  __truediv__ = _make_stream_binop('__truediv__', operator.truediv)
-  __rtruediv__ = _make_stream_binop(
-      '__rtruediv__', operator.truediv, reflected=True
-  )
-  __floordiv__ = _make_stream_binop('__floordiv__', operator.floordiv)
-  __rfloordiv__ = _make_stream_binop(
-      '__rfloordiv__', operator.floordiv, reflected=True
-  )
-  __mod__ = _make_stream_binop('__mod__', operator.mod)
-  __rmod__ = _make_stream_binop('__rmod__', operator.mod, reflected=True)
-  __pow__ = _make_stream_binop('__pow__', operator.pow)
-  __rpow__ = _make_stream_binop('__rpow__', operator.pow, reflected=True)
-  __lshift__ = _make_stream_binop('__lshift__', operator.lshift)
-  __rlshift__ = _make_stream_binop(
-      '__rlshift__', operator.lshift, reflected=True
-  )
-  __rshift__ = _make_stream_binop('__rshift__', operator.rshift)
-  __rrshift__ = _make_stream_binop(
-      '__rrshift__', operator.rshift, reflected=True
-  )
-  __and__ = _make_stream_binop('__and__', operator.and_)
-  __rand__ = _make_stream_binop('__rand__', operator.and_, reflected=True)
-  __or__ = _make_stream_binop('__or__', operator.or_)
-  __ror__ = _make_stream_binop('__ror__', operator.or_, reflected=True)
-  __xor__ = _make_stream_binop('__xor__', operator.xor)
-  __rxor__ = _make_stream_binop('__rxor__', operator.xor, reflected=True)
-  __lt__ = _make_stream_binop('__lt__', operator.lt)
-  __le__ = _make_stream_binop('__le__', operator.le)
-  __eq__ = _make_stream_binop('__eq__', operator.eq)  # type: ignore[assignment]
-  __ne__ = _make_stream_binop('__ne__', operator.ne)  # type: ignore[assignment]
-  __gt__ = _make_stream_binop('__gt__', operator.gt)
-  __ge__ = _make_stream_binop('__ge__', operator.ge)
-  __pos__ = _make_stream_unaryop('__pos__', operator.pos)
-  __neg__ = _make_stream_unaryop('__neg__', operator.neg)
-  __abs__ = _make_stream_unaryop('__abs__', operator.abs)
+  if TYPE_CHECKING:
+    # Populated dynamically below from `STREAM_*_OPS`; declared here so
+    # downstream static type checkers see every `Stream` operator dunder.
+    # pylint: disable=multiple-statements
+    def __add__(self, other: Any) -> 'Stream': ...
+    def __radd__(self, other: Any) -> 'Stream': ...
+    def __sub__(self, other: Any) -> 'Stream': ...
+    def __rsub__(self, other: Any) -> 'Stream': ...
+    def __mul__(self, other: Any) -> 'Stream': ...
+    def __rmul__(self, other: Any) -> 'Stream': ...
+    def __matmul__(self, other: Any) -> 'Stream': ...
+    def __rmatmul__(self, other: Any) -> 'Stream': ...
+    def __truediv__(self, other: Any) -> 'Stream': ...
+    def __rtruediv__(self, other: Any) -> 'Stream': ...
+    def __floordiv__(self, other: Any) -> 'Stream': ...
+    def __rfloordiv__(self, other: Any) -> 'Stream': ...
+    def __mod__(self, other: Any) -> 'Stream': ...
+    def __rmod__(self, other: Any) -> 'Stream': ...
+    def __pow__(self, other: Any) -> 'Stream': ...
+    def __rpow__(self, other: Any) -> 'Stream': ...
+    def __lshift__(self, other: Any) -> 'Stream': ...
+    def __rlshift__(self, other: Any) -> 'Stream': ...
+    def __rshift__(self, other: Any) -> 'Stream': ...
+    def __rrshift__(self, other: Any) -> 'Stream': ...
+    def __and__(self, other: Any) -> 'Stream': ...
+    def __rand__(self, other: Any) -> 'Stream': ...
+    def __or__(self, other: Any) -> 'Stream': ...
+    def __ror__(self, other: Any) -> 'Stream': ...
+    def __xor__(self, other: Any) -> 'Stream': ...
+    def __rxor__(self, other: Any) -> 'Stream': ...
+    def __lt__(self, other: Any) -> 'Stream': ...
+    def __le__(self, other: Any) -> 'Stream': ...
+    def __eq__(self, other: Any) -> 'Stream': ...  # type: ignore[override]
+    def __ne__(self, other: Any) -> 'Stream': ...  # type: ignore[override]
+    def __gt__(self, other: Any) -> 'Stream': ...
+    def __ge__(self, other: Any) -> 'Stream': ...
+    def __pos__(self) -> 'Stream': ...
+    def __neg__(self) -> 'Stream': ...
+    def __abs__(self) -> 'Stream': ...
+    # pylint: enable=multiple-statements
 
   @psyre_comb
   def __invert__(self):
@@ -1052,3 +1077,18 @@ def resolve_stream(stream_or_thunk: Any) -> Stream:
       )
     return resolved
   return Stream(stream_or_thunk)
+
+
+for _op_name, _op_fn in STREAM_BINARY_OPS:
+  _dunder = f'__{_op_name}__'
+  _rdunder = f'__r{_op_name}__'
+  setattr(Stream, _dunder, _make_stream_binop(_dunder, _op_fn))
+  setattr(
+      Stream, _rdunder, _make_stream_binop(_rdunder, _op_fn, reflected=True)
+  )
+for _op_name, _op_fn in STREAM_COMPARISON_OPS:
+  _dunder = f'__{_op_name}__'
+  setattr(Stream, _dunder, _make_stream_binop(_dunder, _op_fn))
+for _op_name, _op_fn in STREAM_UNARY_OPS:
+  _dunder = f'__{_op_name}__'
+  setattr(Stream, _dunder, _make_stream_unaryop(_dunder, _op_fn))

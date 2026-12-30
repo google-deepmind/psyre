@@ -51,7 +51,12 @@ from psyre.equations import (
 from psyre.equations import equations as equations_lib
 from psyre.match import case, last, match
 from psyre.scheduler import Scheduler
-from psyre.stream import Stream
+from psyre.stream import (
+    STREAM_BINARY_OPS,
+    STREAM_COMPARISON_OPS,
+    STREAM_UNARY_OPS,
+    Stream,
+)
 
 # pylint: enable=g-importing-member,g-multiple-import
 
@@ -815,6 +820,17 @@ class EquationsTest(absltest.TestCase):
         Scheduler.run_graph(prog.graph, horizon=5),
         (['OFF', 'ON', 'ON', 'ON', 'OFF'], [0, 7, 7, 7, 0]),
     )
+
+  def test_stream_and_equation_proxy_operator_parity(self):
+    expected = {'__invert__'}
+    for name, _ in STREAM_BINARY_OPS:
+      expected.add(f'__{name}__')
+      expected.add(f'__r{name}__')
+    for name, _ in (*STREAM_COMPARISON_OPS, *STREAM_UNARY_OPS):
+      expected.add(f'__{name}__')
+    proxy_cls = equations_lib._EquationProxy  # pylint: disable=protected-access
+    self.assertTrue(expected.issubset(Stream.__dict__))
+    self.assertTrue(expected.issubset(proxy_cls.__dict__))
 
 
 if __name__ == '__main__':

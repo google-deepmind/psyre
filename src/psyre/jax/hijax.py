@@ -120,7 +120,7 @@ def is_hival(val: Any) -> bool:
   return typeof_hival(val) is not None
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, slots=True)
 class HiTypeAdapter:
   """Optional hooks customizing Psyre stream operations for a `HiType` family.
 
@@ -250,14 +250,12 @@ if HAS_HIJAX:
       lo_lists = [
           aval.lower_val(v) for aval, v in zip(self.in_avals, hi_vals)
       ]
-      num_lo = len(lo_lists[0])
-      stacked_lo = []
-      for k in range(num_lo):
-        items = [lo[k] for lo in lo_lists]
-        if is_hival(items[0]):
-          stacked_lo.append(stack_hivals(items, axis=axis))
-        else:
-          stacked_lo.append(jnp.stack(items, axis=axis))
+      stacked_lo = [
+          stack_hivals(items, axis=axis)
+          if is_hival(items[0])
+          else jnp.stack(items, axis=axis)
+          for items in zip(*lo_lists, strict=True)
+      ]
       return self.out_aval.raise_val(*stacked_lo)
 
   class _GenericSliceAxisHiPrim(_jax_hijax.HiPrim):  # type: ignore[misc]

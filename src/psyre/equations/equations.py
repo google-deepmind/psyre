@@ -87,7 +87,12 @@ from psyre.payload import (
     strip_null_out,
     ufunc_nout,
 )
-from psyre.stream import Stream
+from psyre.stream import (
+    STREAM_BINARY_OPS,
+    STREAM_COMPARISON_OPS,
+    STREAM_UNARY_OPS,
+    Stream,
+)
 
 # pylint: enable=g-importing-member,g-multiple-import
 
@@ -161,21 +166,15 @@ def _resolve_tree(
         _resolve_tree(value.stop, owner_scope, active, via_thunk=via_thunk),
         _resolve_tree(value.step, owner_scope, active, via_thunk=via_thunk),
     )
-  if owner_scope is not None:
-    if isinstance(value, Thunk):
-      resolved = (
-          _force_in_scope(value, owner_scope)
-          if isinstance(value, _EquationProxy)
-          else force_thunk(value)
-      )
-      if resolved is value:
-        return value
-      return _resolve_tree(resolved, owner_scope, active, via_thunk=True)
-  else:
-    if isinstance(value, Thunk):
-      return _resolve_tree(
-          force_thunk(value), None, active, via_thunk=True
-      )
+  if isinstance(value, Thunk):
+    resolved = (
+        _force_in_scope(value, owner_scope)
+        if owner_scope is not None and isinstance(value, _EquationProxy)
+        else force_thunk(value)
+    )
+    if resolved is value:
+      return value
+    return _resolve_tree(resolved, owner_scope, active, via_thunk=True)
   if isinstance(value, BlockHandle) or not isinstance(
       value, (tuple, list, Mapping)
   ):
@@ -334,40 +333,15 @@ def _make_unaryop(
   return method
 
 
-for _op_name in (
-    'add',
-    'sub',
-    'mul',
-    'matmul',
-    'truediv',
-    'floordiv',
-    'mod',
-    'pow',
-    'lshift',
-    'rshift',
-    'and',
-    'or',
-    'xor',
-):
-  _op_fn = getattr(
-      operator, f'{_op_name}_' if _op_name in ('and', 'or') else _op_name
-  )
+for _op_name, _op_fn in STREAM_BINARY_OPS:
   setattr(_EquationProxy, f'__{_op_name}__', _make_binop(_op_fn))
   setattr(
       _EquationProxy, f'__r{_op_name}__', _make_binop(_op_fn, reflected=True)
   )
-for _op_name in ('lt', 'le', 'eq', 'ne', 'gt', 'ge'):
-  setattr(
-      _EquationProxy,
-      f'__{_op_name}__',
-      _make_binop(getattr(operator, _op_name)),
-  )
-for _op_name in ('pos', 'neg', 'invert', 'abs'):
-  setattr(
-      _EquationProxy,
-      f'__{_op_name}__',
-      _make_unaryop(getattr(operator, _op_name)),
-  )
+for _op_name, _op_fn in STREAM_COMPARISON_OPS:
+  setattr(_EquationProxy, f'__{_op_name}__', _make_binop(_op_fn))
+for _op_name, _op_fn in (*STREAM_UNARY_OPS, ('invert', operator.invert)):
+  setattr(_EquationProxy, f'__{_op_name}__', _make_unaryop(_op_fn))
 
 
 class _LazyBlockHandle(Mapping[str, Any]):
@@ -721,19 +695,19 @@ class Equations(type):
           with_clock(bound, resolved_ann)
 
     has_output = '__output__' in namespace
+    resolved_output = None
     if has_output:
-      dict.__setitem__(
-          namespace,
-          '__output__',
-          _resolve_tree(dict.__getitem__(namespace, '__output__'), namespace),
+      resolved_output = _resolve_tree(
+          dict.__getitem__(namespace, '__output__'), namespace
       )
+      dict.__setitem__(namespace, '__output__', resolved_output)
 
     cls = super().__new__(mcs, name, bases, dict(namespace))
     session = _active_equations_session.get()
     if session is not None:
       session.last = cls
       if has_output:
-        session.output = getattr(cls, '__output__')
+        session.output = resolved_output
     return cls
 
   def __init__(
