@@ -1343,11 +1343,20 @@ def _terminal_node_attrs(
 
 def _valid_expansion_states(
     fsm_prefixes: Sequence[str],
+    *,
+    include_expand_all: bool = True,
 ) -> list[frozenset[str]]:
   """Returns valid hierarchical sets of expanded automaton/node prefixes."""
   clean_prefixes = [pfx for pfx in fsm_prefixes if pfx]
   if not clean_prefixes:
     return [frozenset()]
+  if not include_expand_all:
+    kept_set = frozenset(clean_prefixes)
+    chains = [
+        kept_set.intersection(_ancestor_prefixes(pfx))
+        for pfx in clean_prefixes
+    ]
+    return list(dict.fromkeys([frozenset(), *chains]))
   children: dict[str, list[str]] = {'': []}
   for pfx in clean_prefixes:
     children.setdefault(pfx, [])
@@ -4188,12 +4197,6 @@ class _DotBuilder:
       )
 
 
-def _canonical_state_key(expanded: Iterable[str]) -> str:
-  return '|'.join(
-      p.replace('%', '%25').replace('|', '%7C') for p in sorted(set(expanded))
-  )
-
-
 def _build_schematic_view(
     target_graph: graph_lib.Graph,
     opts: _LayoutOptions,
@@ -4211,6 +4214,59 @@ def _build_schematic_view(
   )
 
 
+def _normalize_prefix_filters(
+    prefixes: Iterable[str],
+    available: Sequence[str],
+    *,
+    param_name: str = 'prefixes',
+) -> frozenset[str]:
+  """Normalizes prefix path filters to match encoded `fsm_prefixes`."""
+  if isinstance(prefixes, (str, bytes, bytearray)):
+    raise TypeError(
+        f'{param_name} must be an iterable of prefix strings, not a bare '
+        f'{type(prefixes).__name__}.'
+    )
+  avail_ancestors: set[str] = set()
+  for pfx in available:
+    avail_ancestors.update(_ancestor_prefixes(pfx))
+  result: set[str] = set()
+  for raw in prefixes:
+    direct = re.sub(r'/+', '/', raw.strip('/'))
+    if not direct:
+      continue
+    if direct in avail_ancestors:
+      result.add(direct)
+    else:
+      result.add(direct.replace('%', '%25'))
+  return frozenset(result)
+
+
+def _is_pruned_prefix(
+    prefix: str,
+    skip_exact: frozenset[str],
+    skip_ancestors: frozenset[str],
+    ancestors: Sequence[str] | None = None,
+) -> bool:
+  """Returns True when `prefix` is omitted from interactive expansion views."""
+  if prefix in skip_exact:
+    return True
+  ancs = _ancestor_prefixes(prefix) if ancestors is None else ancestors
+  return any(anc in skip_ancestors for anc in ancs[:-1])
+
+
+def _validate_max_workers(max_workers: int | None) -> int | None:
+  if max_workers is None:
+    return None
+  if isinstance(max_workers, bool) or not isinstance(max_workers, int):
+    raise TypeError(
+        f'max_workers must be a positive int or None, got '
+        f'{type(max_workers).__name__}.'
+    )
+  if max_workers <= 0:
+    raise ValueError(f'max_workers must be > 0, got {max_workers}.')
+  return max_workers
+
+
 def _build_schematic_bundle(
     target_graph: graph_lib.Graph,
     opts: _LayoutOptions,
@@ -4218,12 +4274,36 @@ def _build_schematic_bundle(
     title: str,
     height_px: int,
     dot_prog: str | None,
+    skip_prefix_roots: Iterable[str] = (),
+    skip_exact_prefixes: Iterable[str] = (),
+    include_expand_all: bool = True,
+    max_workers: int | None = None,
+    embed_document: bool = False,
 ) -> gui.SchematicBundle:
   """Builds a `gui.SchematicBundle` covering all automaton expansion states."""
   gui.validate_height_px(height_px)
+  _validate_max_workers(max_workers)
   viz_ctx = _GraphVizContext(target_graph)
   fsm_prefixes = viz_ctx.fsm_prefixes
-  valid_states = _valid_expansion_states(fsm_prefixes)
+  skip_desc = _normalize_prefix_filters(
+      skip_prefix_roots, fsm_prefixes, param_name='skip_prefix_roots'
+  )
+  skip_ex = _normalize_prefix_filters(
+      skip_exact_prefixes, fsm_prefixes, param_name='skip_exact_prefixes'
+  )
+  skip_ancestors = skip_desc | skip_ex
+  kept_prefixes = tuple(
+      pfx
+      for pfx in fsm_prefixes
+      if not _is_pruned_prefix(
+          pfx, skip_ex, skip_ancestors, viz_ctx.ancestors_by_pfx.get(pfx)
+      )
+  )
+  kept_set = frozenset(kept_prefixes)
+  has_pruned_prefixes = len(kept_prefixes) < len(fsm_prefixes)
+  valid_states = _valid_expansion_states(
+      kept_prefixes, include_expand_all=include_expand_all
+  )
   if opts.expanded_automata is not None:
     req = _validate_expanded_automata(opts.expanded_automata, fsm_prefixes)
     closed_req: set[str] = set()
@@ -4233,14 +4313,20 @@ def _build_schematic_bundle(
           for anc in viz_ctx.ancestors_by_pfx.get(pfx, ())
           if anc in viz_ctx.fsm_prefix_index
       )
-    req_state = frozenset(closed_req)
-    if req_state not in valid_states:
-      valid_states.append(req_state)
-    initial_key = _canonical_state_key(req_state)
-  elif opts.collapse_automata or not fsm_prefixes:
+    if pruned_req := sorted(closed_req - kept_set):
+      raise ValueError(
+          f'Cannot prune active initial view prefix(es): {pruned_req!r}.'
+      )
+    initial_state = frozenset(closed_req)
+    initial_key = gui.canonical_state_key(initial_state)
+  elif opts.collapse_automata or not kept_prefixes:
+    initial_state = frozenset()
     initial_key = ''
   else:
-    initial_key = _canonical_state_key(fsm_prefixes)
+    initial_state = frozenset(kept_prefixes)
+    initial_key = gui.canonical_state_key(initial_state)
+  if initial_state not in valid_states:
+    valid_states.append(initial_state)
   prog = _get_dot_binary(dot_prog)
   sem = (
       f'{target_graph.timing.name} + {target_graph.domain.name}'
@@ -4249,7 +4335,7 @@ def _build_schematic_bundle(
   )
 
   def render_state(state: frozenset[str]) -> tuple[str, gui.SchematicView]:
-    key = _canonical_state_key(state)
+    key = gui.canonical_state_key(state)
     return (
         key,
         _build_schematic_view(
@@ -4263,10 +4349,13 @@ def _build_schematic_bundle(
         ),
     )
 
-  if len(valid_states) > 1:
-    max_workers = min(8, len(valid_states), os.cpu_count() or 4)
+  worker_cap = (
+      min(8, os.cpu_count() or 4) if max_workers is None else max_workers
+  )
+  workers = min(worker_cap, len(valid_states))
+  if workers > 1:
     with concurrent.futures.ThreadPoolExecutor(
-        max_workers=max_workers
+        max_workers=workers
     ) as executor:
       views = dict(executor.map(render_state, valid_states))
   else:
@@ -4274,11 +4363,14 @@ def _build_schematic_bundle(
   return gui.SchematicBundle(
       views=views,
       initial_view_key=initial_key,
-      fsm_prefixes=tuple(fsm_prefixes),
+      fsm_prefixes=kept_prefixes,
       title=title,
       semantics_label=sem,
       node_count=len(viz_ctx.nodes),
       height_px=height_px,
+      embed_document=embed_document,
+      has_pruned_prefixes=has_pruned_prefixes,
+      include_expand_all=include_expand_all,
   )
 
 
@@ -4349,6 +4441,11 @@ def render_html(
     show_reset_edges: bool = True,
     collapse_automata: bool = True,
     expanded_automata: Iterable[str] | None = None,
+    skip_prefix_roots: Iterable[str] = (),
+    skip_exact_prefixes: Iterable[str] = (),
+    include_expand_all: bool = True,
+    max_workers: int | None = None,
+    embed_document: bool = False,
     dot_prog: str | None = None,
 ) -> str:
   """Renders a Stage-1 Psyre `Graph` as a self-contained interactive HTML viewer."""
@@ -4363,6 +4460,11 @@ def render_html(
       show_reset_edges=show_reset_edges,
       collapse_automata=collapse_automata,
       expanded_automata=expanded_automata,
+      skip_prefix_roots=skip_prefix_roots,
+      skip_exact_prefixes=skip_exact_prefixes,
+      include_expand_all=include_expand_all,
+      max_workers=max_workers,
+      embed_document=embed_document,
       dot_prog=dot_prog,
   ).html
 
@@ -4379,6 +4481,11 @@ def visualize_graph(
     show_reset_edges: bool = True,
     collapse_automata: bool = True,
     expanded_automata: Iterable[str] | None = None,
+    skip_prefix_roots: Iterable[str] = (),
+    skip_exact_prefixes: Iterable[str] = (),
+    include_expand_all: bool = True,
+    max_workers: int | None = None,
+    embed_document: bool = False,
     dot_prog: str | None = None,
 ) -> GraphVisualization:
   """Builds an interactive `GraphVisualization` for a Stage-1 Psyre `Graph`."""
@@ -4396,5 +4503,10 @@ def visualize_graph(
       title=title,
       height_px=height_px,
       dot_prog=dot_prog,
+      skip_prefix_roots=skip_prefix_roots,
+      skip_exact_prefixes=skip_exact_prefixes,
+      include_expand_all=include_expand_all,
+      max_workers=max_workers,
+      embed_document=embed_document,
   )
   return gui.build_visualization(bundle)

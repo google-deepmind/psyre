@@ -100,7 +100,8 @@ without a live Python kernel:
   only that block; parents with more than `24` leaf children group those leaves
   into a single all-or-nothing toggle. Larger branching factors fall back to a
   linear union (`empty`, individual child states, and `all direct children`).
-  Both fully collapsed (`""`) and fully expanded states are always included.
+  The fully collapsed (`""`) state is always included, and the fully expanded
+  state is included by default (`include_expand_all=True`).
 - **Ancestor closure**: In `visualize_graph` / `render_html`, explicitly
   requested `expanded_automata` prefixes are automatically ancestor-closed and
   guaranteed to be included in the rendered view set. In direct single-view
@@ -288,8 +289,9 @@ box itself expands that box first, per
   is logged via `psyre.common.logger` and the SVG is returned; missing SVG
   markers raise `RuntimeError`.
 - **Concurrency**: Multi-view bundles run Graphviz `dot` concurrently across
-  expansion states using a `ThreadPoolExecutor` (capped at `min(8, num_views,
-  cpu_count)`).
+  expansion states using a `ThreadPoolExecutor` (default cap
+  `min(8, num_views, cpu_count)`, overridable via `max_workers`; `max_workers=1`
+  runs sequentially without spawning a thread pool).
 
 ## Public API Reference
 
@@ -384,6 +386,11 @@ def visualize_graph(
     show_reset_edges: bool = True,
     collapse_automata: bool = True,
     expanded_automata: Iterable[str] | None = None,
+    skip_prefix_roots: Iterable[str] = (),
+    skip_exact_prefixes: Iterable[str] = (),
+    include_expand_all: bool = True,
+    max_workers: int | None = None,
+    embed_document: bool = False,
     dot_prog: str | None = None,
 ) -> GraphVisualization
 ```
@@ -395,8 +402,19 @@ and `.save_html()`.
 
 - **Notes**: Defaults to `collapse_automata=True` for interactive drill-down;
   automatically ancestor-closes `expanded_automata` and guarantees the requested
-  initial state is present in the bundle. Validates `height_px` as a positive
-  non-boolean `int` (`TypeError` / `ValueError`).
+  initial state is present in the bundle. Validates `height_px` and optional
+  `max_workers` as positive non-boolean `int`s (`TypeError` / `ValueError`);
+  `max_workers` overrides the default `min(8, cpu_count)` Graphviz worker cap
+  (`1` renders sequentially without a thread pool).
+- **Compact pruning & embedding**: `skip_prefix_roots` omits strict descendant
+  expansions (`{root}/...`) while keeping `{root}` expandable;
+  `skip_exact_prefixes` omits both the named prefixes and their descendants
+  (both reject bare `str`/`bytes`/`bytearray` with `TypeError`, and pruning a
+  prefix required by `expanded_automata` raises `ValueError`). Setting
+  `include_expand_all=False` omits simultaneous multi-branch union states and
+  the `Expand All` toolbar button, keeping only single-branch ancestor chains
+  plus the initial and collapsed states. Setting `embed_document=True` wraps
+  `html` in a flush-margin HTML5 document ready for iframe embedding.
 - **Header badge**: Shows the graph's timing and domain (`SYNC + KAHN`,
   `ASYNC + KAHN`, or `SYNC + SCOTT`; `Psyre` when
   `target_graph.timing is None`) and its node count. The label reaches
@@ -417,12 +435,18 @@ def render_html(
     show_reset_edges: bool = True,
     collapse_automata: bool = True,
     expanded_automata: Iterable[str] | None = None,
+    skip_prefix_roots: Iterable[str] = (),
+    skip_exact_prefixes: Iterable[str] = (),
+    include_expand_all: bool = True,
+    max_workers: int | None = None,
+    embed_document: bool = False,
     dot_prog: str | None = None,
 ) -> str
 ```
 
 Convenience wrapper returning `visualize_graph(...).html` (an embeddable HTML
-`<div>` fragment with scoped styles and interactive JavaScript).
+`<div>` fragment by default, or a standalone flush-margin HTML5 document when
+`embed_document=True`).
 
 ## See Also
 

@@ -33,6 +33,43 @@ _LAZY_GZIP_THRESHOLD_BYTES = 256 * 1024
 _FONT_STACK = (
     '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif'
 )
+_EMBED_DOC_HEAD = (
+    '<!DOCTYPE html>\n'
+    '<html>\n'
+    '<head>\n'
+    '<meta charset="utf-8">\n'
+    '<style>'
+    'html,body{margin:0;padding:0;background:transparent;}'
+    '.psyre-viz-card{margin:0!important;}'
+    '</style>\n'
+    '</head>\n'
+    '<body>\n'
+)
+
+
+def canonical_state_key(expanded: Iterable[str]) -> str:
+  """Encodes a set of expanded prefixes into a `|`-joined state key."""
+  return '|'.join(
+      p.replace('%', '%25').replace('|', '%7C') for p in sorted(set(expanded))
+  )
+
+
+_JS_PLACEHOLDER_RE = re.compile(
+    '|'.join(
+        re.escape(tok)
+        for tok in (
+            '__UID__',
+            '__ALL_PREFIXES__',
+            '__AVAIL_KEYS__',
+            '__GZ_VIEWS__',
+            '__INIT_KEY__',
+            '__DEFAULT_HINT__',
+            '__EXPAND_ALL_EXPR__',
+            '__EXPAND_ALL_MSG__',
+            '__H__',
+        )
+    )
+)
 
 
 def _safe_inline_json(value: Any) -> str:
@@ -499,6 +536,10 @@ const ancestorPrefixes = (pfx, includeSelf) => {
   return res;
 };
 const expandPrefix = (pfx) => {
+  if (pfx && !allPrefixSet.has(pfx)) {
+    setInfo(`${decodeLabel(pfx)} expansion omitted in compact view.`);
+    return;
+  }
   const ancs = ancestorPrefixes(pfx, true), cand = new Set(expandedSet);
   for (const a of ancs) cand.add(a);
   let nextKey = encodeStateKey(cand);
@@ -510,6 +551,10 @@ const expandPrefix = (pfx) => {
       if (ancs.every((a) => ks.includes(a)) && ks.length < bestLen) {
         bestKey = k; bestLen = ks.length;
       }
+    }
+    if (bestLen === Infinity) {
+      setInfo(`${decodeLabel(pfx)} expansion omitted in compact view.`);
+      return;
     }
     nextKey = bestKey;
   }
@@ -685,7 +730,7 @@ for (const btn of root.querySelectorAll(".psyre-viz-btn")) {
     else if (act === "fit") { userMoved = false; fitToStage(); }
     else if (act === "reset") resetOneToOne();
     else if (act === "expand-all") {
-      switchView(encodeStateKey(allPrefixes), "Expanded all blocks");
+      switchView(__EXPAND_ALL_EXPR__, __EXPAND_ALL_MSG__);
     } else if (act === "collapse-all") switchView("", "Collapsed all blocks");
   });
 }
@@ -853,6 +898,9 @@ class SchematicBundle:
   semantics_label: str = 'Psyre'
   node_count: int = 0
   height_px: int = 560
+  embed_document: bool = False
+  has_pruned_prefixes: bool = False
+  include_expand_all: bool = True
 
   def __post_init__(self) -> None:
     validate_height_px(self.height_px)
@@ -2216,26 +2264,34 @@ def _wrap_interactive_html(
     height_px: int,
     initial_view_key: str,
     fsm_prefixes: Sequence[str],
+    embed_document: bool = False,
+    has_pruned_prefixes: bool = False,
+    include_expand_all: bool = True,
 ) -> str:
   """Wraps schematic SVG views in a zoom/pan/expand/inspect HTML widget."""
   uid = f'psyre_viz_{uuid.uuid4().hex[:8]}'
   header_title = html.escape(title or 'Psyre Stage-1 Primitive Graph')
   sem_badge = html.escape(semantics_label)
+  full_key = canonical_state_key(fsm_prefixes)
+  has_full_view = full_key in svg_views
+  show_expand_btn = include_expand_all and (
+      has_full_view or not has_pruned_prefixes
+  )
   if fsm_prefixes:
     default_hint = (
         'Pinch or use left slider to zoom · drag to pan · click ⊞/⊟ automaton '
         'box to expand/collapse · hover or click a node/edge to inspect'
     )
+    expand_btn = ''
+    if show_expand_btn:
+      expand_btn = (
+          '<button type="button" class="psyre-viz-btn" data-act="expand-all" '
+          'title="Expand all blocks">⊞ Expand All</button>'
+      )
     fsm_buttons_html = (
-        '<button type="button" class="psyre-viz-btn" data-act="expand-all" '
-        'title="Expand all blocks">⊞ Expand All</button>'
-        '<button type="button" class="psyre-viz-btn" data-act="collapse-all" '
+        expand_btn
+        + '<button type="button" class="psyre-viz-btn" data-act="collapse-all" '
         'title="Collapse all blocks">⊟ Collapse All</button>'
-    )
-    fsm_legend_html = (
-        f'<span><i class="psyre-swatch" style="background:{STYLE_AGGREGATE[0]};'
-        f'border:1px solid {STYLE_AGGREGATE[1]}"></i>automaton / node (⊞/⊟)'
-        '</span>'
     )
   else:
     default_hint = (
@@ -2243,7 +2299,20 @@ def _wrap_interactive_html(
         'node/edge to inspect'
     )
     fsm_buttons_html = ''
+  if fsm_prefixes or has_pruned_prefixes:
+    fsm_legend_html = (
+        f'<span><i class="psyre-swatch" style="background:{STYLE_AGGREGATE[0]};'
+        f'border:1px solid {STYLE_AGGREGATE[1]}"></i>automaton / node (⊞/⊟)'
+        '</span>'
+    )
+  else:
     fsm_legend_html = ''
+  if not has_pruned_prefixes and include_expand_all:
+    expand_all_expr = 'encodeStateKey(allPrefixes)'
+    expand_all_msg = '"Expanded all blocks"'
+  else:
+    expand_all_expr = _safe_inline_json(full_key)
+    expand_all_msg = _safe_inline_json('Expanded available blocks')
   encoded_views = (
       {k: v.encode('utf-8') for k, v in svg_views.items()}
       if len(svg_views) > 1
@@ -2294,16 +2363,19 @@ def _wrap_interactive_html(
       .replace('__FONT__', _FONT_STACK)
       .replace('__H__', str(height_px))
   )
-  js = (
-      _VIEWER_JS.replace('__UID__', uid)
-      .replace('__ALL_PREFIXES__', _safe_inline_json(list(fsm_prefixes)))
-      .replace('__AVAIL_KEYS__', _safe_inline_json(list(svg_views.keys())))
-      .replace('__GZ_VIEWS__', _safe_inline_json(gz_views))
-      .replace('__INIT_KEY__', _safe_inline_json(initial_view_key))
-      .replace('__DEFAULT_HINT__', _safe_inline_json(default_hint))
-      .replace('__H__', str(height_px))
-  )
-  return (
+  js_subs = {
+      '__UID__': uid,
+      '__ALL_PREFIXES__': _safe_inline_json(list(fsm_prefixes)),
+      '__AVAIL_KEYS__': _safe_inline_json(list(svg_views.keys())),
+      '__GZ_VIEWS__': _safe_inline_json(gz_views),
+      '__INIT_KEY__': _safe_inline_json(initial_view_key),
+      '__DEFAULT_HINT__': _safe_inline_json(default_hint),
+      '__EXPAND_ALL_EXPR__': expand_all_expr,
+      '__EXPAND_ALL_MSG__': expand_all_msg,
+      '__H__': str(height_px),
+  }
+  js = _JS_PLACEHOLDER_RE.sub(lambda m: js_subs[m.group(0)], _VIEWER_JS)
+  card_html = (
       f'<div id="{uid}_root" class="psyre-viz-card">'
       f'<style>{css}</style>'
       '<div class="psyre-viz-toolbar">'
@@ -2346,6 +2418,9 @@ def _wrap_interactive_html(
       f'<div class="psyre-viz-legend">{legend_html}</div>'
       f'</div><script>{js}</script></div>'
   )
+  if embed_document:
+    return f'{_EMBED_DOC_HEAD}{card_html}\n</body>\n</html>\n'
+  return card_html
 
 
 def _resolve_initial_view_key(bundle: SchematicBundle) -> str:
@@ -2440,6 +2515,9 @@ def build_visualization(bundle: SchematicBundle) -> GraphVisualization:
       height_px=bundle.height_px,
       initial_view_key=initial_key,
       fsm_prefixes=bundle.fsm_prefixes,
+      embed_document=bundle.embed_document,
+      has_pruned_prefixes=bundle.has_pruned_prefixes,
+      include_expand_all=bundle.include_expand_all,
   )
   return GraphVisualization(
       svg=svg_views[initial_key],

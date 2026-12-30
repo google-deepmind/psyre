@@ -158,16 +158,19 @@ pass:
   zoom slider (`tabindex="0"`, `ArrowUp`/`ArrowRight`/`+`,
   `ArrowDown`/`ArrowLeft`/`-`, `PageUp`/`PageDown`, `Home`/`End`, `0`, `Escape`)
   with a 1:1 marker, Ctrl/Meta+wheel zoom, two-finger pinch (with midpoint pan)
-  and Safari gesture zoom, drag pan, double-click fit, `Expand all blocks`/
-  `Collapse all blocks` toolbar buttons (shown when hierarchies exist), a
+  and Safari gesture zoom, drag pan, double-click fit, `Expand all blocks`
+  (when `include_expand_all=True`) and `Collapse all blocks` toolbar buttons
+  (shown when expandable hierarchies exist), a
   wrapping legend with back-edge/reset/cycle swatches, and `ResizeObserver`
   auto-fit for initially hidden tabs (pausing auto-fit once the user pans or
   zooms).
-- **Fragment vs. standalone HTML**: `GraphVisualization.html` and
-  `_repr_html_()` return a bare `<div id="...">` fragment suitable for notebook
-  cell output, while `GraphVisualization.save_html()` prepends
-  `<!DOCTYPE html>\n<meta charset="utf-8">\n` so standalone files render UTF-8
-  math and schematic glyphs reliably in browsers.
+- **Fragment vs. standalone HTML**: By default (`embed_document=False`),
+  `GraphVisualization.html` and `_repr_html_()` return a bare `<div id="...">`
+  fragment suitable for notebook cell output; setting `embed_document=True`
+  wraps the card in a flush-margin HTML5 document (`<!DOCTYPE html>`), and
+  `GraphVisualization.save_html()` prepends
+  `<!DOCTYPE html>\n<meta charset="utf-8">\n` when absent so standalone files
+  render UTF-8 math and schematic glyphs reliably in browsers.
 
 ## Public API Reference
 
@@ -236,10 +239,22 @@ class SchematicBundle:
     semantics_label: str = 'Psyre'
     node_count: int = 0
     height_px: int = 560
+    embed_document: bool = False
+    has_pruned_prefixes: bool = False
+    include_expand_all: bool = True
 ```
 
 Complete multi-view schematic payload transferred from `psyre.visualize` to
 `psyre.gui`. Validates `height_px` in `__post_init__` via `validate_height_px`.
+When `embed_document=True`, `build_visualization` wraps the viewer card in a
+self-contained flush-margin HTML5 document (`<!DOCTYPE html>`) suitable for
+iframes. Clicking any collapsed scope box whose prefix is absent from
+`fsm_prefixes` (or uncovered by `views`) displays an informative footer message
+instead of switching views. When `has_pruned_prefixes=True`,
+`build_visualization` keeps the automaton/node legend swatch visible even when
+`fsm_prefixes` is empty and changes the `Expand All` status message to
+`"Expanded available blocks"`. Setting `include_expand_all=False` omits the
+`Expand All` toolbar button.
 
 #### `GraphVisualization`
 
@@ -264,6 +279,16 @@ Container returned by `build_visualization` and `visualize.visualize_graph`.
   returning the written file path.
 
 ### Functions
+
+#### `canonical_state_key`
+
+```python
+def canonical_state_key(expanded: Iterable[str]) -> str
+```
+
+Encodes a set of expanded scope prefixes into a sorted, percent-escaped
+(`%` → `%25`, `|` → `%7C`), `|`-joined state key shared between
+`psyre.visualize` and `psyre.gui`.
 
 #### `validate_height_px`
 

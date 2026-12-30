@@ -3448,6 +3448,183 @@ class VisualizeTest(absltest.TestCase):
     ]
     self.assertLen(inline_delay_stubs, 1)
 
+  def test_compact_pruning_embed_document_and_max_workers(self):
+    def nested_sys():
+      x = Stream([1, 2, 3], name='x')
+
+      @psyre_node('leaf_a')
+      def leaf_a(v):
+        return fby(0, v) + 1
+
+      @psyre_node('leaf_b')
+      def leaf_b(v):
+        return fby(0, v) + 2
+
+      @psyre_node('outer')
+      def outer(v):
+        return leaf_a(v) + leaf_b(v)
+
+      @psyre_node('side')
+      def side(v):
+        return v + 3
+
+      return outer(x) + side(x)
+
+    def _parse_js_lists(html_text: str) -> tuple[list[str], list[str]]:
+      m_pfx = re.search(
+          r'const allPrefixes = (\[[^\n]*\]), allPrefixSet', html_text
+      )
+      m_keys = re.search(
+          r'const availableKeys = (\[[^\n]*\]), availableKeySet', html_text
+      )
+      self.assertIsNotNone(m_pfx)
+      self.assertIsNotNone(m_keys)
+      return json.loads(m_pfx.group(1)), json.loads(m_keys.group(1))
+
+    g = build_graph(nested_sys, timing=Timing.SYNC)
+
+    # Default unpruned render preserves legacy JS hooks and fragment output.
+    html_default = visualize.render_html(g, max_workers=1)
+    self.assertFalse(html_default.startswith('<!DOCTYPE html>'))
+    self.assertIn('let bestKey = encodeStateKey(allPrefixes)', html_default)
+    self.assertIn(
+        'switchView(encodeStateKey(allPrefixes), "Expanded all blocks")',
+        html_default,
+    )
+
+    # skip_prefix_roots keeps `outer` expandable while pruning `outer/leaf_*`,
+    # and max_workers=1 runs sequentially without spawning ThreadPoolExecutor.
+    with mock.patch.object(
+        visualize.concurrent.futures,
+        'ThreadPoolExecutor',
+        side_effect=AssertionError('max_workers=1 must run sequentially'),
+    ):
+      viz = visualize.visualize_graph(
+          g,
+          skip_prefix_roots=('outer',),
+          embed_document=True,
+          max_workers=1,
+      )
+    self.assertTrue(viz.html.startswith('<!DOCTYPE html>\n'))
+    self.assertTrue(viz.html.endswith('</html>\n'))
+    self.assertIn('.psyre-viz-card{margin:0!important;}', viz.html)
+    self.assertIn(
+        'switchView("outer|side", "Expanded available blocks")', viz.html
+    )
+    self.assertIn('if (bestLen === Infinity)', viz.html)
+    kept_pfxs, avail_keys = _parse_js_lists(viz.html)
+    self.assertEqual(kept_pfxs, ['outer', 'side'])
+    self.assertIn('outer|side', avail_keys)
+    self.assertFalse(any('outer/' in k for k in avail_keys))
+    self.assertIn('data-act="expand-all"', viz.html)
+    # save_html() on embed_document=True does not emit duplicate DOCTYPEs.
+    with open(viz.save_html(), encoding='utf-8') as f:
+      self.assertEqual(f.read().count('<!DOCTYPE html>'), 1)
+
+    # collapse_automata=False expands kept prefixes even with
+    # include_expand_all=False, leaving pruned leaves collapsed and still
+    # omitting the Expand All button.
+    viz_open = visualize.visualize_graph(
+        g,
+        collapse_automata=False,
+        skip_prefix_roots=('outer',),
+        include_expand_all=False,
+        max_workers=1,
+    )
+    self.assertIn('data-psyre-fsm-cluster="outer"', viz_open.svg)
+    self.assertIn('data-psyre-fsm-cluster="side"', viz_open.svg)
+    self.assertIn('data-psyre-fsm-box="outer/leaf_a"', viz_open.svg)
+    self.assertIn('setExpandedFromKey("outer|side")', viz_open.html)
+    self.assertNotIn('data-act="expand-all"', viz_open.html)
+
+    # include_expand_all=False omits multi-branch unions while preserving
+    # ancestor-closed single-branch nested paths.
+    html_no_all = visualize.render_html(
+        g, include_expand_all=False, max_workers=1
+    )
+    _, keys_no_all = _parse_js_lists(html_no_all)
+    self.assertEqual(
+        keys_no_all,
+        ['', 'outer', 'outer|outer/leaf_a', 'outer|outer/leaf_b', 'side'],
+    )
+    self.assertNotIn('data-act="expand-all"', html_no_all)
+    self.assertIn('data-act="collapse-all"', html_no_all)
+
+    # skip_exact_prefixes preserves unpruned siblings; a single remaining branch
+    # still omits Expand All when include_expand_all=False, and pruning all
+    # omits both hierarchy buttons while keeping the legend swatch.
+    html_partial = visualize.render_html(
+        g,
+        skip_exact_prefixes=('outer',),
+        include_expand_all=False,
+        max_workers=1,
+    )
+    self.assertEqual(_parse_js_lists(html_partial), (['side'], ['', 'side']))
+    self.assertNotIn('data-act="expand-all"', html_partial)
+    html_exact = visualize.render_html(
+        g, skip_exact_prefixes=('outer', 'side'), max_workers=1
+    )
+    self.assertEqual(_parse_js_lists(html_exact)[0], [])
+    self.assertNotIn('data-act="expand-all"', html_exact)
+    self.assertNotIn('data-act="collapse-all"', html_exact)
+    self.assertIn('automaton / node', html_exact)
+
+    # Direct SchematicBundle: default include_expand_all=True preserves the
+    # Expand All button for partial-view callers, while include_expand_all=False
+    # omits it, and placeholder-like prefix names cannot re-expand in JS.
+    base_view = gui.SchematicView(raw_svg=viz.svg, dot_src=viz.dot)
+    legacy_html = gui.render_bundle_html(
+        gui.SchematicBundle(
+            views={'': base_view},
+            fsm_prefixes=('a', 'b'),
+        )
+    )
+    self.assertIn('data-act="expand-all"', legacy_html)
+    self.assertIn(
+        'switchView(encodeStateKey(allPrefixes), "Expanded all blocks")',
+        legacy_html,
+    )
+    direct_embed = gui.render_bundle_html(
+        gui.SchematicBundle(
+            views={'': base_view},
+            fsm_prefixes=('__EXPAND_ALL_MSG__',),
+            embed_document=True,
+            has_pruned_prefixes=True,
+            include_expand_all=False,
+        )
+    )
+    self.assertTrue(direct_embed.startswith('<!DOCTYPE html>\n'))
+    self.assertNotIn('data-act="expand-all"', direct_embed)
+    self.assertIn('automaton / node', direct_embed)
+    self.assertEqual(_parse_js_lists(direct_embed)[0], ['__EXPAND_ALL_MSG__'])
+
+    # Filter normalization handles slashes, raw vs `%25`-encoded `%`, and
+    # rejects bare strings; pruning an active initial prefix raises ValueError.
+    # pylint: disable=protected-access
+    norm = visualize._normalize_prefix_filters
+    avail = ('outer', 'outer/leaf_a', 'rate%251', 'rate%251/sub')
+    self.assertEqual(norm(('/outer/', '/', ''), avail), frozenset({'outer'}))
+    self.assertEqual(
+        norm(('rate%1', '/rate%1//sub/'), avail),
+        frozenset({'rate%251', 'rate%251/sub'}),
+    )
+    self.assertEqual(norm(('rate%251',), avail), frozenset({'rate%251'}))
+    # pylint: enable=protected-access
+    with self.assertRaisesRegex(TypeError, 'skip_prefix_roots'):
+      visualize.visualize_graph(g, skip_prefix_roots='outer')
+    with self.assertRaisesRegex(TypeError, 'skip_exact_prefixes'):
+      visualize.visualize_graph(g, skip_exact_prefixes='outer')
+    with self.assertRaisesRegex(ValueError, 'Cannot prune active initial view'):
+      visualize.visualize_graph(
+          g,
+          expanded_automata=('outer/leaf_a',),
+          skip_prefix_roots=('outer',),
+      )
+    with self.assertRaisesRegex(TypeError, 'max_workers'):
+      visualize.visualize_graph(g, max_workers=True)
+    with self.assertRaisesRegex(ValueError, 'max_workers'):
+      visualize.visualize_graph(g, max_workers=0)
+
 
 if __name__ == '__main__':
   absltest.main()
