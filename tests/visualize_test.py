@@ -1427,6 +1427,54 @@ class VisualizeTest(absltest.TestCase):
     ).decode('utf-8')
     ET.fromstring(sample_svg)
 
+  def test_downstream_mask_tarjan_scc_cycles_backward_chain_and_laziness(self):
+    def intersecting_cycles_and_chain():
+      x = Stream([1, 2], name='x')
+      a = fby(0, lambda: c, name='a')
+      d = fby(0, lambda: b, name='d')
+      b = (a + d) + x
+      c = b + 1
+      exit_a = a + 2
+      exit_d = d + 3
+      # Backward-ordered chain via forward thunks (`p0 -> p1 -> p2` created in
+      # reverse order so consumers precede producers in `graph.nodes`).
+      p2 = fby(0, lambda: p1, name='p2')
+      p1 = fby(0, lambda: p0, name='p1')
+      p0 = x + 10
+      sink_only = x + 99
+      return exit_a, exit_d, c, p2, sink_only
+
+    g = build_graph(intersecting_cycles_and_chain, timing=Timing.SYNC)
+    # pylint: disable=protected-access
+    ctx = visualize._GraphVizContext(g)
+    # Laziness: querying a leaf sink only caches that sink, not the full graph.
+    sink_node = next(
+        n for n in ctx.nodes if not ctx.consumers_by_sid.get(n.output.id)
+    )
+    self.assertEqual(
+        ctx.downstream_mask((sink_node,)), ctx.nid_to_bit[sink_node.id]
+    )
+    self.assertLen(ctx._downstream_bits, 1)
+    # Verify every node and multi-seed query matches direct BFS reachability.
+    expected_by_nid: dict[int, int] = {}
+    for node in ctx.nodes:
+      expected = ctx.nid_to_bit[node.id]
+      stack = [node]
+      while stack:
+        for cons in ctx.consumers_by_sid.get(stack.pop().output.id, ()):
+          bit = ctx.nid_to_bit[cons.id]
+          if not (expected & bit):
+            expected |= bit
+            stack.append(cons)
+      expected_by_nid[node.id] = expected
+      self.assertEqual(ctx.downstream_mask((node,)), expected)
+    # Multi-seed query unions individual reachability bitmasks.
+    self.assertEqual(
+        ctx.downstream_mask((ctx.nodes[0], ctx.nodes[-1])),
+        expected_by_nid[ctx.nodes[0].id] | expected_by_nid[ctx.nodes[-1].id],
+    )
+    # pylint: enable=protected-access
+
   def test_2d_grid_stable_ordering_under_adversarial_fanin_and_partial_expand(
       self,
   ):

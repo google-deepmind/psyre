@@ -1706,20 +1706,57 @@ class _GraphVizContext:
         if cached is not None:
           mask |= cached
           continue
-        seen_mask = self.nid_to_bit[seed.id]
-        stack = [seed]
-        while stack:
-          for cons in self.consumers_by_sid.get(stack.pop().output.id, ()):
-            c_bit = self.nid_to_bit[cons.id]
-            if not (seen_mask & c_bit):
-              c_cached = self._downstream_bits.get(cons.id)
-              if c_cached is not None:
-                seen_mask |= c_cached
-              else:
-                seen_mask |= c_bit
-                stack.append(cons)
-        self._downstream_bits[seed.id] = seen_mask
-        mask |= seen_mask
+        # Lazy iterative Tarjan SCC propagation: visits each uncached reachable
+        # node/edge once and assigns one shared reachability bitmask per SCC.
+        next_idx = 0
+        index_by_id: dict[int, int] = {}
+        low_by_id: dict[int, int] = {}
+        on_stack: set[int] = set()
+        tarjan_stack: list[graph_lib.Node] = []
+        call_stack: list[tuple[graph_lib.Node, int]] = [(seed, 0)]
+        while call_stack:
+          u, ci = call_stack[-1]
+          u_id = u.id
+          if ci == 0 and u_id not in index_by_id:
+            index_by_id[u_id] = low_by_id[u_id] = next_idx
+            next_idx += 1
+            tarjan_stack.append(u)
+            on_stack.add(u_id)
+          cons_list = self.consumers_by_sid.get(u.output.id, ())
+          if ci < len(cons_list):
+            call_stack[-1] = (u, ci + 1)
+            v = cons_list[ci]
+            v_id = v.id
+            if v_id in self._downstream_bits:
+              continue
+            if v_id not in index_by_id:
+              call_stack.append((v, 0))
+            elif v_id in on_stack and index_by_id[v_id] < low_by_id[u_id]:
+              low_by_id[u_id] = index_by_id[v_id]
+          else:
+            call_stack.pop()
+            if call_stack:
+              p_id = call_stack[-1][0].id
+              if low_by_id[u_id] < low_by_id[p_id]:
+                low_by_id[p_id] = low_by_id[u_id]
+            if low_by_id[u_id] == index_by_id[u_id]:
+              comp: list[graph_lib.Node] = []
+              while True:
+                w = tarjan_stack.pop()
+                on_stack.remove(w.id)
+                comp.append(w)
+                if w.id == u_id:
+                  break
+              scc_mask = 0
+              for w in comp:
+                scc_mask |= self.nid_to_bit[w.id]
+              for w in comp:
+                for cons in self.consumers_by_sid.get(w.output.id, ()):
+                  if (c_mask := self._downstream_bits.get(cons.id)) is not None:
+                    scc_mask |= c_mask
+              for w in comp:
+                self._downstream_bits[w.id] = scc_mask
+        mask |= self._downstream_bits[seed.id]
     return mask
 
   def box_ports(
