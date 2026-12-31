@@ -31,6 +31,7 @@ core synchronous dataflow operators (`fby`, `switch`, `merge`, `when`, `reset`):
 from collections.abc import Iterator, Mapping, Sequence
 import contextlib
 import dataclasses
+import itertools
 import types
 from typing import Any
 
@@ -70,7 +71,7 @@ from psyre.match import (
     validate_discrete_tag,
     validate_exhaustiveness,
 )
-from psyre.payload import is_array_object
+from psyre.payload import is_array_object, is_dynamic_leaf
 from psyre.static_stream import StaticSequence
 from psyre.stream import Stream
 
@@ -85,7 +86,7 @@ __all__ = (
 )
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(slots=True)
 class _Transition:
   """Guarded state transition specification (for unless() and until())."""
 
@@ -142,7 +143,7 @@ def _validate_tag_in_arms(
     role: str = 'Transition target',
 ) -> None:
   """Validates that a discrete state tag matches at least one arm."""
-  if isinstance(target_tag, Stream) or is_thunk(target_tag):
+  if is_dynamic_leaf(target_tag):
     return
   if any(matches_tag(target_tag, arm.values[0]) for arm in arms):
     return
@@ -222,23 +223,29 @@ def _bind_transition_value(val: Any, env: CapturedEnv) -> Any:
     return Stream(val)
 
 
+def _static_target_key(val: Any) -> TagKey | None:
+  """Returns hashable `TagKey` for a static transition target, or `None`."""
+  if is_dynamic_leaf(val):
+    return None
+  try:
+    key = tag_key(val)
+    # Verify hashability before using `key` in adjacency/reset tag sets.
+    _ = hash(key)
+    return key
+  except (TypeError, ValueError):
+    return None
+
+
 def _is_dont_care_reset(
     trans: _Transition,
     r_const: bool,
     stateless_tags: frozenset[TagKey],
 ) -> bool:
   """Returns True when `trans.reset` targets a provably stateless arm."""
-  if (
-      not r_const
-      or not stateless_tags
-      or isinstance(trans.target, Stream)
-      or is_thunk(trans.target)
-  ):
+  if not r_const or not stateless_tags:
     return False
-  try:
-    return tag_key(trans.target) in stateless_tags
-  except (TypeError, ValueError):
-    return False
+  tgt_k = _static_target_key(trans.target)
+  return tgt_k is not None and tgt_k in stateless_tags
 
 
 def _arm_extra_values(
@@ -260,18 +267,29 @@ def _arm_extra_values(
 
 def _effective_transitions(
     transitions: Sequence[_Transition],
-) -> tuple[list[_Transition], bool]:
-  """Returns active transitions up to the first constant-True guard."""
-  active: list[_Transition] = []
+) -> Iterator[_Transition]:
+  """Yields active transitions up to the first constant-True guard."""
   for trans in transitions:
     is_const, c_val = _static_const_value(trans.cond)
-    if is_const:
-      if _scalar_bool(c_val, 'transition condition'):
-        active.append(trans)
-        return active, True
+    if not is_const:
+      yield trans
       continue
-    active.append(trans)
-  return active, False
+    if _scalar_bool(c_val, 'transition condition'):
+      yield trans
+      return
+
+
+def _iter_effective_transitions(
+    records: Sequence[ArmRecord],
+) -> Iterator[tuple[TagKey, _Transition, TagKey | None]]:
+  """Yields `(src_key, trans, static_tgt_key)` for active clauses."""
+  for rec in records:
+    src_k = tag_key(rec.arm.values[0])
+    for trans in itertools.chain(
+        _effective_transitions(rec.strong_transitions),
+        _effective_transitions(rec.weak_transitions),
+    ):
+      yield src_k, trans, _static_target_key(trans.target)
 
 
 def _find_non_reenterable_tags(
@@ -286,20 +304,11 @@ def _find_non_reenterable_tags(
   adj: dict[TagKey, set[TagKey]] = {
       tag_key(rec.arm.values[0]): set() for rec in records
   }
-  for rec in records:
-    src_k = tag_key(rec.arm.values[0])
-    eff_s, _ = _effective_transitions(rec.strong_transitions)
-    eff_w, _ = _effective_transitions(rec.weak_transitions)
-    for trans in (*eff_s, *eff_w):
-      if isinstance(trans.target, Stream) or is_thunk(trans.target):
-        return frozenset()
-      try:
-        tgt_k = tag_key(trans.target)
-        in_adj = tgt_k in adj
-      except (TypeError, ValueError):
-        return frozenset()
-      if in_adj and (src_k != tgt_k or not _is_static_false(trans.reset)):
-        adj[src_k].add(tgt_k)
+  for src_k, trans, tgt_k in _iter_effective_transitions(records):
+    if tgt_k is None:
+      return frozenset()
+    if tgt_k in adj and (src_k != tgt_k or not _is_static_false(trans.reset)):
+      adj[src_k].add(tgt_k)
   non_reenterable: set[TagKey] = set()
   for start_k, neighbors in adj.items():
     seen = set(neighbors)
@@ -333,21 +342,13 @@ def _find_states_needing_reset(
   all_stateful = {
       tag_key(rec.arm.values[0]) for rec in records
   } - stateless_tags
-  for rec in records:
-    eff_s, _ = _effective_transitions(rec.strong_transitions)
-    eff_w, _ = _effective_transitions(rec.weak_transitions)
-    for trans in (*eff_s, *eff_w):
-      if _is_static_false(trans.reset):
-        continue
-      if isinstance(trans.target, Stream) or is_thunk(trans.target):
-        return frozenset(all_stateful)
-      try:
-        tgt_k = tag_key(trans.target)
-        is_dont_care = tgt_k in dont_care_reset_tags
-      except (TypeError, ValueError):
-        return frozenset(all_stateful)
-      if not is_dont_care:
-        needed.add(tgt_k)
+  for _, trans, tgt_k in _iter_effective_transitions(records):
+    if _is_static_false(trans.reset):
+      continue
+    if tgt_k is None:
+      return frozenset(all_stateful)
+    if tgt_k not in dont_care_reset_tags:
+      needed.add(tgt_k)
   return frozenset(needed)
 
 
@@ -390,9 +391,7 @@ def _fold_transitions(
   for trans, dont_care in reversed(guarded):
     with trans.env.restore():
       cond_val = (
-          trans.cond
-          if isinstance(trans.cond, Stream) or is_thunk(trans.cond)
-          else Stream(trans.cond)
+          trans.cond if is_dynamic_leaf(trans.cond) else Stream(trans.cond)
       )
       mode_acc = _select_transition_value(cond_val, trans.target, mode_acc)
       if not dont_care:
@@ -400,6 +399,135 @@ def _fold_transitions(
             cond_val, trans.reset, reset_acc, is_reset=True
         )
   return mode_acc, reset_acc
+
+
+def _analyze_automaton_resets(
+    curr_builder: GraphBuilder,
+    ctx: BlockContext,
+    arms: Sequence[MatchArm],
+) -> tuple[frozenset[TagKey], frozenset[TagKey], bool]:
+  """Computes `(dont_care_reset_tags, states_needing_reset, has_weak_reset)`."""
+  stateless_tags = frozenset(
+      tag_key(rec.arm.values[0])
+      for rec in ctx.arm_records
+      if curr_builder.arm_is_stateless(
+          rec.arm_scope,
+          extra_values=_arm_extra_values(rec, ctx.default_outputs),
+      )
+  )
+  dont_care_reset_tags = stateless_tags | _find_non_reenterable_tags(
+      ctx.arm_records
+  )
+  states_needing_reset = _find_states_needing_reset(
+      ctx.arm_records, stateless_tags, dont_care_reset_tags
+  )
+  has_weak_reset = False
+  for rec in ctx.arm_records:
+    for trans in rec.weak_transitions:
+      _validate_tag_in_arms(trans.target, arms)
+    for trans in _effective_transitions(rec.weak_transitions):
+      is_const_rst, rst_val = _static_const_value(trans.reset)
+      if not _is_dont_care_reset(
+          trans, is_const_rst, dont_care_reset_tags
+      ) and not (is_const_rst and not _scalar_bool(rst_val, 'reset')):
+        has_weak_reset = True
+  return dont_care_reset_tags, states_needing_reset, has_weak_reset
+
+
+def _lower_strong_transitions(
+    records: Sequence[ArmRecord],
+    arms: Sequence[MatchArm],
+    pns_stream: Any,
+    pnr_stream: Any,
+    dont_care_reset_tags: frozenset[TagKey],
+) -> tuple[Any, Any]:
+  """Lowers strong `unless` clauses into `(s_stream, r_stream)`."""
+  strong_arms: dict[TagKey, int] = {}
+  strong_states: list[Any] = []
+  strong_resets: list[Any] = []
+  for idx, rec in enumerate(records):
+    tag = rec.arm.values[0]
+    strong_arms[tag_key(tag)] = idx
+    st_val, rst_val = _fold_transitions(
+        rec.strong_transitions,
+        tag,
+        pnr_stream,
+        arms,
+        stateless_tags=dont_care_reset_tags,
+    )
+    strong_states.append(st_val)
+    strong_resets.append(rst_val)
+  strong_lookup = MergeSelector(is_boolean=False, arms=strong_arms)
+  s_stream = switch(
+      pns_stream, *strong_states, lookup=strong_lookup, name='state_s'
+  )
+  if all(_is_static_false(v) for v in strong_resets):
+    r_stream: Any = False
+  elif all(v is pnr_stream for v in strong_resets):
+    r_stream = pnr_stream
+  else:
+    r_stream = switch(
+        pns_stream, *strong_resets, lookup=strong_lookup, name='state_r'
+    )
+  return s_stream, r_stream
+
+
+def _lower_weak_transitions(
+    ctx: BlockContext,
+    arms: Sequence[MatchArm],
+    s_stream: Any,
+    states_needing_reset: frozenset[TagKey],
+    dont_care_reset_tags: frozenset[TagKey],
+    *,
+    has_weak: bool,
+    has_weak_reset: bool,
+) -> None:
+  """Binds per-state scopes/resets and lowers weak `until` merges onto `ctx`."""
+  weak_scopes: list[ArmScope] = []
+  weak_envs: list[CapturedEnv] = []
+  weak_states: list[Any] = []
+  weak_resets: list[Any] = []
+  for rec in ctx.arm_records:
+    rec.arm_scope.cond = s_stream
+    tk = tag_key(rec.arm.values[0])
+    rec.reset_stream = (
+        ctx.r_stream if tk in states_needing_reset else Stream(False)
+    )
+    weak_scopes.append(rec.arm_scope)
+    if has_weak:
+      with push_arm(rec.arm_scope):
+        with push_reset(rec.reset_thunk):
+          weak_envs.append(CapturedEnv.capture())
+          ns_next, nr_next = _fold_transitions(
+              rec.weak_transitions,
+              rec.arm.values[0],
+              False,
+              arms,
+              stateless_tags=dont_care_reset_tags,
+          )
+      weak_states.append(ns_next)
+      weak_resets.append(nr_next)
+
+  if has_weak:
+    ctx.ns_stream = merge_arm_outputs(
+        s_stream,
+        arms,
+        weak_states,
+        name='state_ns',
+        arm_scopes=weak_scopes,
+        arm_envs=weak_envs,
+    )
+  else:
+    ctx.ns_stream = s_stream
+  if has_weak_reset:
+    ctx.nr_stream = merge_arm_outputs(
+        s_stream,
+        arms,
+        weak_resets,
+        name='state_nr',
+        arm_scopes=weak_scopes,
+        arm_envs=weak_envs,
+    )
 
 
 @contextlib.contextmanager
@@ -412,7 +540,7 @@ def automaton(
     raise TypeError(
         f'automaton(name=...) must be a str, got {type(name).__name__}.'
     )
-  if init is not UNSET and not isinstance(init, Stream) and not is_thunk(init):
+  if init is not UNSET and not is_dynamic_leaf(init):
     validate_discrete_tag(init, 'automaton(init=...)')
   curr_builder = require_builder()
   fsm_prefix = name if name else f'fsm_{curr_builder.next_fsm_id()}'
@@ -446,32 +574,11 @@ def automaton(
     #   s_stream / r_stream = strong `unless` switch on `pns` (this tick)
     #   state bodies + `last()` run on `(s_stream == tag)` reset by `r_stream`
     #   ns_stream / nr_stream = weak `until` merge on `s_stream` (next tick)
-    stateless_tags = frozenset(
-        tag_key(rec.arm.values[0])
-        for rec in ctx.arm_records
-        if curr_builder.arm_is_stateless(
-            rec.arm_scope,
-            extra_values=_arm_extra_values(rec, ctx.default_outputs),
-        )
+    dont_care_reset_tags, states_needing_reset, has_weak_reset = (
+        _analyze_automaton_resets(curr_builder, ctx, arms)
     )
-    non_reenterable_tags = _find_non_reenterable_tags(ctx.arm_records)
-    dont_care_reset_tags = stateless_tags | non_reenterable_tags
-    states_needing_reset = _find_states_needing_reset(
-        ctx.arm_records, stateless_tags, dont_care_reset_tags
-    )
-
     has_strong = any(rec.strong_transitions for rec in ctx.arm_records)
     has_weak = any(rec.weak_transitions for rec in ctx.arm_records)
-    has_weak_reset = False
-    for rec in ctx.arm_records:
-      for trans in rec.weak_transitions:
-        _validate_tag_in_arms(trans.target, arms)
-      eff_w, _ = _effective_transitions(rec.weak_transitions)
-      for trans in eff_w:
-        if not _is_dont_care_reset(
-            trans, _static_const_value(trans.reset)[0], dont_care_reset_tags
-        ) and not _is_static_false(trans.reset):
-          has_weak_reset = True
 
     pns_stream = fby(init_state, lambda: ctx.ns_stream, name='pns')
     pnr_stream: Any = (
@@ -479,86 +586,24 @@ def automaton(
         if has_weak_reset
         else False
     )
-
     if has_strong:
-      strong_arms: dict[TagKey, int] = {}
-      strong_states: list[Any] = []
-      strong_resets: list[Any] = []
-      for idx, rec in enumerate(ctx.arm_records):
-        tag = rec.arm.values[0]
-        strong_arms[tag_key(tag)] = idx
-        st_val, rst_val = _fold_transitions(
-            rec.strong_transitions,
-            tag,
-            pnr_stream,
-            arms,
-            stateless_tags=dont_care_reset_tags,
-        )
-        strong_states.append(st_val)
-        strong_resets.append(rst_val)
-      strong_lookup = MergeSelector(is_boolean=False, arms=strong_arms)
-      s_stream = switch(
-          pns_stream, *strong_states, lookup=strong_lookup, name='state_s'
+      s_stream, r_stream = _lower_strong_transitions(
+          ctx.arm_records, arms, pns_stream, pnr_stream, dont_care_reset_tags
       )
-      if all(_is_static_false(v) for v in strong_resets):
-        r_stream: Any = False
-      elif all(v is pnr_stream for v in strong_resets):
-        r_stream = pnr_stream
-      else:
-        r_stream = switch(
-            pns_stream, *strong_resets, lookup=strong_lookup, name='state_r'
-        )
     else:
       s_stream, r_stream = pns_stream, pnr_stream
 
     ctx.s_stream = s_stream
     ctx.r_stream = Stream(r_stream)
-
-    weak_scopes: list[ArmScope] = []
-    weak_envs: list[CapturedEnv] = []
-    weak_states: list[Any] = []
-    weak_resets: list[Any] = []
-    for rec in ctx.arm_records:
-      rec.arm_scope.cond = s_stream
-      tk = tag_key(rec.arm.values[0])
-      rec.reset_stream = (
-          ctx.r_stream if tk in states_needing_reset else Stream(False)
-      )
-      weak_scopes.append(rec.arm_scope)
-      if has_weak:
-        with push_arm(rec.arm_scope):
-          with push_reset(rec.reset_thunk):
-            weak_envs.append(CapturedEnv.capture())
-            ns_next, nr_next = _fold_transitions(
-                rec.weak_transitions,
-                rec.arm.values[0],
-                False,
-                arms,
-                stateless_tags=dont_care_reset_tags,
-            )
-        weak_states.append(ns_next)
-        weak_resets.append(nr_next)
-
-    if has_weak:
-      ctx.ns_stream = merge_arm_outputs(
-          s_stream,
-          arms,
-          weak_states,
-          name='state_ns',
-          arm_scopes=weak_scopes,
-          arm_envs=weak_envs,
-      )
-    else:
-      ctx.ns_stream = s_stream
-    if has_weak_reset:
-      ctx.nr_stream = merge_arm_outputs(
-          s_stream,
-          arms,
-          weak_resets,
-          name='state_nr',
-          arm_scopes=weak_scopes,
-          arm_envs=weak_envs,
-      )
+    _lower_weak_transitions(
+        ctx,
+        arms,
+        s_stream,
+        states_needing_reset,
+        dont_care_reset_tags,
+        has_weak=has_weak,
+        has_weak_reset=has_weak_reset,
+    )
     finalize_named_outputs(ctx, s_stream, arms)
 
 

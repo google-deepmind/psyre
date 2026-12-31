@@ -72,7 +72,7 @@ __all__ = (
 )
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, slots=True)
 class MatchArm:
   """Descriptor for a single arm of a match() or automaton() block."""
 
@@ -80,7 +80,7 @@ class MatchArm:
   is_wildcard: bool = False
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(slots=True)
 class ArmRecord:
   """Collected transitions, arm scope, and named outputs for a single arm."""
 
@@ -95,7 +95,7 @@ class ArmRecord:
   reset_stream: Any = None
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(slots=True)
 class BlockContext:
   """Active Stage-1 construction state for a match() or automaton() block."""
 
