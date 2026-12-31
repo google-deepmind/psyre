@@ -163,6 +163,15 @@ def _peel_causal_prefix(
   return nodes, order, preds, succs, in_deg
 
 
+def _rotate_cycle(
+    nodes: Sequence[Node], cycle_ids: Sequence[int]
+) -> tuple[Node, ...]:
+  """Rotates an elementary cycle to start at its minimum node ID."""
+  min_pos, _ = min(enumerate(cycle_ids), key=lambda item: item[1])
+  rotated = (*cycle_ids[min_pos:], *cycle_ids[:min_pos])
+  return tuple(nodes[node_id] for node_id in rotated)
+
+
 def _extract_shortest_cycle(
     nodes: Sequence[Node],
     preds: Sequence[Sequence[Node]],
@@ -202,9 +211,7 @@ def _extract_shortest_cycle(
         parent[v_id] = u_id
         bfs_queue.append(v_id)
 
-  min_pos = min(range(len(cycle_ids)), key=cycle_ids.__getitem__)
-  rotated = cycle_ids[min_pos:] + cycle_ids[:min_pos]
-  return tuple(nodes[node_id] for node_id in rotated)
+  return _rotate_cycle(nodes, cycle_ids)
 
 
 def _find_nonpositive_delay_cycle(
@@ -275,9 +282,25 @@ def _find_nonpositive_delay_cycle(
     cycle_ids.append(nxt)
     nxt = parent[nxt]
   cycle_ids.reverse()
-  min_pos = min(range(len(cycle_ids)), key=cycle_ids.__getitem__)
-  rotated = cycle_ids[min_pos:] + cycle_ids[:min_pos]
-  return tuple(nodes[node_id] for node_id in rotated)
+  return _rotate_cycle(nodes, cycle_ids)
+
+
+def _analyze_causality(
+    graph: Graph,
+    domain: Domain | None = None,
+    clocks: Any = None,
+) -> tuple[tuple[Node, ...], tuple[Node, ...] | None]:
+  """Returns `(causal_order, cycle)` where `cycle` is non-None iff non-causal."""
+  nodes, order, preds, succs, in_deg = _peel_causal_prefix(
+      graph, domain, clocks=clocks
+  )
+  if len(order) < len(nodes):
+    return (), _extract_shortest_cycle(nodes, preds, succs, in_deg)
+  if (graph.domain if domain is None else domain) is Domain.SCOTT:
+    return tuple(order), None
+  return tuple(order), _find_nonpositive_delay_cycle(
+      graph, nodes, clocks=clocks
+  )
 
 
 def find_instantaneous_cycle(
@@ -307,14 +330,8 @@ def find_instantaneous_cycle(
   Raises:
     RuntimeError: If `graph` has not been finalized.
   """
-  nodes, order, preds, succs, in_deg = _peel_causal_prefix(
-      graph, domain, clocks=clocks
-  )
-  if len(order) == len(nodes):
-    if (graph.domain if domain is None else domain) is Domain.SCOTT:
-      return None
-    return _find_nonpositive_delay_cycle(graph, nodes, clocks=clocks)
-  return _extract_shortest_cycle(nodes, preds, succs, in_deg)
+  _, cycle = _analyze_causality(graph, domain, clocks=clocks)
+  return cycle
 
 
 def check_causality(
@@ -358,17 +375,27 @@ def topological_sort(
     RuntimeError: If `graph` has not been finalized.
     CausalityError: If an instantaneous dependency cycle exists in `graph`.
   """
-  nodes, order, preds, succs, in_deg = _peel_causal_prefix(
-      graph, domain, clocks=clocks
+  order, cycle = _analyze_causality(graph, domain, clocks=clocks)
+  if cycle is not None:
+    raise CausalityError(cycle)
+  return order
+
+
+def post_eof_stream_ids(graph: Graph) -> frozenset[int]:
+  """Returns stream IDs transitively reachable from any `post` node."""
+  graph.require_finalized()
+  queue = collections.deque(
+      node.output for node in graph.nodes if node.is_primitive('post')
   )
-  if len(order) < len(nodes):
-    raise CausalityError(_extract_shortest_cycle(nodes, preds, succs, in_deg))
-  if (graph.domain if domain is None else domain) is Domain.SCOTT:
-    return tuple(order)
-  delay_cycle = _find_nonpositive_delay_cycle(graph, nodes, clocks=clocks)
-  if delay_cycle is not None:
-    raise CausalityError(delay_cycle)
-  return tuple(order)
+  if not queue:
+    return frozenset()
+  seen: set[int] = {s.id for s in queue}
+  while queue:
+    for consumer in graph.consumers(queue.popleft()):
+      if consumer.output.id not in seen:
+        seen.add(consumer.output.id)
+        queue.append(consumer.output)
+  return frozenset(seen)
 
 
 def causal_node_order(

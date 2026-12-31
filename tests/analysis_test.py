@@ -22,6 +22,7 @@ from psyre.analysis import (
     CausalityError,
     check_causality,
     find_instantaneous_cycle,
+    post_eof_stream_ids,
     topological_sort,
 )
 from psyre.automaton import (
@@ -292,6 +293,34 @@ class AnalysisTest(absltest.TestCase):
       self.assertEqual(
           a_trace, [Bottom, Bottom, Bottom] if sem is Timing.SYNC else []
       )
+
+  def test_post_eof_stream_ids(self):
+    with self.assertRaisesRegex(RuntimeError, 'finalized'):
+      post_eof_stream_ids(Graph())
+
+    g_plain = build_graph(lambda: counter(start=0) + 1, optimize=False)
+    self.assertEmpty(post_eof_stream_ids(g_plain))
+
+    def branching_and_cyclic():
+      src = counter(start=0, name='src')
+      side = src + 10
+      side.name = 'side'
+      p = post(src, 1)
+      p.name = 'p'
+      branch = p + 1
+      branch.name = 'branch'
+      acc = fby(0, lambda: acc + p)
+      acc.name = 'acc'
+      return side, branch, acc
+
+    g = build_graph(branching_and_cyclic, optimize=False)
+    named = g.resolve_named_streams(('src', 'side', 'p', 'branch', 'acc'))
+    eof_ids = post_eof_stream_ids(g)
+    self.assertNotIn(named['src'].id, eof_ids)
+    self.assertNotIn(named['side'].id, eof_ids)
+    self.assertIn(named['p'].id, eof_ids)
+    self.assertIn(named['branch'].id, eof_ids)
+    self.assertIn(named['acc'].id, eof_ids)
 
 
 if __name__ == '__main__':

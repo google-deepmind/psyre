@@ -22,6 +22,7 @@ clock polymorphism and synchronous/asynchronous equivalence (Halbwachs et al.,
 
 import collections
 from collections.abc import Iterable, Iterator, Sequence
+import dataclasses
 import types
 from typing import Any
 
@@ -320,6 +321,34 @@ def eliminate_dead_code(
   return graph
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class _PassContext:
+  """Pass-invariant state threaded across algebraic simplification helpers."""
+
+  graph: Graph
+  clocks: clock.ClockAnalysis
+  protected_nodes: frozenset[Node]
+  eof_ids: frozenset[int]
+  clock_meta_ids: frozenset[int]
+  pinned_ids: frozenset[int]
+
+
+def _lookup_covers_domain(
+    lookup: MergeSelector,
+    domain: Iterable[Any],
+) -> bool:
+  """Returns True when every tag in `domain` resolves cleanly in `lookup`."""
+  has_default = lookup.default_index is not None
+  try:
+    # Probe `lookup.arms` even when a default arm exists so tags whose
+    # `tag_key`, `__hash__`, or `__eq__` raises fail conservatively.
+    return all(
+        (common.tag_key(v) in lookup.arms) or has_default for v in domain
+    )
+  except (TypeError, ValueError, RuntimeError):
+    return False
+
+
 def _clock_compatible(
     clocks: clock.ClockAnalysis,
     node: Node,
@@ -366,23 +395,6 @@ def _clock_compatible(
         return False
     return True
   return clocks.stream_clock(replacement) == out_clk
-
-
-def _may_truncate_eof(graph: Graph) -> frozenset[int]:
-  """Returns stream IDs transitively reachable from any `post` node."""
-  queue: collections.deque[Stream] = collections.deque(
-      node.output for node in graph.nodes if node.is_primitive('post')
-  )
-  if not queue:
-    return frozenset()
-  seen: set[int] = {s.id for s in queue}
-  while queue:
-    stream = queue.popleft()
-    for consumer in graph.consumers(stream):
-      if consumer.output.id not in seen:
-        seen.add(consumer.output.id)
-        queue.append(consumer.output)
-  return frozenset(seen)
 
 
 def _preserves_eof(
@@ -531,12 +543,7 @@ def _selector_tag_domain(
 
   for mux_sel_id, lk in mux_checks:
     sel_vals = seed_vals[mux_sel_id]
-    if not sel_vals:
-      return None
-    try:
-      if any(common.tag_key(v) not in lk.arms for v in sel_vals.values()):
-        return None
-    except (TypeError, ValueError, RuntimeError):
+    if not sel_vals or not _lookup_covers_domain(lk, sel_vals.values()):
       return None
 
   root_vals = seed_vals[root.id]
@@ -722,16 +729,16 @@ def _set_node_primitive(
 
 
 def _collapse_mux_arms(
-    graph: Graph,
-    clocks: clock.ClockAnalysis,
+    ctx: _PassContext,
     node: Node,
     sel_s: Stream,
     lookup: MergeSelector,
     unwrapped: Sequence[Stream | None],
     sel_domain: tuple[Any, ...] | None,
-    clock_meta_ids: frozenset[int] = frozenset(),
 ) -> Stream | None:
   """Returns collapsed replacement for an exhaustive mux's unwrapped arms."""
+  graph = ctx.graph
+
   def is_identity_arm(arm_idx: int, expected_val: Any) -> bool:
     src = unwrapped[arm_idx]
     return src is not None and (
@@ -757,7 +764,9 @@ def _collapse_mux_arms(
     ) and all(
         is_identity_arm(idx, val) for (_, val), idx in lookup.arms.items()
     )
-  if identity_match and _clock_compatible(clocks, node, sel_s, clock_meta_ids):
+  if identity_match and _clock_compatible(
+      ctx.clocks, node, sel_s, ctx.clock_meta_ids
+  ):
     return sel_s
 
   first = unwrapped[0]
@@ -767,7 +776,7 @@ def _collapse_mux_arms(
           s is not None and stream_lib.same_stream_or_const(s, first)
           for s in unwrapped[1:]
       )
-      and _clock_compatible(clocks, node, first, clock_meta_ids)
+      and _clock_compatible(ctx.clocks, node, first, ctx.clock_meta_ids)
   ):
     return first
   return None
@@ -809,28 +818,15 @@ def _is_total_control_op(graph: Graph, prod: Node) -> bool:
     dom = _selector_tag_domain(graph, sel)
     if dom is None:
       return lk.default_index is not None and graph.is_bool_stream(sel)
-    try:
-      if lk.default_index is not None:
-        for v in dom:
-          _ = common.tag_key(v) in lk.arms
-        return True
-      return all(common.tag_key(v) in lk.arms for v in dom)
-    except (TypeError, ValueError, RuntimeError):
-      return False
+    return _lookup_covers_domain(lk, dom)
   return False
 
 
 def _demote_merge_to_switch(
-    graph: Graph,
-    clocks: clock.ClockAnalysis,
+    ctx: _PassContext,
     node: Node,
     sel_s: Stream,
     lookup: MergeSelector,
-    protected_nodes: frozenset[Node],
-    root_ids: frozenset[int],
-    arm_cond_ids: frozenset[int],
-    eof_ids: frozenset[int],
-    clock_meta_ids: frozenset[int],
 ) -> bool:
   """Demotes an exhaustive `merge` to `switch` by lifting total control arms."""
   # Key soundness invariants:
@@ -845,6 +841,7 @@ def _demote_merge_to_switch(
   #    every arm eagerly and would propagate early EOF from inactive arms.
   # 4. All mutations happen in place on the finalized `Graph`; the caller
   #    returns `restart_pass=True` so `check_clocks` and DCE refresh at once.
+  graph, clocks = ctx.graph, ctx.clocks
   arm_streams = node.inputs[1:]
   lifted_by_id: dict[int, Node] = {}
   rewired_inputs: dict[int, tuple[Stream, ...]] = {}
@@ -874,10 +871,8 @@ def _demote_merge_to_switch(
     prod = graph.producer(stream)
     if (
         prod is None
-        or prod in protected_nodes
-        or stream.id in root_ids
-        or stream.id in arm_cond_ids
-        or stream.id in clock_meta_ids
+        or prod in ctx.protected_nodes
+        or stream.id in ctx.pinned_ids
         or graph.has_explicit_name(stream)
         or prod.id in visiting
         or clocks.node_clock(prod) != arm_clk
@@ -909,7 +904,7 @@ def _demote_merge_to_switch(
 
   if not used_when and not lifted_by_id:
     return False
-  if eof_ids and any(s.id in eof_ids for s in unwrapped_leaves):
+  if ctx.eof_ids and any(s.id in ctx.eof_ids for s in unwrapped_leaves):
     return False
   for ln in lifted_by_id.values():
     if any(
@@ -931,30 +926,30 @@ def _demote_merge_to_switch(
   return True
 
 
-def _factor_switch_guard(
-    graph: Graph,
-    clocks: clock.ClockAnalysis,
+@dataclasses.dataclass(frozen=True, slots=True)
+class _FactorableGuard:
+  """Factorable `ifthenelse` guard extracted from an exhaustive `switch`."""
+
+  cond: Stream
+  reusable: tuple[Node, ...]
+  then_val: Stream | None
+  then_arms: tuple[Stream, ...]
+  else_val: Stream | None
+  else_arms: tuple[Stream, ...]
+
+
+def _pick_factorable_guard(
+    ctx: _PassContext,
     node: Node,
     sel_s: Stream,
     lookup: MergeSelector,
     sel_domain: tuple[Any, ...] | None,
-    protected_nodes: frozenset[Node],
-    root_ids: frozenset[int],
-    arm_cond_ids: frozenset[int],
-    eof_ids: frozenset[int],
-    clock_meta_ids: frozenset[int],
-) -> bool:
-  """Factors a shared leading `ifthenelse` guard out of an exhaustive `switch`."""
-  # Rewrites `switch(s, ite(c, t_0, e_0), ..., ite(c, t_k, e_k))` into
-  # `ite(c, switch(s, t_...), switch(s, e_...))` (collapsing either branch via
-  # `_collapse_mux_arms` whenever all its arms agree or equal `sel_s`).
-  # Finalized `Graph`s disallow `add_node()`, so factoring is strictly in place:
-  # the cost gate `len(reusable) > needed_switches` simultaneously guarantees
-  # strict node-count reduction AND enough exclusive, unnamed `ite` nodes to
-  # repurpose as the 0, 1, or 2 residual `switch` nodes.
+) -> _FactorableGuard | None:
+  """Finds the best `ifthenelse` guard to factor out of an exhaustive `switch`."""
+  graph, clocks, eof_ids = ctx.graph, ctx.clocks, ctx.eof_ids
   arm_streams = node.inputs[1:]
   if len(arm_streams) < 2:
-    return False
+    return None
   node_clk = clocks.node_clock(node)
   arm_ites: list[Node | None] = []
   by_cond: dict[int, tuple[Stream, list[Node]]] = {}
@@ -971,11 +966,9 @@ def _factor_switch_guard(
       cond_s = prod.inputs[0]
       entry = by_cond.setdefault(cond_s.id, (cond_s, []))
       if (
-          prod not in protected_nodes
+          prod not in ctx.protected_nodes
           and arm_h is not sel_s
-          and arm_h.id not in root_ids
-          and arm_h.id not in arm_cond_ids
-          and arm_h.id not in clock_meta_ids
+          and arm_h.id not in ctx.pinned_ids
           and prod.arms == node.arms
           and graph.consumers(arm_h) == (node,)
           and not graph.has_explicit_name(arm_h)
@@ -993,115 +986,99 @@ def _factor_switch_guard(
       continue
     then_arms: list[Stream] = []
     else_arms: list[Stream] = []
-    orig_eof_ids: set[int] = set()
-    if eof_ids:
-      for s in node.inputs:
-        if s.id in eof_ids:
-          orig_eof_ids.add(s.id)
-    for arm_h, prod in zip(arm_streams, arm_ites):
+    orig_eof_ids = (
+        {s.id for s in node.inputs if s.id in eof_ids} if eof_ids else set()
+    )
+    for arm_h, prod in zip(arm_streams, arm_ites, strict=True):
       if prod is not None and prod.inputs[0] is cond_s:
         then_arms.append(prod.inputs[1])
         else_arms.append(prod.inputs[2])
         if eof_ids:
-          for s in prod.inputs:
-            if s.id in eof_ids:
-              orig_eof_ids.add(s.id)
+          orig_eof_ids.update(s.id for s in prod.inputs if s.id in eof_ids)
       else:
         then_arms.append(arm_h)
         else_arms.append(arm_h)
     then_val = _collapse_mux_arms(
-        graph,
-        clocks,
-        node,
-        sel_s,
-        lookup,
-        then_arms,
-        sel_domain,
-        clock_meta_ids,
+        ctx, node, sel_s, lookup, then_arms, sel_domain
     )
     else_val = _collapse_mux_arms(
-        graph,
-        clocks,
-        node,
-        sel_s,
-        lookup,
-        else_arms,
-        sel_domain,
-        clock_meta_ids,
+        ctx, node, sel_s, lookup, else_arms, sel_domain
     )
     needed_switches = (then_val is None) + (else_val is None)
     if len(reusable) <= needed_switches:
       continue
     if eof_ids and orig_eof_ids:
       kept_ids: set[int] = {cond_s.id}
-      if then_val is not None:
-        kept_ids.add(then_val.id)
-      else:
-        kept_ids.add(sel_s.id)
-        kept_ids.update(s.id for s in then_arms)
-      if else_val is not None:
-        kept_ids.add(else_val.id)
-      else:
-        kept_ids.add(sel_s.id)
-        kept_ids.update(s.id for s in else_arms)
+      for val, branch_arms in ((then_val, then_arms), (else_val, else_arms)):
+        if val is not None:
+          kept_ids.add(val.id)
+        else:
+          kept_ids.add(sel_s.id)
+          kept_ids.update(s.id for s in branch_arms)
       # Allow dropping an exclusive `ite` output when all its EOF inputs remain.
       replaced_ite_ids = {p.output.id for p in reusable}
       if not (orig_eof_ids - replaced_ite_ids) <= kept_ids:
         continue
-
-    pool = iter(reusable)
-    pfx = '/'.join(seg for seg, _ in node.prefixes)
-    sw_name = f'{pfx}/switch' if pfx else 'switch'
-
-    def materialize_branch(
-        collapsed: Stream | None,
-        branch_arms: Sequence[Stream],
-        *,
-        _pool: Iterator[Node] = pool,
-        _sw_name: str = sw_name,
-    ) -> Stream:
-      if collapsed is not None:
-        return collapsed
-      sw_node = next(_pool)
-      sw_node.prefixes = node.prefixes
-      sw_node.node_scopes = node.node_scopes
-      sw_node.name = _sw_name
-      sw_node.output.name = _sw_name
-      _set_node_primitive(
-          graph,
-          sw_node,
-          'switch',
-          inputs=(sel_s, *branch_arms),
-          kwargs={'lookup': lookup},
-      )
-      return sw_node.output
-
-    then_s = materialize_branch(then_val, then_arms)
-    else_s = materialize_branch(else_val, else_arms)
-    _set_node_primitive(
-        graph,
-        node,
-        'ifthenelse',
-        inputs=(cond_s, then_s, else_s),
-        kwargs={},
+    return _FactorableGuard(
+        cond=cond_s,
+        reusable=tuple(reusable),
+        then_val=then_val,
+        then_arms=tuple(then_arms),
+        else_val=else_val,
+        else_arms=tuple(else_arms),
     )
-    return True
-  return False
+  return None
 
 
-def _is_const_false_reset_stream(graph: Graph, r_s: Stream) -> bool:
-  """Returns True when `r_s` is constant `False` under `when`/`whennot`."""
-  val = graph.const_bool(graph.unwrap_when(r_s))
-  return val is not None and not val
-
-
-def _prune_trailing_const_false_resets(
-    graph: Graph,
-    clocks: clock.ClockAnalysis,
+def _factor_switch_guard(
+    ctx: _PassContext,
     node: Node,
-    eof_ids: frozenset[int],
+    sel_s: Stream,
+    lookup: MergeSelector,
+    sel_domain: tuple[Any, ...] | None,
 ) -> bool:
+  """Factors a shared leading `ifthenelse` guard out of an exhaustive `switch`."""
+  picked = _pick_factorable_guard(ctx, node, sel_s, lookup, sel_domain)
+  if picked is None:
+    return False
+  pool = iter(picked.reusable)
+  pfx = '/'.join(seg for seg, _ in node.prefixes)
+  sw_name = f'{pfx}/switch' if pfx else 'switch'
+
+  def _branch_stream(
+      collapsed: Stream | None, branch_arms: Sequence[Stream]
+  ) -> Stream:
+    if collapsed is not None:
+      return collapsed
+    sw_node = next(pool)
+    sw_node.prefixes = node.prefixes
+    sw_node.node_scopes = node.node_scopes
+    sw_node.name = sw_name
+    sw_node.output.name = sw_name
+    _set_node_primitive(
+        ctx.graph,
+        sw_node,
+        'switch',
+        inputs=(sel_s, *branch_arms),
+        kwargs={'lookup': lookup},
+    )
+    return sw_node.output
+
+  then_s = _branch_stream(picked.then_val, picked.then_arms)
+  else_s = _branch_stream(picked.else_val, picked.else_arms)
+  _set_node_primitive(
+      ctx.graph,
+      node,
+      'ifthenelse',
+      inputs=(picked.cond, then_s, else_s),
+      kwargs={},
+  )
+  return True
+
+
+def _prune_trailing_const_false_resets(ctx: _PassContext, node: Node) -> bool:
   """Drops trailing constant-`False` resets while preserving subclock anchors."""
+  graph, clocks, eof_ids = ctx.graph, ctx.clocks, ctx.eof_ids
   # Only *trailing* entries may be truncated because `Node.arms_at_reset(idx)`
   # indexes `node.resets` positionally. On `BASE_CLOCK` all trailing `False`
   # resets drop freely. On subclocks (`not node_clk.is_base`) three invariants
@@ -1130,7 +1107,7 @@ def _prune_trailing_const_false_resets(
   while end > 0:
     idx = end - 1
     r_s = node.resets[idx]
-    if not _is_const_false_reset_stream(graph, r_s) or (
+    if not graph.is_const_false_reset(r_s) or (
         eof_ids and r_s.id in eof_ids
     ):
       break
@@ -1155,16 +1132,9 @@ def _prune_trailing_const_false_resets(
   return True
 
 
-def _simplify_static_stream(
-    graph: Graph,
-    clocks: clock.ClockAnalysis,
-    node: Node,
-    root_ids: frozenset[int],
-    arm_cond_ids: frozenset[int],
-    eof_ids: frozenset[int],
-    clock_meta_ids: frozenset[int],
-) -> Stream | None:
+def _simplify_static_stream(ctx: _PassContext, node: Node) -> Stream | None:
   """Dematerializes a `static_stream` whose resets are all constant `False`."""
+  graph, clocks, eof_ids = ctx.graph, ctx.clocks, ctx.eof_ids
   # Replacing a subclocked `static_stream` with its underlying polymorphic
   # static `Stream` is safe only when every consumer's clock remains pinned:
   # cross-clock `current(b, out_s, default)` relies on `out_s`'s cadence to
@@ -1180,15 +1150,11 @@ def _simplify_static_stream(
   if not isinstance(source, Stream) or not source.static:
     return None
   out_s = node.output
-  if (
-      out_s.id in root_ids
-      or out_s.id in arm_cond_ids
-      or out_s.id in clock_meta_ids
-  ):
+  if out_s.id in ctx.pinned_ids:
     return None
   if eof_ids and any(r.id in eof_ids for r in node.resets):
     return None
-  if not all(_is_const_false_reset_stream(graph, r) for r in node.resets):
+  if not all(graph.is_const_false_reset(r) for r in node.resets):
     return None
   node_clk = clocks.node_clock(node)
   for cons in graph.consumers(out_s):
@@ -1250,15 +1216,51 @@ def _simplify_static_stream(
   return source
 
 
-def _simplify_mux(
-    graph: Graph,
-    clocks: clock.ClockAnalysis,
+def _normalize_bool_mux(
+    ctx: _PassContext,
     node: Node,
-    eof_ids: frozenset[int],
-    protected_nodes: frozenset[Node],
-    root_ids: frozenset[int],
-    arm_cond_ids: frozenset[int],
-    clock_meta_ids: frozenset[int],
+    sel_s: Stream,
+    lookup: MergeSelector,
+    arm_streams: Sequence[Stream],
+) -> bool:
+  """Normalizes an exhaustive tag-mapped boolean mux to `is_boolean=True`."""
+  if lookup.is_boolean or not ctx.graph.is_bool_stream(sel_s):
+    return False
+  t_idx = lookup.arms.get((True, True), lookup.default_index)
+  f_idx = lookup.arms.get((True, False), lookup.default_index)
+  if t_idx is None or f_idx is None:
+    return False
+  if (
+      t_idx == f_idx
+      and node.op != 'switch'
+      and not (
+          ctx.graph.is_polymorphic_static(arm_streams[t_idx])
+          and arm_streams[t_idx].is_one_periodic
+      )
+  ):
+    return False
+  if (
+      ctx.eof_ids
+      and node.op == 'switch'
+      and any(
+          s.id in ctx.eof_ids
+          for idx, s in enumerate(arm_streams)
+          if idx not in {t_idx, f_idx}
+      )
+  ):
+    return False
+  node.kwargs['lookup'] = MergeSelector(is_boolean=True)
+  ctx.graph.rewire_node(
+      node,
+      inputs=(node.inputs[0], arm_streams[t_idx], arm_streams[f_idx]),
+      resets=node.resets,
+  )
+  return True
+
+
+def _simplify_mux(
+    ctx: _PassContext,
+    node: Node,
 ) -> tuple[Stream | None, bool, bool]:
   """Folds/normalizes muxes, demotes pure-control `merge`, and factors guards.
 
@@ -1270,20 +1272,15 @@ def _simplify_mux(
   be unwrapped.
 
   Args:
-    graph: Finalized Stage-1 `Graph` being optimized.
-    clocks: Inferred `ClockAnalysis` for `graph`.
+    ctx: Pass-invariant optimization context for the current iteration.
     node: Candidate `merge` or `switch` `Node`.
-    eof_ids: Stream IDs in the transitive forward cone of any `post` node.
-    protected_nodes: Explicit `extra_roots` nodes that must not be mutated.
-    root_ids: Root stream IDs that must remain live.
-    arm_cond_ids: Stream IDs referenced by any `ArmScope.cond`.
-    clock_meta_ids: Stream IDs referenced by clock annotations/constraints.
 
   Returns:
     `(replacement, rewired, restart_pass)` where `restart_pass` is `True` when
     upstream nodes were structurally rewritten in place so clock analysis and
     DCE should refresh immediately.
   """
+  graph, clocks = ctx.graph, ctx.clocks
   if graph.is_lifted_bool_merge(node.output):
     return None, False, False
   lookup = node.kwargs.get('lookup')
@@ -1313,7 +1310,7 @@ def _simplify_mux(
       sel_idx = None
     if sel_idx is not None:
       cand = arm_streams[sel_idx]
-      if _clock_compatible(clocks, node, cand, clock_meta_ids):
+      if _clock_compatible(clocks, node, cand, ctx.clock_meta_ids):
         return cand, False, False
 
   sel_domain: tuple[Any, ...] | None = None
@@ -1321,103 +1318,32 @@ def _simplify_mux(
     is_exhaustive = True
   else:
     sel_domain = _selector_tag_domain(graph, sel_s)
-    try:
-      is_exhaustive = sel_domain is not None and all(
-          common.tag_key(val) in lookup.arms for val in sel_domain
-      )
-    except (TypeError, ValueError, RuntimeError):
-      is_exhaustive = False
+    is_exhaustive = sel_domain is not None and _lookup_covers_domain(
+        lookup, sel_domain
+    )
 
   # 1-2. Exhaustive identity or uniform mux collapse.
   if is_exhaustive:
     unwrapped = [unwrap_arm(i) for i in range(len(arm_streams))]
     collapsed = _collapse_mux_arms(
-        graph,
-        clocks,
-        node,
-        sel_s,
-        lookup,
-        unwrapped,
-        sel_domain,
-        clock_meta_ids,
+        ctx, node, sel_s, lookup, unwrapped, sel_domain
     )
     if collapsed is not None:
       return collapsed, False, False
 
   # 3. Normalize exhaustive tag-mapped boolean merge/switch to is_boolean=True.
-  if not lookup.is_boolean and graph.is_bool_stream(sel_s):
-    t_idx = lookup.arms.get((True, True), lookup.default_index)
-    f_idx = lookup.arms.get((True, False), lookup.default_index)
-    if (
-        t_idx is not None
-        and f_idx is not None
-        and (
-            t_idx != f_idx
-            or node.op == 'switch'
-            or (
-                graph.is_polymorphic_static(arm_streams[t_idx])
-                and arm_streams[t_idx].is_one_periodic
-            )
-        )
-        and not (
-            eof_ids
-            and node.op == 'switch'
-            and any(
-                s.id in eof_ids
-                for idx, s in enumerate(arm_streams)
-                if idx not in {t_idx, f_idx}
-            )
-        )
-    ):
-      node.kwargs['lookup'] = MergeSelector(is_boolean=True)
-      graph.rewire_node(
-          node,
-          inputs=(node.inputs[0], arm_streams[t_idx], arm_streams[f_idx]),
-          resets=node.resets,
-      )
-      replacement, _, restart = _simplify_mux(
-          graph,
-          clocks,
-          node,
-          eof_ids,
-          protected_nodes,
-          root_ids,
-          arm_cond_ids,
-          clock_meta_ids,
-      )
-      return replacement, True, restart
+  if _normalize_bool_mux(ctx, node, sel_s, lookup, arm_streams):
+    replacement, _, restart = _simplify_mux(ctx, node)
+    return replacement, True, restart
 
   # 4. Demote exhaustive `merge` with pure total-control arms to `switch`.
   if is_exhaustive and node.op == 'merge':
-    if _demote_merge_to_switch(
-        graph,
-        clocks,
-        node,
-        sel_s,
-        lookup,
-        protected_nodes,
-        root_ids,
-        arm_cond_ids,
-        eof_ids,
-        clock_meta_ids,
-    ):
+    if _demote_merge_to_switch(ctx, node, sel_s, lookup):
       return None, True, True
 
   # 5. Factor shared leading `ifthenelse` guards out of exhaustive `switch`.
   if is_exhaustive and node.op == 'switch':
-    if _factor_switch_guard(
-        graph,
-        clocks,
-        node,
-        sel_s,
-        lookup,
-        sel_domain,
-        protected_nodes,
-        root_ids,
-        arm_cond_ids,
-        eof_ids,
-        clock_meta_ids,
-    ):
+    if _factor_switch_guard(ctx, node, sel_s, lookup, sel_domain):
       return None, True, True
 
   return None, False, False
@@ -1616,6 +1542,20 @@ def _same_identity_operand(a: Any, b: Any) -> bool:
   return a is b
 
 
+def _unused_switch_arms(node: Node, lookup: MergeSelector) -> list[Stream]:
+  """Returns unreferenced arm streams of a `switch` node in port order."""
+  used = set(lookup.arms.values())
+  if lookup.default_index is not None:
+    used.add(lookup.default_index)
+  if len(used) == len(node.inputs) - 1:
+    return []
+  return [
+      node.inputs[1 + i]
+      for i in range(len(node.inputs) - 1)
+      if i not in used
+  ]
+
+
 def _same_pure_node(graph: Graph, a: Node, b: Node) -> bool:
   """Returns True when two pure nodes in the same bucket are equivalent."""
   if a.is_primitive('when', 'whennot') and b.is_primitive('when', 'whennot'):
@@ -1680,28 +1620,13 @@ def _same_pure_node(graph: Graph, a: Node, b: Node) -> bool:
     if a.is_primitive('switch'):
       if len(a.inputs) != len(b.inputs):
         return False
-      used_a = set(la.arms.values())
-      if la.default_index is not None:
-        used_a.add(la.default_index)
-      used_b = set(lb.arms.values())
-      if lb.default_index is not None:
-        used_b.add(lb.default_index)
-      if len(used_a) != len(a.inputs) - 1 or len(used_b) != len(b.inputs) - 1:
-        extra_a = [
-            a.inputs[1 + i]
-            for i in range(len(a.inputs) - 1)
-            if i not in used_a
-        ]
-        extra_b = [
-            b.inputs[1 + i]
-            for i in range(len(b.inputs) - 1)
-            if i not in used_b
-        ]
-        if len(extra_a) != len(extra_b) or not all(
-            stream_lib.same_stream_or_const(ha, hb)
-            for ha, hb in zip(extra_a, extra_b)
-        ):
-          return False
+      extra_a = _unused_switch_arms(a, la)
+      extra_b = _unused_switch_arms(b, lb)
+      if len(extra_a) != len(extra_b) or not all(
+          stream_lib.same_stream_or_const(ha, hb)
+          for ha, hb in zip(extra_a, extra_b, strict=True)
+      ):
+        return False
     return all(
         same_mux_arm(idx_a, lb.arms[tag_k]) for tag_k, idx_a in la.arms.items()
     )
@@ -1742,14 +1667,22 @@ def _simplify_once(
 ) -> bool:
   """Runs one pass of algebraic simplification and combinational CSE."""
   changed = False
-  cse_buckets: dict[_CseBucketKey, list[Node]] = {}
-  eof_ids = _may_truncate_eof(graph)
+  cse_buckets: dict[_CseBucketKey, list[Node]] = collections.defaultdict(list)
+  eof_ids = analysis.post_eof_stream_ids(graph)
   arm_cond_set: set[int] = set()
   for n in graph.nodes:
     for scope in n.arms:
       arm_cond_set.add(graph.resolve_stream(scope.cond).id)
   arm_cond_ids = frozenset(arm_cond_set)
   clock_meta_ids = _collect_clock_metadata_ids(graph)
+  ctx = _PassContext(
+      graph=graph,
+      clocks=clocks,
+      protected_nodes=protected_nodes,
+      eof_ids=eof_ids,
+      clock_meta_ids=clock_meta_ids,
+      pinned_ids=root_ids | arm_cond_ids | clock_meta_ids,
+  )
   # Graphs reaching this pass are causal in the Kahn domain (see
   # `optimize_graph`), so this order is topological in either domain.
   order = analysis.causal_node_order(
@@ -1759,24 +1692,16 @@ def _simplify_once(
     if node in protected_nodes:
       bucket_key = _cse_bucket(node, cross_scope_cse=cross_scope_cse)
       if bucket_key is not None:
-        cse_buckets.setdefault(bucket_key, []).append(node)
+        cse_buckets[bucket_key].append(node)
       continue
 
     replacement: Stream | None = None
     skip_clock_compat = False
     if node.is_stateful:
-      replacement = _simplify_static_stream(
-          graph,
-          clocks,
-          node,
-          root_ids,
-          arm_cond_ids,
-          eof_ids,
-          clock_meta_ids,
-      )
+      replacement = _simplify_static_stream(ctx, node)
       if replacement is not None:
         skip_clock_compat = True
-      elif _prune_trailing_const_false_resets(graph, clocks, node, eof_ids):
+      elif _prune_trailing_const_false_resets(ctx, node):
         changed = True
     else:
       # Guard every fold with builtin identity (`is_primitive` / `is_step_of`)
@@ -1789,16 +1714,7 @@ def _simplify_once(
         if rewired:
           changed = True
       elif node.is_primitive('merge', 'switch'):
-        replacement, rewired, restart = _simplify_mux(
-            graph,
-            clocks,
-            node,
-            eof_ids,
-            protected_nodes,
-            root_ids,
-            arm_cond_ids,
-            clock_meta_ids,
-        )
+        replacement, rewired, restart = _simplify_mux(ctx, node)
         if rewired:
           changed = True
         if restart:
@@ -1821,7 +1737,7 @@ def _simplify_once(
 
     bucket_key = _cse_bucket(node, cross_scope_cse=cross_scope_cse)
     if bucket_key is not None:
-      bucket = cse_buckets.setdefault(bucket_key, [])
+      bucket = cse_buckets[bucket_key]
       node_clk = clocks.node_clock(node)
       existing = next(
           (
