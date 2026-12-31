@@ -20,6 +20,7 @@ import json
 import logging
 import re
 import subprocess
+import sys
 from unittest import mock
 import xml.etree.ElementTree as ET
 
@@ -1098,7 +1099,57 @@ class VisualizeTest(absltest.TestCase):
       self.assertEqual(kinds.count('fifo'), 2)
       for name in ('sat_cnt', 'mod_cnt', 'tx_fifo'):
         self.assertIn(name, svg)
+    for rankdir in ('LR', 'TB'):
+      root = ET.fromstring(visualize.render_svg(g, rankdir=rankdir))
+      frames = [
+          el
+          for el in root.iter(f'{_SVG_NS}polyline')
+          if el.get('class') == 'psyre-fifo-frame'
+      ]
+      dividers = [
+          el
+          for el in root.iter(f'{_SVG_NS}line')
+          if el.get('class') == 'psyre-fifo-divider'
+      ]
+      self.assertLen(frames, 2)
+      self.assertLen(dividers, 6)
+      pts = [
+          tuple(map(float, pair.split(',')))
+          for pair in frames[0].get('points', '').split()
+      ]
+      self.assertLen(pts, 4)
+      if rankdir == 'LR':
+        # Open on the left: start and end share min-x; dividers are vertical.
+        self.assertAlmostEqual(pts[0][0], pts[3][0])
+        self.assertLess(pts[0][0], pts[1][0])
+        self.assertAlmostEqual(
+            float(dividers[0].get('x1', '0')),
+            float(dividers[0].get('x2', '1')),
+        )
+      else:
+        # Open on the top: start and end share min-y; dividers are horizontal.
+        self.assertAlmostEqual(pts[0][1], pts[3][1])
+        self.assertLess(pts[0][1], pts[1][1])
+        self.assertAlmostEqual(
+            float(dividers[0].get('y1', '0')),
+            float(dividers[0].get('y2', '1')),
+        )
     self.assertIn('<svg', visualize.render_html(g))
+
+  def test_render_without_pydot_and_fail_fast_build_pydot(self):
+    g = build_graph(
+        lambda: fby(0, Stream([1, 2], name='x') + 1), optimize=False
+    )
+    with mock.patch.dict(sys.modules, {'pydot': None}):
+      self.assertIn('<svg', visualize.render_svg(g))
+      self.assertIn('<svg', visualize.render_html(g))
+      self.assertIn('<svg', visualize.visualize_graph(g).svg)
+      with mock.patch.object(
+          visualize, '_GraphVizContext', autospec=True
+      ) as mock_ctx:
+        with self.assertRaisesRegex(ModuleNotFoundError, r'psyre\[viz\]'):
+          visualize.build_pydot(g)
+        mock_ctx.assert_not_called()
 
   def test_2d_grid_alignment_and_vertical_routing(self):
     def mesh_prog():

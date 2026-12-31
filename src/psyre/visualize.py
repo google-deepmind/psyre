@@ -18,9 +18,12 @@ steps (Halbwachs et al., 1991), routing delayed feedback cycles via `dir=back`
 and delegating custom glyph SVG post-processing to `psyre.gui`.
 """
 
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 import concurrent.futures
 import dataclasses
+import functools
 import html
 import itertools
 import math
@@ -29,7 +32,8 @@ import re
 import shutil
 import subprocess
 import threading
-from typing import Any
+from typing import TYPE_CHECKING, Any
+import weakref
 
 from psyre import analysis
 from psyre import clock
@@ -38,7 +42,9 @@ from psyre import graph as graph_lib
 from psyre import gui
 from psyre import payload
 from psyre import stream as stream_lib
-import pydot
+
+if TYPE_CHECKING:
+  import pydot  # pylint: disable=g-import-not-at-top
 
 RankDir = gui.RankDir
 SplineMode = gui.SplineMode
@@ -70,6 +76,67 @@ _MAX_SINGLETON_LEAVES = 24
 _FONT = '"Helvetica"'
 _SLUG_RE = re.compile(r'[^A-Za-z0-9_]+')
 _GRID_NAME_RE = re.compile(r'^(?P<stem>.+)_(?P<row>\d+)_(?P<col>\d+)$')
+
+
+def _validate_grid_cells(
+    entries: Sequence[tuple[int, int, str]], *, swap_axes: bool = False
+) -> tuple[dict[tuple[int, int], str], list[int], list[int]] | None:
+  """Validates unique 2D grid coordinates with >=2 rows and >=2 columns."""
+  cells: dict[tuple[int, int], str] = {}
+  for row, col, key in entries:
+    coord = (col, row) if swap_axes else (row, col)
+    if coord in cells:
+      return None
+    cells[coord] = key
+  lanes = {k[0] for k in cells}
+  ranks = {k[1] for k in cells}
+  if len(lanes) < 2 or len(ranks) < 2:
+    return None
+  return cells, sorted(lanes), sorted(ranks)
+
+
+def _import_pydot() -> Any:
+  """Lazily imports optional `pydot`, raising an actionable error if absent."""
+  try:
+    import pydot  # pylint: disable=g-import-not-at-top
+  except ModuleNotFoundError as exc:
+    raise ModuleNotFoundError(
+        'build_pydot() requires pydot; install with `pip install "psyre[viz]"`.'
+    ) from exc
+  return pydot
+
+
+def _net_ref_palette(
+    prod: graph_lib.Node | None,
+    *,
+    is_reset: bool = False,
+    is_back: bool = False,
+) -> tuple[str, str, str]:
+  """Returns the `(fill, stroke, text)` palette for a net-reference endpoint."""
+  if is_reset:
+    return gui.STYLE_RST_REF
+  if prod is None:
+    return gui.STYLE_INPUT
+  return gui.STYLE_FBY if is_back else gui.STYLE_NET_REF
+
+
+def _annotate_proj(
+    info: str,
+    label: str,
+    proj_idx: int | None,
+    *,
+    show_in_label: bool,
+) -> tuple[str, str]:
+  """Appends projection metadata to edge tooltip and optional label prefix."""
+  if proj_idx is None:
+    return info, label
+  info = f'{info} | out=[{proj_idx}]'
+  if show_in_label:
+    tag = f'[{proj_idx}]'
+    label = f'{tag} {label}' if label else tag
+  return info, label
+
+
 _ANON_OUT_RE = re.compile(r'out(\[\d+\])*')
 
 _BINARY_OP_GLYPHS: Mapping[str, str] = {
@@ -472,10 +539,7 @@ def _compute_scope_grid_containers(
   scope_parent_act: dict[str, _ActKey] = {}
   grid_parents: set[tuple[str, _ActKey]] = set()
   for (parent_pfx, _), entries in by_parent_stem.items():
-    coords = {(r, c) for r, c, _ in entries}
-    rows = {r for r, _, _ in entries}
-    cols = {c for _, c, _ in entries}
-    if len(coords) != len(entries) or len(rows) < 2 or len(cols) < 2:
+    if _validate_grid_cells(entries) is None:
       continue
     common_act = _lcp_act_keys([base_act[pfx] for _, _, pfx in entries])
     parent_base = base_act.get(parent_pfx, ()) if parent_pfx else ()
@@ -1400,7 +1464,7 @@ def _valid_expansion_states(
   return states
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, slots=True)
 class _LayoutOptions:
   rankdir: RankDir = 'LR'
   splines: SplineMode = 'spline'
@@ -1456,7 +1520,7 @@ def _net_ref_label(
   return f'↪ {explicit or fallback or f"S_{stream.id}"}', None
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, slots=True)
 class _InputEdgeInfo:
   prod: graph_lib.Node | None
   is_inline_src: bool
@@ -1468,6 +1532,32 @@ class _InputEdgeInfo:
   same_cluster: bool
   is_fby_immediate: bool
   use_net_ref: bool
+
+
+type _IdObj = stream_lib.Stream | graph_lib.Node
+
+
+def _locked_id_cache[C, A: _IdObj, R](
+    func: Callable[[C, A], R],
+) -> Callable[[C, A], R]:
+  """Thread-safe per-instance method cache keyed by `arg.id`."""
+  lock = threading.Lock()
+  caches: weakref.WeakKeyDictionary[Any, dict[int, R]] = (
+      weakref.WeakKeyDictionary()
+  )
+
+  @functools.wraps(func)
+  def wrapper(self: C, arg: A) -> R:
+    key = arg.id
+    with lock:
+      cache = caches.setdefault(self, {})
+      if (cached := cache.get(key)) is not None:
+        return cached
+      val = func(self, arg)
+      cache[key] = val
+      return val
+
+  return wrapper
 
 
 class _GraphVizContext:
@@ -1647,9 +1737,6 @@ class _GraphVizContext:
     }
 
     self._lock = threading.Lock()
-    self._clock_str_by_sid: dict[int, str] = {}
-    self._node_clk_str_by_nid: dict[int, str] = {}
-    self._node_sig_by_nid: dict[int, tuple[str, str]] = {}
     self._downstream_bits: dict[int, int] = {}
     self._box_reach_bits: dict[str, int] = {}
     self._box_node_bits: dict[str, int] = {}
@@ -1671,31 +1758,29 @@ class _GraphVizContext:
         and stream.id not in self.mutable_containers
     )
 
+  @_locked_id_cache
   def stream_clock_str(self, stream: stream_lib.Stream) -> str:
-    with self._lock:
-      s_str = self._clock_str_by_sid.get(stream.id)
-      if s_str is None:
-        s_str = self.clocks.format_clock(self.clocks.stream_clock(stream))
-        self._clock_str_by_sid[stream.id] = s_str
-      return s_str
+    return self.clocks.format_clock(self.clocks.stream_clock(stream))
 
+  @_locked_id_cache
   def node_clock_str(self, node: graph_lib.Node) -> str:
-    with self._lock:
-      n_str = self._node_clk_str_by_nid.get(node.id)
-      if n_str is None:
-        n_str = self.clocks.format_clock(self.clocks.node_clock(node))
-        self._node_clk_str_by_nid[node.id] = n_str
-      return n_str
+    return self.clocks.format_clock(self.clocks.node_clock(node))
 
+  @_locked_id_cache
   def node_sig_strs(self, node: graph_lib.Node) -> tuple[str, str]:
     """Returns cached `(full_sig, body_sig)` extended clock signatures."""
+    body = self.clocks.format_node_op_signature(node, include_op=False)
+    return f'{node.op}{body}', body
+
+  def _box_reach_mask(self, pfx: str) -> int:
+    """Returns cached downstream bitmask for box `pfx` (lock-safe)."""
     with self._lock:
-      cached = self._node_sig_by_nid.get(node.id)
-      if cached is None:
-        body = self.clocks.format_node_op_signature(node, include_op=False)
-        cached = (f'{node.op}{body}', body)
-        self._node_sig_by_nid[node.id] = cached
-      return cached
+      reach = self._box_reach_bits.get(pfx)
+    if reach is None:
+      reach = self.downstream_mask(self.descendant_nodes[pfx])
+      with self._lock:
+        self._box_reach_bits[pfx] = reach
+    return reach
 
   def downstream_mask(self, seeds: Iterable[graph_lib.Node]) -> int:
     """Returns bitmask of node IDs reachable forward from `seeds`."""
@@ -1822,11 +1907,7 @@ class _GraphVizContext:
     with self._lock:
       if (cached := self._box_back_cache.get(cache_key)) is not None:
         return cached
-      box_reach = self._box_reach_bits.get(pfx)
-    if box_reach is None:
-      box_reach = self.downstream_mask(self.descendant_nodes[pfx])
-      with self._lock:
-        self._box_reach_bits[pfx] = box_reach
+    box_reach = self._box_reach_mask(pfx)
     prod_bit = self.nid_to_bit[prod.id]
     if not (box_reach & prod_bit):
       res = False
@@ -1880,13 +1961,9 @@ class _GraphVizContext:
       return False
 
     def _box_bits(pfx: str) -> tuple[int, int]:
+      reach = self._box_reach_mask(pfx)
       with self._lock:
-        reach = self._box_reach_bits.get(pfx)
         nodes = self._box_node_bits.get(pfx)
-      if reach is None:
-        reach = self.downstream_mask(self.descendant_nodes[pfx])
-        with self._lock:
-          self._box_reach_bits[pfx] = reach
       if nodes is None:
         nodes = 0
         for member in self.descendant_nodes[pfx]:
@@ -1936,7 +2013,7 @@ class _DotBuilder:
     self.graph = target_graph
     self.ctx = ctx
     self.opts = opts
-    self.use_pydot = use_pydot
+    self._pydot: Any = _import_pydot() if use_pydot else None
     self.in_port = 'w' if opts.rankdir == 'LR' else 'n'
     self.out_port = 'e' if opts.rankdir == 'LR' else 's'
     self.sel_port = 'n' if opts.rankdir == 'LR' else 'w'
@@ -1982,8 +2059,8 @@ class _DotBuilder:
         'fontname': _FONT,
     }
     self.dot: Any = (
-        pydot.Dot('psyre_graph', graph_type='digraph', **graph_attrs)
-        if use_pydot
+        self._pydot.Dot('psyre_graph', graph_type='digraph', **graph_attrs)
+        if self._pydot is not None
         else _FastGraph('digraph psyre_graph', **graph_attrs)
     )
     self.shape_specs: dict[str, gui.NodeShapeSpec] = {}
@@ -2043,23 +2120,34 @@ class _DotBuilder:
     self._pending_reset_edges: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
 
   def _node(self, name: str, **attrs: Any) -> Any:
-    cls = pydot.Node if self.use_pydot else _FastNode
+    cls = self._pydot.Node if self._pydot is not None else _FastNode
     return cls(name, **attrs)
 
   def _edge(self, src: str, dst: str, **attrs: Any) -> Any:
-    if self.use_pydot:
-      return pydot.Edge(src, dst, **attrs)
+    if self._pydot is not None:
+      return self._pydot.Edge(src, dst, **attrs)
     return f'{src} -> {dst}{_fmt_dot_attrs(attrs)};'
 
   def _cluster(self, name: str, **attrs: Any) -> Any:
-    if self.use_pydot:
-      return pydot.Cluster(name, **attrs)
+    if self._pydot is not None:
+      return self._pydot.Cluster(name, **attrs)
     return _FastGraph(f'subgraph cluster_{name}', **attrs)
 
   def _subgraph(self, name: str, **attrs: Any) -> Any:
-    if self.use_pydot:
-      return pydot.Subgraph(name, **attrs)
+    if self._pydot is not None:
+      return self._pydot.Subgraph(name, **attrs)
     return _FastGraph(f'subgraph {name}', **attrs)
+
+  def _add_same_rank(
+      self, container: Any, name: str, members: Sequence[str]
+  ) -> None:
+    """Emits a `rank=same` subgraph when `members` has at least two nodes."""
+    if len(members) < 2:
+      return
+    sg = self._subgraph(name, rank='same')
+    for dot_key in members:
+      sg.add_node(self._node(dot_key))
+    container.add_subgraph(sg)
 
   def _add_invis_edge(
       self,
@@ -2074,7 +2162,7 @@ class _DotBuilder:
     attrs: dict[str, Any] = {'style': '"invis"', 'constraint': 'true'}
     if weight:
       attrs['weight'] = weight
-    if not self.use_pydot:
+    if self._pydot is None:
       edge_str = f'{src} -> {dst}{_fmt_dot_attrs(attrs)};'
       if count == 1:
         container.items.append(edge_str)
@@ -2082,7 +2170,7 @@ class _DotBuilder:
         container.items.extend([edge_str] * count)
       return
     for _ in range(count):
-      container.add_edge(pydot.Edge(src, dst, **attrs))
+      container.add_edge(self._pydot.Edge(src, dst, **attrs))
 
   def _add_terminal(
       self,
@@ -3138,35 +3226,19 @@ class _DotBuilder:
     """Validates `<stem>_<row>_<col>` groups and populates `grid_coords`."""
     is_lr = self.opts.rankdir == 'LR'
     for (cont_id, is_box, stem), entries in self.grid_candidates.items():
-      cells: dict[tuple[int, int], str] = {}
-      has_dup = False
-      for row, col, dot_key in entries:
-        lr_key = (row, col) if is_lr else (col, row)
-        if lr_key in cells:
-          has_dup = True
-          break
-        cells[lr_key] = dot_key
-      lanes = sorted({k[0] for k in cells})
-      ranks = sorted({k[1] for k in cells})
-      if has_dup or len(lanes) < 2 or len(ranks) < 2:
+      if (
+          validated := _validate_grid_cells(entries, swap_axes=not is_lr)
+      ) is None:
         continue
+      cells, lanes, ranks = validated
       for (l_k, r_k), dot_key in cells.items():
         row, col = (l_k, r_k) if is_lr else (r_k, l_k)
         self.grid_coords[dot_key] = (cont_id, is_box, stem, row, col)
       self.valid_grids.append((cont_id, cells, lanes, ranks))
     for (cont_id, stem), entries in self.scope_grid_candidates.items():
-      sc_cells: dict[tuple[int, int], str] = {}
-      has_dup = False
-      for row, col, pfx in entries:
-        if (row, col) in sc_cells:
-          has_dup = True
-          break
-        sc_cells[(row, col)] = pfx
-      rows = {k[0] for k in sc_cells}
-      cols = {k[1] for k in sc_cells}
-      if has_dup or len(rows) < 2 or len(cols) < 2:
+      if (validated := _validate_grid_cells(entries)) is None:
         continue
-      for (row, col), pfx in sc_cells.items():
+      for (row, col), pfx in validated[0].items():
         self.grid_scope_coords[pfx] = (cont_id, stem, row, col)
 
   def _emit_2d_grid_constraints(self) -> None:
@@ -3270,21 +3342,12 @@ class _DotBuilder:
           (f'grid_{grid_idx}_h_rank', head_proxies),
           (f'grid_{grid_idx}_t_rank', tail_proxies),
       ):
-        if len(members) >= 2:
-          proxy_sg = self._subgraph(sg_name, rank='same')
-          for dot_key in members:
-            proxy_sg.add_node(self._node(dot_key))
-          container.add_subgraph(proxy_sg)
+        self._add_same_rank(container, sg_name, members)
       for r_key in ranks:
         members = [
             cells[(l_k, r_key)] for l_k in lanes if (l_k, r_key) in cells
         ]
-        if len(members) < 2:
-          continue
-        rank_sg = self._subgraph(f'grid_{grid_idx}_rank_{r_key}', rank='same')
-        for dot_key in members:
-          rank_sg.add_node(self._node(dot_key))
-        container.add_subgraph(rank_sg)
+        self._add_same_rank(container, f'grid_{grid_idx}_rank_{r_key}', members)
 
   def _same_rank_grid_endpoints(
       self, src_key: str, dst_key: str
@@ -3446,17 +3509,12 @@ class _DotBuilder:
     )
     is_back = is_wb and not use_ref
     if use_ref:
-      ref_pal = (
-          gui.STYLE_INPUT
-          if prod is None
-          else (gui.STYLE_FBY if is_wb else gui.STYLE_NET_REF)
-      )
       src_ep = self._emit_net_ref_endpoint(
           self.dot,
           ref_dot=f'ref_{tag_suffix}',
           stream=stream,
           prod=prod,
-          palette=ref_pal,
+          palette=_net_ref_palette(prod, is_back=is_wb),
           collapsed_pfx=prod_pfx,
           collapsed_box_dot=prod_box_dot,
       )
@@ -3528,19 +3586,15 @@ class _DotBuilder:
         else:
           assert val_s is not None
           proj_idx = ctx.stream_proj_index.get(val_s.id)
-          edge_tip = (
-              f'write[{key_lbl}] -> {label} | '
-              f'op=__setitem__ | id=#{w.id}{stream_meta}'
-          )
-          if proj_idx is not None:
-            edge_tip = f'{edge_tip} | out=[{proj_idx}]'
           src_ep, is_back, is_self, direct_prod = self._resolve_root_source(
               val_s, f'sw_{w.id}', target_dot=target_dot
           )
-          edge_label = (
-              f'[{proj_idx}] [{key_lbl}]='
-              if (proj_idx is not None and direct_prod)
-              else f'[{key_lbl}]='
+          edge_tip, edge_label = _annotate_proj(
+              f'write[{key_lbl}] -> {label} | op=__setitem__ | '
+              f'id=#{w.id}{stream_meta}',
+              f'[{key_lbl}]=',
+              proj_idx,
+              show_in_label=direct_prod,
           )
         pending_edges.append(
             _WriteEdge(
@@ -3634,20 +3688,14 @@ class _DotBuilder:
           suffix = f'{box_dot}_in{in_idx}'
         is_virtual = in_grid and (is_inline or use_ref)
         if use_ref:
-          if is_reset:
-            ref_pal = gui.STYLE_RST_REF
-          elif prod is None:
-            ref_pal = gui.STYLE_INPUT
-          elif is_back:
-            ref_pal = gui.STYLE_FBY
-          else:
-            ref_pal = gui.STYLE_NET_REF
           src_ep = self._emit_net_ref_endpoint(
               box_container,
               ref_dot=f'ref_{suffix}',
               stream=stream,
               prod=prod,
-              palette=ref_pal,
+              palette=_net_ref_palette(
+                  prod, is_reset=is_reset, is_back=is_back
+              ),
               collapsed_pfx=prod_pfx,
               collapsed_box_dot=prod_box_dot,
               register_fsm_box=not is_reset,
@@ -3691,13 +3739,11 @@ class _DotBuilder:
             rst_info = f'reset bus (×{count}) -> {dec_pfx} | streams={names}'
             rst_label = f'rst ×{count}'
           else:
-            rst_info = f'reset -> {dec_pfx} | stream=S_{stream.id}'
-            if proj_idx is not None:
-              rst_info = f'{rst_info} | out=[{proj_idx}]'
-            rst_label = (
-                f'[{proj_idx}] rst'
-                if (proj_idx is not None and not use_ref and prod_pfx is None)
-                else 'rst'
+            rst_info, rst_label = _annotate_proj(
+                f'reset -> {dec_pfx} | stream=S_{stream.id}',
+                'rst',
+                proj_idx,
+                show_in_label=not use_ref and prod_pfx is None,
             )
           self._add_reset_edge(
               self.dot,
@@ -3755,18 +3801,14 @@ class _DotBuilder:
           edge_penwidth = '2.0'
           edge_label = f'×{count}'
         else:
-          edge_info = (
+          edge_info, edge_label = _annotate_proj(
               f'edge -> {dec_pfx} | stream=S_{stream.id} | '
-              f'clock={ctx.stream_clock_str(stream)}'
+              f'clock={ctx.stream_clock_str(stream)}',
+              '',
+              proj_idx,
+              show_in_label=not use_ref and prod_pfx is None,
           )
-          if proj_idx is not None:
-            edge_info = f'{edge_info} | out=[{proj_idx}]'
           edge_penwidth = '1.5' if is_back else '1.4'
-          edge_label = (
-              f'[{proj_idx}]'
-              if (proj_idx is not None and not use_ref and prod_pfx is None)
-              else ''
-          )
         self._add_edge(
             edge_parent,
             src_ep,
@@ -3848,17 +3890,12 @@ class _DotBuilder:
       is_back = is_self_loop or is_delayed_fb
       is_virtual = in_grid and (info.use_net_ref or info.is_inline_src)
       if info.use_net_ref:
-        ref_pal = (
-            gui.STYLE_INPUT
-            if info.prod is None
-            else (gui.STYLE_FBY if is_back else gui.STYLE_NET_REF)
-        )
         src_ep = self._emit_net_ref_endpoint(
             node_container,
             ref_dot=f'ref_{node.id}_p{port_idx}',
             stream=stream,
             prod=info.prod,
-            palette=ref_pal,
+            palette=_net_ref_palette(info.prod, is_back=is_back),
             collapsed_pfx=info.prod_collapsed_pfx,
             collapsed_box_dot=info.prod_box_dot,
             virtual=is_virtual,
@@ -3952,21 +3989,15 @@ class _DotBuilder:
       weight = (
           '10' if info.is_fby_immediate else ('2' if reverse_in_dot else '')
       )
-      proj_idx = ctx.stream_proj_index.get(stream.id)
-      edge_label = arm_labels.get(port_idx, '')
-      if (
-          proj_idx is not None
-          and not info.use_net_ref
-          and info.prod_collapsed_pfx is None
-      ):
-        proj_tag = f'[{proj_idx}]'
-        edge_label = f'{proj_tag} {edge_label}' if edge_label else proj_tag
-      edge_info = (
+      edge_info, edge_label = _annotate_proj(
           f'edge -> {full_name}.{role} | stream=S_{stream.id} | '
-          f'clock={ctx.stream_clock_str(stream)}'
+          f'clock={ctx.stream_clock_str(stream)}',
+          arm_labels.get(port_idx, ''),
+          ctx.stream_proj_index.get(stream.id),
+          show_in_label=(
+              not info.use_net_ref and info.prod_collapsed_pfx is None
+          ),
       )
-      if proj_idx is not None:
-        edge_info = f'{edge_info} | out=[{proj_idx}]'
       self._add_edge(
           node_container if is_local else self.dot,
           src_ep,
@@ -4038,14 +4069,11 @@ class _DotBuilder:
         rst_constraint = 'true' if rst_inline else 'false'
         if not is_forward:
           rst_dst_ep = dst_name
-      rst_proj_idx = ctx.stream_proj_index.get(rst_s.id)
-      rst_info = f'reset[{rst_idx}] -> {full_name} | stream=S_{rst_s.id}'
-      if rst_proj_idx is not None:
-        rst_info = f'{rst_info} | out=[{rst_proj_idx}]'
-      rst_label = (
-          f'[{rst_proj_idx}] rst'
-          if (rst_proj_idx is not None and not use_rst_ref and rst_pfx is None)
-          else 'rst'
+      rst_info, rst_label = _annotate_proj(
+          f'reset[{rst_idx}] -> {full_name} | stream=S_{rst_s.id}',
+          'rst',
+          ctx.stream_proj_index.get(rst_s.id),
+          show_in_label=not use_rst_ref and rst_pfx is None,
       )
       self._add_reset_edge(
           self.dot,
@@ -4070,23 +4098,21 @@ class _DotBuilder:
       out_dot = f'out_{out_idx}'
       out_dots.append(out_dot)
       proj_idx = ctx.stream_proj_index.get(out_s.id)
-      out_tip = (
-          f'output={out_label} | stream=S_{out_s.id} | '
-          f'clock={ctx.stream_clock_str(out_s)}'
-      )
-      if proj_idx is not None:
-        out_tip = f'{out_tip} | out=[{proj_idx}]'
-      self._add_terminal(
-          self.dot, out_dot, out_label, gui.STYLE_OUTPUT, out_tip
-      )
       is_inline_out = ctx.is_inline_static_source(
           out_s, ctx.producer_by_sid.get(out_s.id)
       )
       src_ep, _, _, direct_prod = self._resolve_root_source(
           out_s, f'out_{out_idx}'
       )
-      out_edge_label = (
-          f'[{proj_idx}]' if (proj_idx is not None and direct_prod) else ''
+      out_tip, out_edge_label = _annotate_proj(
+          f'output={out_label} | stream=S_{out_s.id} | '
+          f'clock={ctx.stream_clock_str(out_s)}',
+          '',
+          proj_idx,
+          show_in_label=direct_prod,
+      )
+      self._add_terminal(
+          self.dot, out_dot, out_label, gui.STYLE_OUTPUT, out_tip
       )
       self._add_edge(
           self.dot,
@@ -4107,18 +4133,11 @@ class _DotBuilder:
           if sid not in ctx.mutable_containers
       ]
       if in_dots:
-        if len(in_dots) >= 2:
-          src_sg = self._subgraph('psyre_inputs_source', rank='same')
-          for in_dot in in_dots:
-            src_sg.add_node(self._node(in_dot))
-          self.dot.add_subgraph(src_sg)
+        self._add_same_rank(self.dot, 'psyre_inputs_source', in_dots)
         for grid_idx in range(len(self.valid_grids)):
           self._add_invis_edge(self.dot, in_dots[0], f'grid_{grid_idx}_head')
       if out_dots:
-        sink_sg = self._subgraph('psyre_outputs_sink', rank='same')
-        for out_dot in out_dots:
-          sink_sg.add_node(self._node(out_dot))
-        self.dot.add_subgraph(sink_sg)
+        self._add_same_rank(self.dot, 'psyre_outputs_sink', out_dots)
         for grid_idx in range(len(self.valid_grids)):
           self._add_invis_edge(self.dot, f'grid_{grid_idx}_tail', out_dots[0])
 
@@ -4261,7 +4280,7 @@ def _build_schematic_view(
 ) -> gui.SchematicView:
   """Builds a `gui.SchematicView` via direct DOT emission and `dot -Tsvg`."""
   ctx = _GraphVizContext(target_graph) if viz_ctx is None else viz_ctx
-  builder = _DotBuilder(target_graph, ctx, opts, use_pydot=False)
+  builder = _DotBuilder(target_graph, ctx, opts)
   dot_src = builder.build().to_string()
   return builder.to_schematic_view(
       _run_dot_svg(dot_src, prog), dot_src if keep_dot_src else ''
@@ -4525,6 +4544,7 @@ def build_pydot(
     expanded_automata: Iterable[str] | None = None,
 ) -> pydot.Dot:
   """Builds the `pydot.Dot` representation of a Stage-1 finalized Psyre `Graph`."""
+  _import_pydot()
   opts = _LayoutOptions(
       rankdir=rankdir,
       splines=splines,

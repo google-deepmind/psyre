@@ -15,7 +15,7 @@
 
 import atexit
 import base64
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 import dataclasses
 import gzip
 import html
@@ -158,9 +158,21 @@ _PATH_COORD_RE = re.compile(rf'({_NUM}),({_NUM})')
 _PATH_TOKEN_RE = re.compile(rf'([A-Za-z])|({_NUM})')
 _TRANSLATE_RE = re.compile(rf'translate\(\s*({_NUM})[,\s]+({_NUM})\s*\)')
 _SVG_ANCHOR_RE = re.compile(r'<(?:[A-Za-z_][\w.-]*:)?a\b')
+_CYCLE_COLOR_RE = re.compile(
+    r'(?:fill|stroke)="#(?:fee2e2|dc2626)"', re.IGNORECASE
+)
 _STATIC_EXP_RE = re.compile(
     r"'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"|(?<=[)\]])(\d+|\*)"
 )
+
+
+def _render_template(template: str, replacements: Mapping[str, str]) -> str:
+  """Substitutes exact placeholder tokens in `template` in a single pass."""
+  if not replacements:
+    return template
+  pattern = re.compile('|'.join(re.escape(k) for k in replacements))
+  return pattern.sub(lambda m: replacements[m.group(0)], template)
+
 
 _TEMP_EXPORT_LOCK = threading.Lock()
 _TEMP_EXPORT_DIR: tempfile.TemporaryDirectory[str] | None = None
@@ -1000,7 +1012,7 @@ def validate_height_px(height_px: int) -> int:
   return height_px
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, slots=True)
 class NodeShapeSpec:
   """Metadata driving SVG post-processing for custom node schematic shapes."""
 
@@ -1011,7 +1023,7 @@ class NodeShapeSpec:
   port_labels: tuple[str, ...] = ()
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, slots=True)
 class SchematicView:
   """Raw Graphviz output and DOM metadata for a single expansion view."""
 
@@ -1041,7 +1053,7 @@ class SchematicView:
   round_edge_corners: bool = False
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, slots=True)
 class SchematicBundle:
   """Complete multi-view schematic payload communicated from visualize to gui."""
 
@@ -1292,6 +1304,17 @@ def _shift_texts_right(
     text_el.set('x', f'{label_cx:.2f}')
 
 
+def _axis_mapper(
+    x0: float, y0: float, x1: float, y1: float, rankdir: RankDir
+) -> tuple[float, float, Callable[[float, float], tuple[float, float]]]:
+  """Returns `(length, span, pt)` mapping flow `(u, v)` to SVG `(x, y)`."""
+  # In LR, u runs left->right and v top->bottom; in TB, a +90 deg CW rotation
+  # (u top->bottom, v right->left) preserves SVG arc sweep-flag=1.
+  if rankdir == 'LR':
+    return x1 - x0, y1 - y0, lambda u, v: (x0 + u, y0 + v)
+  return y1 - y0, x1 - x0, lambda u, v: (x1 - v, y0 + u)
+
+
 def _build_logic_gate(
     kind: NodeKind,
     x0: float,
@@ -1305,41 +1328,40 @@ def _build_logic_gate(
     stroke_width: str,
 ) -> tuple[ET.Element, list[ET.Element], float | None, float]:
   """Builds an IEEE AND/OR/NOT gate `<path>`, extra marks, and label offsets."""
-  cx, cy = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
   w, h = x1 - x0, y1 - y0
+  is_lr = rankdir == 'LR'
+  length, span, pt = _axis_mapper(x0, y0, x1, y1, rankdir)
+
+  def pstr(u: float, v: float) -> str:
+    px, py = pt(u, v)
+    return f'{px:.2f},{py:.2f}'
+
   extra: list[ET.Element] = []
   text_x: float | None = None
   text_dy = 0.0
   if kind == 'and_gate':
-    if rankdir == 'LR':
-      rx, ry = min(0.5 * h, 0.55 * w), 0.5 * h
-      ax = x1 - rx
-      d = (
-          f'M {x0:.2f},{y0:.2f} L {ax:.2f},{y0:.2f} '
-          f'A {rx:.2f},{ry:.2f} 0 0 1 {ax:.2f},{y1:.2f} '
-          f'L {x0:.2f},{y1:.2f} Z'
-      )
+    rl, rs = min(0.5 * span, 0.55 * length), 0.5 * span
+    rx, ry = (rl, rs) if is_lr else (rs, rl)
+    au = length - rl
+    d = (
+        f'M {pstr(0.0, 0.0)} L {pstr(au, 0.0)} '
+        f'A {rx:.2f},{ry:.2f} 0 0 1 {pstr(au, span)} L {pstr(0.0, span)} Z'
+    )
+    if is_lr:
       text_x = x0 + 0.44 * w
     else:
-      rx, ry = 0.5 * w, min(0.5 * w, 0.55 * h)
-      ay = y1 - ry
-      d = (
-          f'M {x0:.2f},{y0:.2f} L {x1:.2f},{y0:.2f} L {x1:.2f},{ay:.2f} '
-          f'A {rx:.2f},{ry:.2f} 0 0 1 {x0:.2f},{ay:.2f} Z'
-      )
       text_dy = -0.06 * h
   elif kind == 'or_gate':
-    if rankdir == 'LR':
-      curve = min(0.22 * w, 0.28 * h)
-      d = (
-          f'M {x0:.2f},{y0:.2f} L {x0 + 0.28 * w:.2f},{y0:.2f} '
-          f'C {x0 + 0.66 * w:.2f},{y0:.2f} '
-          f'{x0 + 0.88 * w:.2f},{y0 + 0.22 * h:.2f} {x1:.2f},{cy:.2f} '
-          f'C {x0 + 0.88 * w:.2f},{y1 - 0.22 * h:.2f} '
-          f'{x0 + 0.66 * w:.2f},{y1:.2f} {x0 + 0.28 * w:.2f},{y1:.2f} '
-          f'L {x0:.2f},{y1:.2f} '
-          f'Q {x0 + curve:.2f},{cy:.2f} {x0:.2f},{y0:.2f} Z'
-      )
+    curve = min(0.22 * length, 0.28 * span)
+    d = (
+        f'M {pstr(0.0, 0.0)} L {pstr(0.28 * length, 0.0)} '
+        f'C {pstr(0.66 * length, 0.0)} {pstr(0.88 * length, 0.22 * span)} '
+        f'{pstr(length, 0.5 * span)} '
+        f'C {pstr(0.88 * length, 0.78 * span)} {pstr(0.66 * length, span)} '
+        f'{pstr(0.28 * length, span)} L {pstr(0.0, span)} '
+        f'Q {pstr(curve, 0.5 * span)} {pstr(0.0, 0.0)} Z'
+    )
+    if is_lr:
       stub_x = x0 + 0.375 * curve
       for frac in (0.25, 0.75):
         py = y0 + frac * h
@@ -1359,29 +1381,15 @@ def _build_logic_gate(
         )
       text_x = x0 + 0.48 * w
     else:
-      curve = min(0.22 * h, 0.28 * w)
-      d = (
-          f'M {x0:.2f},{y0:.2f} L {x0:.2f},{y0 + 0.28 * h:.2f} '
-          f'C {x0:.2f},{y0 + 0.66 * h:.2f} '
-          f'{x0 + 0.22 * w:.2f},{y0 + 0.88 * h:.2f} {cx:.2f},{y1:.2f} '
-          f'C {x1 - 0.22 * w:.2f},{y0 + 0.88 * h:.2f} '
-          f'{x1:.2f},{y0 + 0.66 * h:.2f} {x1:.2f},{y0 + 0.28 * h:.2f} '
-          f'L {x1:.2f},{y0:.2f} '
-          f'Q {cx:.2f},{y0 + curve:.2f} {x0:.2f},{y0:.2f} Z'
-      )
       text_dy = -0.04 * h
   else:  # not_gate
-    if rankdir == 'LR':
-      br = min(3.4, 0.14 * h, 0.12 * w)
-      tip_x = x1 - 2.0 * br
-      d = f'M {x0:.2f},{y0:.2f} L {tip_x:.2f},{cy:.2f} L {x0:.2f},{y1:.2f} Z'
-      bx, by = x1 - br, cy
-      text_x = x0 + 0.35 * (tip_x - x0)
+    br = min(3.4, 0.14 * span, 0.12 * length)
+    tip = length - 2.0 * br
+    d = f'M {pstr(0.0, 0.0)} L {pstr(tip, 0.5 * span)} L {pstr(0.0, span)} Z'
+    bx, by = pt(length - br, 0.5 * span)
+    if is_lr:
+      text_x = x0 + 0.35 * tip
     else:
-      br = min(3.4, 0.14 * w, 0.12 * h)
-      tip_y = y1 - 2.0 * br
-      d = f'M {x0:.2f},{y0:.2f} L {x1:.2f},{y0:.2f} L {cx:.2f},{tip_y:.2f} Z'
-      bx, by = cx, y1 - br
       text_dy = -0.14 * h
     extra.append(
         _svg_el(
@@ -1458,10 +1466,14 @@ def _apply_custom_glyph(
     )
 
   elems: list[ET.Element] = []
+  anchor: tuple[float, float, float] | None = None
 
-  if spec.kind == 'other':
-    elems, left_col_w = make_pins(x0)
-    _shift_texts_right(group.findall(f'.//{_TAG_TEXT}'), x0, x1, left_col_w)
+  if spec.kind in ('other', 'sigma'):
+    if spec.kind == 'sigma':
+      poly.set('data-psyre-shape', 'sigma-box')
+    if has_pins:
+      elems, left_col_w = make_pins(x0)
+      _shift_texts_right(group.findall(f'.//{_TAG_TEXT}'), x0, x1, left_col_w)
   elif spec.kind == 'static_stream_node':
     poly.set('data-psyre-shape', 'static-stream-rect')
     poly.set(
@@ -1500,81 +1512,59 @@ def _apply_custom_glyph(
     side = max(width, height)
     sx0, sx1 = cx - 0.5 * side, cx + 0.5 * side
     sy0, sy1 = cy - 0.5 * side, cy + 0.5 * side
-    is_post = spec.kind == 'post'
-    is_sr = spec.kind == 'shift'
-    hat_size = min(9.0, 0.21 * side)
-    hat_cx = cx
+    is_post, is_sr = spec.kind == 'post', spec.kind == 'shift'
+    hat_size, hat_cx, wing = min(9.0, 0.21 * side), cx, 0.20 * side
     if is_sr:
-      wing = 0.20 * side
       taper = 0.16 * side
       in_cycle = existing_fill == STYLE_CYCLE[0]
-      wing_fill = STYLE_CYCLE[0] if in_cycle else STYLE_SELECTOR[0]
-      div_stroke = STYLE_CYCLE[1] if in_cycle else STYLE_SELECTOR[1]
-      if rankdir == 'LR':
-        xm = sx1 - wing
-        poly.set(
-            'points',
-            _format_pts((
-                (sx0, sy0),
-                (xm, sy0),
-                (sx1, sy0 + taper),
-                (sx1, sy1 - taper),
-                (xm, sy1),
-                (sx0, sy1),
-            )),
-        )
-        wing_pts = (
-            (xm, sy0 + 0.8),
-            (sx1 - 0.8, sy0 + taper + 0.5),
-            (sx1 - 0.8, sy1 - taper - 0.5),
-            (xm, sy1 - 0.8),
-        )
-        div_coords = (xm, sy0 + 0.8, xm, sy1 - 0.8)
-        hat_cx = 0.5 * (sx0 + xm)
-      else:
-        ym = sy1 - wing
-        poly.set(
-            'points',
-            _format_pts((
-                (sx0, sy0),
-                (sx1, sy0),
-                (sx1, ym),
-                (sx1 - taper, sy1),
-                (sx0 + taper, sy1),
-                (sx0, ym),
-            )),
-        )
-        wing_pts = (
-            (sx0 + 0.8, ym),
-            (sx1 - 0.8, ym),
-            (sx1 - taper - 0.5, sy1 - 0.8),
-            (sx0 + taper + 0.5, sy1 - 0.8),
-        )
-        div_coords = (sx0 + 0.8, ym, sx1 - 0.8, ym)
+      _, _, pt = _axis_mapper(sx0, sy0, sx1, sy1, rankdir)
+      um = side - wing
+      poly.set(
+          'points',
+          _format_pts((
+              pt(0.0, 0.0),
+              pt(um, 0.0),
+              pt(side, taper),
+              pt(side, side - taper),
+              pt(um, side),
+              pt(0.0, side),
+          )),
+      )
       poly.set('data-psyre-shape', 'shift-reg-trapezoid')
-      wing_el = _svg_el(
-          'polygon',
-          {
-              'class': 'psyre-shift-reg-wing',
-              'points': _format_pts(wing_pts),
-              'fill': wing_fill,
-              'stroke': 'none',
-          },
-      )
-      div_el = _svg_el(
-          'line',
-          {
-              'class': 'psyre-shift-reg-divider',
-              'x1': f'{div_coords[0]:.2f}',
-              'y1': f'{div_coords[1]:.2f}',
-              'x2': f'{div_coords[2]:.2f}',
-              'y2': f'{div_coords[3]:.2f}',
-              'stroke': div_stroke,
-              'stroke-width': '1.3',
-              'stroke-dasharray': '2.5,2',
-          },
-      )
-      elems.extend((wing_el, div_el))
+      dx0, dy0 = pt(um, 0.8)
+      dx1, dy1 = pt(um, side - 0.8)
+      if rankdir == 'LR':
+        hat_cx = 0.5 * (sx0 + sx1 - wing)
+        anchor = (sx1, sy0 + taper, sy1 - taper)
+      elems.extend((
+          _svg_el(
+              'polygon',
+              {
+                  'class': 'psyre-shift-reg-wing',
+                  'points': _format_pts((
+                      pt(um, 0.8),
+                      pt(side - 0.8, taper + 0.5),
+                      pt(side - 0.8, side - taper - 0.5),
+                      pt(um, side - 0.8),
+                  )),
+                  'fill': STYLE_CYCLE[0] if in_cycle else STYLE_SELECTOR[0],
+                  'stroke': 'none',
+              },
+          ),
+          _svg_el(
+              'line',
+              {
+                  'class': 'psyre-shift-reg-divider',
+                  'x1': f'{dx0:.2f}',
+                  'y1': f'{dy0:.2f}',
+                  'x2': f'{dx1:.2f}',
+                  'y2': f'{dy1:.2f}',
+                  'stroke': STYLE_CYCLE[1] if in_cycle else STYLE_SELECTOR[1],
+                  'stroke-width': '1.3',
+                  'stroke-dasharray': '2.5,2',
+              },
+          ),
+      ))
     else:
       poly.set('points', _rect_pts(sx0, sy0, sx1, sy1))
       poly.set('data-psyre-shape', 'post-square' if is_post else 'fby-square')
@@ -1590,16 +1580,15 @@ def _apply_custom_glyph(
         if is_post and existing_fill == STYLE_POST[0]
         else spec.border_color
     )
-    hat_pts = (
-        (hat_cx - hat_size, hat_y),
-        (hat_cx, tip_y),
-        (hat_cx + hat_size, hat_y),
-    )
     hat_el = _svg_el(
         'polyline',
         {
             'class': 'psyre-post-hat' if is_post else 'psyre-fby-hat',
-            'points': _format_pts(hat_pts),
+            'points': _format_pts((
+                (hat_cx - hat_size, hat_y),
+                (hat_cx, tip_y),
+                (hat_cx + hat_size, hat_y),
+            )),
             'fill': 'none',
             'stroke': hat_stroke,
             'stroke-width': '1.6',
@@ -1611,9 +1600,8 @@ def _apply_custom_glyph(
     pin_elems, left_col_w = make_pins(sx0)
     for text_el in text_els:
       text_el.set('y', f'{float(text_el.get("y", f"{cy:.2f}")) + text_dy:.2f}')
-    body_x1 = (sx1 - 0.20 * side) if (is_sr and rankdir == 'LR') else sx1
     if is_sr and rankdir == 'LR':
-      text_cx = 0.5 * (sx0 + left_col_w + body_x1)
+      text_cx = 0.5 * (sx0 + left_col_w + sx1 - wing)
       for text_el in text_els:
         text_el.set('text-anchor', 'middle')
         text_el.set('x', f'{text_cx:.2f}')
@@ -1662,6 +1650,8 @@ def _apply_custom_glyph(
             group.findall(f'.//{_TAG_TEXT}'), px0, px1, left_col_w
         )
         elems.extend(pin_elems)
+      if is_mux:
+        anchor = (x1, y0 + 0.18 * height, y1 - 0.18 * height)
     poly.set('data-psyre-shape', _TRAP_SHAPES[spec.kind])
     if spec.kind == 'whennot':
       if rankdir == 'LR':
@@ -1709,11 +1699,7 @@ def _apply_custom_glyph(
       if text_dy:
         old_y = float(text_el.get('y', f'{cy:.2f}'))
         text_el.set('y', f'{old_y + text_dy:.2f}')
-  elif spec.kind == 'sigma':
-    poly.set('data-psyre-shape', 'sigma-box')
-    if has_pins:
-      elems, left_col_w = make_pins(x0)
-      _shift_texts_right(group.findall(f'.//{_TAG_TEXT}'), x0, x1, left_col_w)
+    anchor = (x1, cy, cy) if rankdir == 'LR' else (cx, y1, y1)
   elif spec.kind in ('fifo', 'counter'):
     for parent in group.iter():
       for child in list(parent):
@@ -1722,19 +1708,20 @@ def _apply_custom_glyph(
     if spec.kind == 'fifo':
       poly.set('data-psyre-shape', 'fifo-buffer')
       poly.set('stroke', 'none')
-      if rankdir == 'TB':
-        frame_pts = ((x0, y0), (x0, y1), (x1, y1), (x1, y0))
-        dividers = (
-            (x0, y0 + f * height, x1, y0 + f * height)
-            for f in (0.25, 0.5, 0.75)
-        )
-        lbl_x, lbl_anchor = x0 - 4.0, 'end'
-      else:
-        frame_pts = ((x0, y0), (x1, y0), (x1, y1), (x0, y1))
-        dividers = (
-            (x0 + f * width, y0, x0 + f * width, y1) for f in (0.25, 0.5, 0.75)
-        )
-        lbl_x, lbl_anchor = cx, 'middle'
+      length, span, pt = _axis_mapper(x0, y0, x1, y1, rankdir)
+      frame_pts = (
+          pt(0.0, 0.0),
+          pt(length, 0.0),
+          pt(length, span),
+          pt(0.0, span),
+      )
+      dividers = (
+          (*pt(f * length, 0.0), *pt(f * length, span))
+          for f in (0.25, 0.5, 0.75)
+      )
+      lbl_x, lbl_anchor = (
+          (x0 - 4.0, 'end') if rankdir == 'TB' else (cx, 'middle')
+      )
       elems = [
           _svg_el(
               'polyline',
@@ -1796,15 +1783,7 @@ def _apply_custom_glyph(
 
   if elems:
     poly_parent[poly_index + 1 : poly_index + 1] = elems
-  if spec.kind in _LOGIC_GATE_SHAPES:
-    return (x1, cy, cy) if rankdir == 'LR' else (cx, y1, y1)
-  if rankdir == 'LR' and spec.kind in ('merge', 'current'):
-    return (x1, y0 + 0.18 * height, y1 - 0.18 * height)
-  if rankdir == 'LR' and spec.kind == 'shift':
-    side = max(width, height)
-    taper = 0.16 * side
-    return (cx + 0.5 * side, cy - 0.5 * side + taper, cy + 0.5 * side - taper)
-  return None
+  return anchor
 
 
 def _is_collinear_ctrl(
@@ -1905,6 +1884,31 @@ def _round_polyline_path(d_attr: str, *, radius: float = 9.0) -> str:
   return ' '.join(parts)
 
 
+def _apply_view_dom_attrs(
+    group: ET.Element,
+    view: SchematicView,
+    dom_id: str,
+    *,
+    title_el: ET.Element | None = None,
+    create_title: bool = False,
+) -> None:
+  """Attaches `SchematicView` `data-psyre-*` metadata and tooltip to `group`."""
+  for attr_name, mapping in (
+      ('data-psyre-fsm-box', view.fsm_box_by_dom_id),
+      ('data-psyre-fsm-cluster', view.fsm_cluster_by_dom_id),
+      ('data-psyre-net', view.net_by_dom_id),
+      ('data-psyre-signature', view.signature_by_dom_id),
+  ):
+    if (val := mapping.get(dom_id)) is not None:
+      group.set(attr_name, val)
+  if (info := view.info_by_dom_id.get(dom_id)) is not None:
+    group.set('data-psyre-info', info)
+    if title_el is not None:
+      title_el.text = info
+    elif create_title:
+      ET.SubElement(group, _TAG_TITLE).text = info
+
+
 def _shorten_static_stream_edges(
     view: SchematicView,
     graph_g: ET.Element | None,
@@ -1927,23 +1931,17 @@ def _shorten_static_stream_edges(
         continue
       src_key = c_dom.removeprefix('psyre_')
       edge_g.set('data-psyre-src', src_key)
-      node_attrs = {
-          'id': c_dom,
-          'class': 'node',
-          'data-psyre-key': src_key,
-          'data-psyre-kind': spec.kind,
-      }
-      for attr, mapping in (
-          ('data-psyre-net', view.net_by_dom_id),
-          ('data-psyre-fsm-box', view.fsm_box_by_dom_id),
-          ('data-psyre-info', view.info_by_dom_id),
-          ('data-psyre-signature', view.signature_by_dom_id),
-      ):
-        if (val := mapping.get(c_dom)) is not None:
-          node_attrs[attr] = val
-      node_g = ET.SubElement(graph_g, _TAG_G, node_attrs)
-      if info := view.info_by_dom_id.get(c_dom):
-        ET.SubElement(node_g, _TAG_TITLE).text = info
+      node_g = ET.SubElement(
+          graph_g,
+          _TAG_G,
+          {
+              'id': c_dom,
+              'class': 'node',
+              'data-psyre-key': src_key,
+              'data-psyre-kind': spec.kind,
+          },
+      )
+      _apply_view_dom_attrs(node_g, view, c_dom, create_title=True)
       stub_text = ET.SubElement(
           node_g,
           _TAG_TEXT,
@@ -2138,30 +2136,15 @@ def _expand_svg_viewbox_and_compact(root: ET.Element) -> None:
     if not has_vb or el is bg_poly:
       continue
     if tag in (_TAG_POLYGON, _TAG_POLYLINE):
-      if pts_attr := el.get('points'):
-        for pair in pts_attr.strip().split():
-          xs, ys = pair.split(',', 1)
-          px, py = float(xs), float(ys)
-          if px - pad < min_x:
-            min_x = px - pad
-          if py - pad < min_y:
-            min_y = py - pad
-          if px + pad > max_x:
-            max_x = px + pad
-          if py + pad > max_y:
-            max_y = py + pad
+      if (pts_attr := el.get('points')) and (
+          pts := _parse_polygon_points(pts_attr)
+      ):
+        x0, y0, x1, y1 = _points_bounds(pts)
+        include(x0 - pad, y0 - pad, x1 + pad, y1 + pad)
     elif tag == _TAG_PATH:
-      if d_attr := el.get('d'):
-        for m in _PATH_COORD_RE.finditer(d_attr):
-          px, py = float(m.group(1)), float(m.group(2))
-          if px - pad < min_x:
-            min_x = px - pad
-          if py - pad < min_y:
-            min_y = py - pad
-          if px + pad > max_x:
-            max_x = px + pad
-          if py + pad > max_y:
-            max_y = py + pad
+      if (d_attr := el.get('d')) and (pts := _extract_path_coords(d_attr)):
+        x0, y0, x1, y1 = _points_bounds(pts)
+        include(x0 - pad, y0 - pad, x1 + pad, y1 + pad)
     elif tag == _TAG_CIRCLE:
       cx_a, cy_a, r_a = el.get('cx'), el.get('cy'), el.get('r')
       if cx_a is not None and cy_a is not None and r_a is not None:
@@ -2320,12 +2303,6 @@ def render_view_svg(
   cluster_shapes: list[tuple[ET.Element, list[float]]] = []
   out_anchors: dict[str, tuple[float, float, float]] = {}
   edge_groups: list[tuple[str, ET.Element, str]] = []
-  attr_maps = (
-      ('data-psyre-fsm-box', view.fsm_box_by_dom_id),
-      ('data-psyre-fsm-cluster', view.fsm_cluster_by_dom_id),
-      ('data-psyre-net', view.net_by_dom_id),
-      ('data-psyre-signature', view.signature_by_dom_id),
-  )
   for group in root.iter(_TAG_G):
     dom_id = group.get('id', '')
     group_cls = group.get('class', '')
@@ -2373,13 +2350,7 @@ def render_view_svg(
           edge_path = group.find(f'.//{_TAG_PATH}')
         if edge_path is not None and (edge_d := edge_path.get('d')):
           edge_path.set('d', _round_polyline_path(edge_d))
-    for attr_name, mapping in attr_maps:
-      if (val := mapping.get(dom_id)) is not None:
-        group.set(attr_name, val)
-    if (info := view.info_by_dom_id.get(dom_id)) is not None:
-      group.set('data-psyre-info', info)
-      if title_el is not None:
-        title_el.text = info
+    _apply_view_dom_attrs(group, view, dom_id, title_el=title_el)
     if drilldown_targets and (box_pfx := group.get('data-psyre-fsm-box')):
       if (target_id := drilldown_targets.get(box_pfx)) is not None:
         group.set('data-psyre-drilldown', target_id)
@@ -2562,12 +2533,7 @@ def _wrap_interactive_html(
         f'<div class="psyre-viz-view{active_cls}" '
         f'data-psyre-view="{escaped_key}">{svg_markup}</div>'
     )
-  has_cycle = False
-  for svg_markup in svg_views.values():
-    low = svg_markup.lower()
-    if 'fill="#fee2e2"' in low or 'stroke="#dc2626"' in low:
-      has_cycle = True
-      break
+  has_cycle = any(_CYCLE_COLOR_RE.search(svg) for svg in svg_views.values())
   if has_cycle:
     cycle_legend_html = (
         f'<span><i class="psyre-swatch" style="background:{STYLE_CYCLE[0]};'
@@ -2583,10 +2549,13 @@ def _wrap_interactive_html(
       )
       + cycle_legend_html
   )
-  css = (
-      _VIEWER_CSS.replace('__R__', f'#{uid}_root')
-      .replace('__FONT__', _FONT_STACK)
-      .replace('__H__', str(height_px))
+  css = _render_template(
+      _VIEWER_CSS,
+      {
+          '__R__': f'#{uid}_root',
+          '__FONT__': _FONT_STACK,
+          '__H__': str(height_px),
+      },
   )
   def _inline_json_parse(mapping: Mapping[str, Any]) -> str:
     return (
@@ -2718,7 +2687,7 @@ def _write_export_text(
   return path
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, slots=True)
 class GraphVisualization:
   """Interactive HTML, standalone SVG, and DOT bundle for a Psyre `Graph`."""
 
